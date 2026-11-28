@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 from dataclasses import replace
 
@@ -49,10 +50,11 @@ class TestExtractHelpers:
 
 class TestResolvePendingWithMarket:
     def test_skips_same_day_pending(self, config: AppConfig):
+        today = datetime.now(ZoneInfo(config.scheduler.timezone)).date().isoformat()
         pending = PendingReflection(
             job_id="close",
             run_id="r1",
-            run_date=date.today().isoformat(),
+            run_date=today,
             predictions={"mark_to_market": {"positions": [{"symbol": "600183", "pnl_pct": 10.0}]}},
             summary="收盘检查",
         )
