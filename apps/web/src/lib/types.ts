@@ -168,6 +168,7 @@ export interface PortfolioResponse {
 export interface PaperTradeCreate {
   symbol: string;
   account: AccountKind;
+  expected_account_id?: string;
   side: TradeSide;
   quantity: number;
   price: number;
@@ -194,6 +195,7 @@ export interface RuleEntry {
 
 export interface RulesResponse {
   content: string;
+  document?: string;
   entries: RuleEntry[];
   chars_used: number;
   limit: number;

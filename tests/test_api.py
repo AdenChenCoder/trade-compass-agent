@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from trade_compass_agent.ops.audit import JsonAuditLog
@@ -591,3 +592,53 @@ def test_decisions_curate_and_reflect(client: TestClient, tmp_path: Path, monkey
     assert reflected.json()["decision"]["status"] == "reflected"
     assert reflected.json()["decision"]["reflection"] == "冻结样本的复盘结果"
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("symbol", "minimum", "step"), [
+    ("600519", 100, 100), ("SH688001", 200, 1),
+    ("830001.BJ", 100, 1), ("SZ123001", 10, 10),
+])
+def test_buy_quantity_steps_use_market_rules(client, symbol, minimum, step) -> None:
+    result = client.get("/api/portfolio/buy-quantity-step", params={"symbol": symbol})
+    assert result.status_code == 200, result.text
+    assert result.json() == {"minimum": minimum, "step": step}
+
+
+def test_trade_rejects_recreated_account_of_same_kind(client) -> None:
+    account = client.post("/api/accounts", json={
+        "kind": "long_term", "name": "原账户", "capital": 100_000,
+    }).json()
+    draft = {"symbol": "600519", "account": "long_term", "expected_account_id": account["id"],
+             "side": "buy", "quantity": 37, "price": 10}
+    assert client.delete(f"/api/accounts/{account['id']}").status_code == 200
+    assert client.post("/api/portfolio/trades", json=draft).status_code == 409
+    replacement = client.post("/api/accounts", json={
+        "kind": "long_term", "name": "新账户", "capital": 100_000,
+    }).json()
+    assert replacement["id"] != account["id"]
+    assert client.post("/api/portfolio/trades", json=draft).status_code == 409
+    assert _get(client, "/api/portfolio")["trades"] == []
+    accepted = client.post("/api/portfolio/trades", json={**draft, "expected_account_id": replacement["id"]})
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["trades"][0]["quantity"] == 37
+
+
+def test_rules_toggle_keeps_document_and_rejects_stale_full_edit(client) -> None:
+    created = client.post("/api/rules/entries", json={"text": "示例规则"}).json()
+    entry_id = created["entries"][0]["id"]
+    response = client.patch(f"/api/rules/entries/{entry_id}", json={"enabled": False})
+    assert response.status_code == 200, response.text
+    toggled = response.json()
+    assert toggled["content"] == ""
+    assert toggled["document"] == "示例规则"
+    assert toggled["entries"][0]["enabled"] is False
+    assert toggled["version"] != created["version"]
+    assert client.put("/api/rules", headers={"If-Match": created["version"]},
+                      json={"content": "过时的全文草稿"}).status_code == 412
+    assert client.patch(f"/api/rules/entries/{entry_id}", json={"enabled": "false"}).status_code == 422
+    edited = client.put("/api/rules", headers={"If-Match": toggled["version"]},
+                        json={"content": "示例规则\n§\n另一条规则"}).json()
+    assert edited["content"] == "另一条规则"
+    assert edited["entries"][0]["enabled"] is False
+    restored = client.patch(f"/api/rules/entries/{entry_id}", json={"enabled": True}).json()
+    assert restored["content"] == "示例规则\n§\n另一条规则"

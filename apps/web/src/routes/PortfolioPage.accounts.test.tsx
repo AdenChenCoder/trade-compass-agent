@@ -2,8 +2,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Account, AccountKind } from "@/lib/types";
-import { fetchAccounts } from "@/lib/workbench-api";
+import type { Account, AccountKind, PortfolioResponse } from "@/lib/types";
+import { fetchAccounts, fetchBuyQuantityStep, fetchPortfolio, postTrade } from "@/lib/workbench-api";
 import { PortfolioPage } from "./PortfolioPage";
 
 vi.mock("@/components/portfolio/AutonomousTradingControl", () => ({
@@ -11,7 +11,8 @@ vi.mock("@/components/portfolio/AutonomousTradingControl", () => ({
 }));
 vi.mock("@/lib/workbench-api", () => ({
   fetchAccounts: vi.fn(),
-  fetchPortfolio: () => new Promise(() => {}),
+  fetchBuyQuantityStep: vi.fn(),
+  fetchPortfolio: vi.fn(() => new Promise(() => {})),
   createAccount: vi.fn(),
   deleteAccount: vi.fn(),
   postTrade: vi.fn(),
@@ -47,6 +48,9 @@ afterEach(async () => {
   root = null;
   container = null;
   vi.mocked(fetchAccounts).mockReset();
+  vi.mocked(fetchPortfolio).mockReset();
+  vi.mocked(fetchPortfolio).mockImplementation(() => new Promise(() => {}));
+  vi.mocked(postTrade).mockReset();
 });
 
 describe("account creation choices", () => {
@@ -62,8 +66,95 @@ describe("account creation choices", () => {
 
   it("does not open a form when every kind already exists", async () => {
     const view = await renderWithAccounts(["short_stock", "etf_rotation", "mid_term", "long_term", "mixed"]);
-    const create = Array.from(view.querySelectorAll("button")).find((button) => button.textContent?.includes("账户类型已用完"));
+    const create = Array.from(view.querySelectorAll("button")).find((button) => button.textContent?.includes("已创建全部类型账户"));
     expect(create?.disabled).toBe(true);
     expect(view.querySelector("select")).toBeNull();
+  });
+});
+
+describe("trade form account selection and submission", () => {
+  it("increments buy lots and keeps a trade draft unassigned until a replacement account is chosen", async () => {
+    window.matchMedia = vi.fn().mockReturnValue({ matches: true });
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(fetchAccounts).mockResolvedValue([
+      { id: "acct-etf", kind: "etf_rotation", name: "ETF 轮动", description: "", capital: 100_000, used: 0, utilization_pct: 0, created_at: "2026-01-01T00:00:00Z" },
+      { id: "acct-mid", kind: "mid_term", name: "主升波段仓", description: "", capital: 200_000, used: 10_000, utilization_pct: 5, created_at: "2026-01-01T00:00:00Z" },
+    ]);
+    vi.mocked(fetchPortfolio).mockResolvedValue({
+      accounts: [],
+      positions_by_account: {
+        short_stock: [],
+        etf_rotation: [],
+        mid_term: [
+          { symbol: "600519", name: "贵州茅台", account: "mid_term", quantity: 100, avg_cost: 1500, last_price: 1550, market_value: 155000, unrealized_pnl: 5000, pnl_pct: 3.33 },
+        ],
+        long_term: [],
+        mixed: [],
+      },
+      trades: [],
+      realized_trades: [],
+      costs: { commission_rate: 0.00025, min_commission: 5, stamp_duty_rate: 0.0005, transfer_fee_rate: 0.00001, slippage_bps: 2, min_lot_size: 100, price_limit_pct: 0.1, st_price_limit_pct: 0.05 },
+    } satisfies PortfolioResponse);
+    vi.mocked(postTrade).mockResolvedValue({} as never);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(<QueryClientProvider client={queryClient}><PortfolioPage /></QueryClientProvider>);
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+
+    const tradeAccountSelect = container.querySelector<HTMLSelectElement>("#trade-account")!;
+    expect(Array.from(tradeAccountSelect.options).map((o) => ({ value: o.value, text: o.textContent }))).toEqual([
+      { value: "", text: "请选择账户" },
+      { value: "acct-etf", text: "ETF 轮动" },
+      { value: "acct-mid", text: "主升波段仓（中线）" },
+    ]);
+    expect(tradeAccountSelect.value).toBe("acct-etf");
+
+    vi.mocked(fetchBuyQuantityStep).mockResolvedValue({ minimum: 100, step: 100 });
+    const buyButton = container.querySelector<HTMLButtonElement>(".trade-buy")!;
+    await act(async () => buyButton.click());
+    const increase = () => container!.querySelector<HTMLButtonElement>('[aria-label="增加 100"]');
+    await vi.waitFor(async () => { await act(async () => {}); expect(increase()).not.toBeNull(); });
+    await act(async () => { increase()!.click(); });
+    expect(container.querySelector<HTMLInputElement>("#trade-qty")?.value).toBe("100");
+    await act(async () => { increase()!.click(); });
+    expect(container.querySelector<HTMLInputElement>("#trade-qty")?.value).toBe("200");
+
+    const sellButton = container.querySelector<HTMLButtonElement>(".trade-sell")!;
+    await act(async () => { sellButton.click(); });
+    expect(tradeAccountSelect.value).toBe("acct-mid");
+
+    const current = queryClient.getQueryData<Account[]>(["accounts"])!;
+    await act(async () => queryClient.setQueryData(["accounts"], current.filter(account => account.id !== "acct-mid")));
+    const blocked = container.querySelector<HTMLButtonElement>("#trade-form button[type='submit']")!;
+    await vi.waitFor(async () => { await act(async () => {}); expect(blocked.disabled).toBe(true); });
+    expect(tradeAccountSelect.value).toBe("");
+    expect(container.querySelector<HTMLInputElement>("#trade-symbol")?.value).toBe("600519");
+    await act(async () => blocked.click());
+    expect(postTrade).not.toHaveBeenCalled();
+
+    await act(async () => queryClient.setQueryData(["accounts"], [...current.slice(0, 1), { ...current[1], id: "acct-mid-new" }]));
+    await vi.waitFor(async () => { await act(async () => {}); expect(tradeAccountSelect.options).toHaveLength(3); });
+    expect(blocked.disabled).toBe(true);
+    await act(async () => {
+      tradeAccountSelect.value = "acct-mid-new";
+      tradeAccountSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    const submitButton = container.querySelector<HTMLButtonElement>("#trade-form button[type='submit']")!;
+    await act(async () => { submitButton.click(); });
+    expect(postTrade).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(postTrade).mock.calls[0]?.[0]).toEqual({
+      symbol: "600519",
+      account: "mid_term",
+      expected_account_id: "acct-mid-new",
+      side: "sell",
+      quantity: 100,
+      price: 1550,
+    });
   });
 });
