@@ -1,3 +1,4 @@
+import { QueryNotice } from "@/components/layout/WorkspaceState";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import * as echarts from "echarts/core";
@@ -69,11 +70,11 @@ function computeBollinger(closes: number[], period = 20, mult = 2) {
   return { upper, lower };
 }
 
-const MA_COLORS: Record<string, string> = {
-  MA5: "#f59e0b",
-  MA10: "#3b82f6",
-  MA20: "#a855f7",
-};
+const MOVING_AVERAGES = [
+  { period: 5, name: "5 日均线", color: "--chart-ma-short" },
+  { period: 10, name: "10 日均线", color: "--chart-ma-medium" },
+  { period: 20, name: "20 日均线", color: "--chart-ma-long" },
+] as const;
 
 export function KlineMiniChart({
   symbol,
@@ -120,6 +121,14 @@ export function KlineMiniChart({
   });
 
   const bars = barsQuery.data?.bars;
+  const hasBars = Boolean(bars?.length);
+  useEffect(() => {
+    if (!hasBars) return;
+    return () => {
+      chartRef.current?.dispose();
+      chartRef.current = null;
+    };
+  }, [hasBars]);
 
   const overlays = useMemo(() => {
     if (!bars?.length) return null;
@@ -135,19 +144,18 @@ export function KlineMiniChart({
     const container = containerRef.current;
     if (!container || !bars?.length || !overlays) return;
 
-    if (!chartRef.current) {
-      chartRef.current = echarts.init(container, undefined, { renderer: "canvas" });
-    }
-    const chart = chartRef.current;
+    const chart = chartRef.current ??= echarts.init(container, undefined, { renderer: "canvas" });
     const palette = getComputedStyle(container);
     const textColor = palette.color;
     const lineColor = palette.borderTopColor;
+    const up = palette.getPropertyValue("--market-up").trim();
+    const down = palette.getPropertyValue("--market-down").trim();
     const categories = bars.map((bar: Bar) => formatDate(bar.timestamp));
     const values = bars.map((bar: Bar) => [bar.open, bar.close, bar.low, bar.high]);
     const volumes = bars.map((bar: Bar) => ({
       value: bar.volume,
       itemStyle: {
-        color: bar.close >= bar.open ? "rgba(220,38,38,0.5)" : "rgba(22,163,74,0.5)",
+        color: bar.close >= bar.open ? up : down, opacity: 0.5,
       },
     }));
 
@@ -157,35 +165,30 @@ export function KlineMiniChart({
         type: "candlestick",
         data: values,
         itemStyle: {
-          color: "#dc2626",
-          color0: "#16a34a",
-          borderColor: "#dc2626",
-          borderColor0: "#16a34a",
+          color: up,
+          color0: down,
+          borderColor: up,
+          borderColor0: down,
         },
         markLine: forecast?.bars.length ? {
           silent: true,
           symbol: "none",
           lineStyle: { color: "#3b82f6", type: "dashed", width: 1 },
           data: [{ xAxis: bars.length - 1 }],
-          label: { formatter: "预测→", position: "insideStartTop", fontSize: 9, color: "#3b82f6" },
+          label: { formatter: "预测→", position: "insideStartTop", fontSize: 11, color: "#3b82f6" },
         } : undefined,
       },
     ];
 
     if (showMA) {
-      const maEntries: [string, (number | null)[]][] = [
-        ["MA5", overlays.ma5],
-        ["MA10", overlays.ma10],
-        ["MA20", overlays.ma20],
-      ];
-      for (const [name, data] of maEntries) {
+      for (const { period, name, color } of MOVING_AVERAGES) {
         series.push({
           name,
           type: "line",
-          data,
+          data: overlays[`ma${period}`],
           smooth: true,
           showSymbol: false,
-          lineStyle: { width: 1, color: MA_COLORS[name] },
+          lineStyle: { width: 1, color: palette.getPropertyValue(color).trim() },
           z: 1,
         });
       }
@@ -193,19 +196,19 @@ export function KlineMiniChart({
 
     if (showBollinger && overlays.boll) {
       series.push({
-        name: "BOLL Upper",
+        name: "布林上轨",
         type: "line",
         data: overlays.boll.upper,
         showSymbol: false,
-        lineStyle: { width: 0.8, color: "#94a3b8", type: "dashed" },
+        lineStyle: { width: 0.8, color: textColor, type: "dashed" },
         z: 0,
       });
       series.push({
-        name: "BOLL Lower",
+        name: "布林下轨",
         type: "line",
         data: overlays.boll.lower,
         showSymbol: false,
-        lineStyle: { width: 0.8, color: "#94a3b8", type: "dashed" },
+        lineStyle: { width: 0.8, color: textColor, type: "dashed" },
         areaStyle: { color: "rgba(148,163,184,0.06)" },
         z: 0,
       });
@@ -223,7 +226,7 @@ export function KlineMiniChart({
       // ECharts candlestick uses "-" for empty slots (null causes crash)
       const fcValues = fcBars.map((fb) => [fb.open, fb.close, fb.low, fb.high]);
       series.push({
-        name: "预测K线",
+        name: "预测 K 线",
         type: "candlestick",
         data: [
           ...Array(histLen).fill("-"),
@@ -264,13 +267,13 @@ export function KlineMiniChart({
       // Forecast divider line
       const fcVolumes = fcBars.map((fb) => ({
         value: fb.volume,
-        itemStyle: { color: "rgba(59,130,246,0.3)" },
+        itemStyle: { color: "rgba(59,130,246,0.3)", opacity: 1 },
       }));
       volumes.push(...fcVolumes);
     }
 
     series.push({
-      name: "Volume",
+      name: "成交量",
       type: "bar",
       xAxisIndex: 1,
       yAxisIndex: 1,
@@ -280,12 +283,36 @@ export function KlineMiniChart({
     chart.setOption({
       animation: false,
       grid: [
-        { left: 8, right: 8, top: 16, height: "58%" },
-        { left: 8, right: 8, top: "72%", height: "18%" },
+        { left: 8, right: 64, top: 16, height: "58%", outerBoundsMode: "auto" },
+        { left: 8, right: 64, top: "72%", height: "18%", outerBoundsMode: "auto" },
       ],
       axisPointer: { link: [{ xAxisIndex: [0, 1] }] },
       tooltip: {
         trigger: "axis",
+        renderMode: "richText",
+        confine: true,
+        formatter: (params: { dataIndex: number } | { dataIndex: number }[]) => {
+          const point = Array.isArray(params) ? params[0] : params;
+          if (!point) return "";
+          const index = point.dataIndex;
+          const bar = bars[index] ?? forecast?.bars[index - bars.length];
+          if (!bar) return "";
+          const date = categories[index];
+          const label = index >= bars.length ? `${date}（预测）` : date;
+          return [
+            label,
+            `开盘 ${bar.open}    收盘 ${bar.close}`,
+            `最高 ${bar.high}    最低 ${bar.low}`,
+            `成交量 ${bar.volume.toLocaleString("zh-CN")}`,
+            ...MOVING_AVERAGES.flatMap(({ name, period }) => {
+              const value = overlays[`ma${period}`][index];
+              return value == null ? [] : [`${name} ${value}`];
+            }),
+            ...(overlays.boll?.upper[index] != null ? [`布林上轨 ${overlays.boll.upper[index]}    布林下轨 ${overlays.boll.lower[index]}`] : []),
+            ...(forecast?.upperBand?.[index - bars.length] != null && forecast?.lowerBand?.[index - bars.length] != null
+              ? [`置信上界 ${forecast.upperBand[index - bars.length]}    置信下界 ${forecast.lowerBand[index - bars.length]}`] : []),
+          ].join("\n");
+        },
         backgroundColor: palette.backgroundColor,
         borderColor: lineColor,
         textStyle: { color: textColor },
@@ -314,8 +341,9 @@ export function KlineMiniChart({
       yAxis: [
         {
           scale: true,
+          position: "right",
           splitArea: { show: false },
-          axisLabel: { fontSize: 10, color: textColor },
+          axisLabel: { fontSize: 11, color: textColor },
           splitLine: { lineStyle: { color: lineColor } },
         },
         {
@@ -332,18 +360,14 @@ export function KlineMiniChart({
     }, true);
 
     const onResize = () => chart.resize();
-    window.addEventListener("resize", onResize);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(onResize);
+    if (observer) observer.observe(container);
+    else window.addEventListener("resize", onResize);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", onResize);
     };
   }, [bars, overlays, symbol, showMA, showBollinger, forecast, shouldLoad, appearance]);
-
-  useEffect(() => {
-    return () => {
-      chartRef.current?.dispose();
-      chartRef.current = null;
-    };
-  }, []);
 
   if (!shouldLoad) {
     return (
@@ -370,7 +394,11 @@ export function KlineMiniChart({
     );
   }
 
-  if (barsQuery.error || !bars?.length) {
+  if (barsQuery.isError && !bars?.length) {
+    return <QueryNotice title="行情加载失败" error={barsQuery.error} retry={() => void barsQuery.refetch()} />;
+  }
+
+  if (!bars?.length) {
     return (
       <div
         ref={visibilityRef}
@@ -385,11 +413,9 @@ export function KlineMiniChart({
   return (
     <div ref={visibilityRef} className="overflow-hidden rounded-md border bg-background">
       <div className="border-b px-2 py-1 text-xs text-muted-foreground">
-        {symbol} · {timeframe} · {bars.length} 根
-        {showMA && <span className="ml-2">
-          <span style={{ color: MA_COLORS.MA5 }}>MA5</span>{" "}
-          <span style={{ color: MA_COLORS.MA10 }}>MA10</span>{" "}
-          <span style={{ color: MA_COLORS.MA20 }}>MA20</span>
+        {symbol} · {timeframe === "1d" ? "日线" : timeframe} · {bars.length} 根
+        {showMA && <span className="ml-2 inline-flex flex-wrap gap-2">
+          {MOVING_AVERAGES.map(({ period, name, color }) => <span key={period} title={name} style={{ color: `var(${color})` }}>MA{period}</span>)}
         </span>}
         {forecast?.bars.length ? (
           <span className="ml-2 text-blue-500">
@@ -401,6 +427,7 @@ export function KlineMiniChart({
         ) : null}
         {barsQuery.data?.provider_name ? ` · ${barsQuery.data.provider_name}` : ""}
       </div>
+      {barsQuery.isError ? <QueryNotice title="行情更新失败，正在显示上次读取的数据" error={barsQuery.error} retry={() => void barsQuery.refetch()} /> : null}
       <div ref={containerRef} className="kline-canvas" style={{ width: "100%", height }} />
     </div>
   );

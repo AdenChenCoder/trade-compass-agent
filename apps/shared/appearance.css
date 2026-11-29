@@ -1,5 +1,13 @@
-/* Shared palettes; glacier is the startup default. */
+/* OKLCH channels shared by the workbench and mobile companion. */
+/* 深墨 × 冰川青 */
 :root, [data-theme="glacier"] {
+  --market-up: oklch(0.76 0.15 25);
+  --trade-buy: var(--market-up);
+  --market-down: oklch(0.77 0.15 150);
+  --trade-sell: oklch(0.75 0.12 237);
+  --chart-ma-short: oklch(0.80 0.13 75);
+  --chart-ma-medium: oklch(0.77 0.12 240);
+  --chart-ma-long: oklch(0.77 0.12 305);
   --background: 0.22890 0.02160 222.467;
   --foreground: 0.94844 0.01378 196.924;
   --card: 0.27215 0.02614 221.003;
@@ -30,7 +38,6 @@
   --hero-foreground: 0.96092 0.01276 190.959;
   --hero-emphasis: 0.88458 0.06664 181.820;
   --hero-muted: 0.83001 0.02696 199.590;
-  --hero-border: 0.34361 0.03781 214.498;
   --logo-foreground: 0.32545 0.04147 210.228;
   --nav-ring: 0.88458 0.06664 181.820;
   --destructive: 0.75 0.16 25;
@@ -39,7 +46,19 @@
   color-scheme: dark;
 }
 
+/* Preserve the light palettes' market and chart semantics. */
+[data-theme="ember"], [data-theme="berry"] {
+  --market-down: oklch(0.47 0.13 151);
+  --trade-buy: var(--market-up);
+  --trade-sell: oklch(0.46 0.12 235);
+  --chart-ma-short: oklch(0.49 0.12 62);
+  --chart-ma-medium: oklch(0.48 0.16 246);
+  --chart-ma-long: oklch(0.49 0.16 300);
+}
+
+/* 暖白 × 朱砂橙 */
 [data-theme="ember"] {
+  --market-up: oklch(0.49 0.19 18);
   --background: 0.97679 0.00857 84.573;
   --foreground: 0.28121 0.01626 50.771;
   --card: 0.99447 0.00569 84.566;
@@ -78,7 +97,9 @@
   color-scheme: light;
 }
 
+/* 雾白 × 莓果红 */
 [data-theme="berry"] {
+  --market-up: oklch(0.49 0.19 29);
   --background: 0.97013 0.00793 357.797;
   --foreground: 0.31057 0.04470 346.518;
   --card: 0.98921 0.00548 3.334;
@@ -120,3 +141,8 @@
 /* The original coin geometry is a mask; its tile and ink follow the palette. */
 .brand-mark { display: inline-block; position: relative; flex-shrink: 0; width: 38px; height: 38px; border-radius: 12px; background: oklch(var(--logo-background)); }
 .brand-mark::before { content: ""; position: absolute; inset: 4px; background: oklch(var(--logo-foreground)); mask: url("./brand/coin-logo.svg") center / contain no-repeat; }
+
+.market-up { color: var(--market-up); }
+.market-down { color: var(--market-down); }
+.trade-buy { color: var(--trade-buy); }
+.trade-sell { color: var(--trade-sell); }
