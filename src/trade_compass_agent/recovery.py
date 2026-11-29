@@ -221,6 +221,7 @@ def restore_backup(
                 _atomic_replace_from(staged, destination)
                 if archive_path.startswith(("config/", "env/", "mcp/")):
                     os.chmod(destination, stat.S_IRUSR | stat.S_IWUSR)
+            _reconcile_restored_rules_files({path for path, _ in plan.files}, layout)
 
     return RestorePlan(
         archive=plan.archive,
@@ -483,6 +484,21 @@ def _atomic_replace_from(source: Path, destination: Path) -> None:
         os.replace(temp_path, destination)
     finally:
         temp_path.unlink(missing_ok=True)
+
+
+def _reconcile_restored_rules_files(restored_paths: set[str], layout: RecoveryLayout) -> None:
+    """Keep legacy RULES.md archives and structured rules.json archives mutually consistent."""
+    has_legacy = "memory/RULES.md" in restored_paths or "memory/.rules_meta.json" in restored_paths
+    has_structured = "memory/rules.json" in restored_paths
+    if has_legacy and not has_structured:
+        (layout.memory_dir / "rules.json").unlink(missing_ok=True)
+        if "memory/RULES.md" not in restored_paths:
+            (layout.memory_dir / "RULES.md").unlink(missing_ok=True)
+        if "memory/.rules_meta.json" not in restored_paths:
+            (layout.memory_dir / ".rules_meta.json").unlink(missing_ok=True)
+    elif has_structured and not has_legacy:
+        (layout.memory_dir / "RULES.md").unlink(missing_ok=True)
+        (layout.memory_dir / ".rules_meta.json").unlink(missing_ok=True)
 
 
 def _backup_destination(output: Path | None, backup_dir: Path) -> Path:

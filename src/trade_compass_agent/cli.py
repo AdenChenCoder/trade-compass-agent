@@ -365,7 +365,7 @@ def run_rules_list() -> None:
     config = load_app_config()
     store = RulesStore(config.memory_dir, char_limit=config.rules.char_limit)
     entries = store.list_entries()
-    print(f"RULES.md: {store.chars_used()}/{store.char_limit} chars")
+    print(f"Rules: {store.chars_used()}/{store.char_limit} chars")
     if not entries:
         print("No rules.")
         return
@@ -400,6 +400,18 @@ def run_rules_edit(entry_id: str, text: str) -> None:
         print(result.get("error", "Failed to edit rule"), file=sys.stderr)
         raise SystemExit(1)
     print(f"Updated {entry_id}")
+
+
+def run_rules_set_enabled(entry_id: str, *, enabled: bool) -> None:
+    config = load_app_config()
+    result = RulesStore(config.memory_dir, char_limit=config.rules.char_limit).set_enabled(
+        entry_id, enabled, actor="cli"
+    )
+    if not result.get("ok"):
+        print(result.get("error", "Failed to update rule state"), file=sys.stderr)
+        raise SystemExit(1)
+    label = "Enabled" if enabled else "Disabled"
+    print(f"{label} {entry_id}")
 
 
 def run_rules_remove(entry_id: str) -> None:
@@ -1182,7 +1194,7 @@ def main() -> None:
     p_notify_recent.add_argument("--limit", type=int, default=20)
     p_notify_sub.add_parser("test")
 
-    p_rules = sub.add_parser("rules", help="Manage human-owned RULES.md")
+    p_rules = sub.add_parser("rules", help="Manage human-owned investment rules")
     p_rules_sub = p_rules.add_subparsers(dest="rules_command")
     p_rules_sub.add_parser("list")
     p_rules_sub.add_parser("show")
@@ -1191,6 +1203,10 @@ def main() -> None:
     p_rules_edit = p_rules_sub.add_parser("edit")
     p_rules_edit.add_argument("entry_id")
     p_rules_edit.add_argument("text")
+    p_rules_enable = p_rules_sub.add_parser("enable")
+    p_rules_enable.add_argument("entry_id")
+    p_rules_disable = p_rules_sub.add_parser("disable")
+    p_rules_disable.add_argument("entry_id")
     p_rules_remove = p_rules_sub.add_parser("remove")
     p_rules_remove.add_argument("entry_id")
 
@@ -1436,6 +1452,10 @@ def main() -> None:
             run_rules_add(args.text)
         elif args.rules_command == "edit":
             run_rules_edit(args.entry_id, args.text)
+        elif args.rules_command == "enable":
+            run_rules_set_enabled(args.entry_id, enabled=True)
+        elif args.rules_command == "disable":
+            run_rules_set_enabled(args.entry_id, enabled=False)
         elif args.rules_command == "remove":
             run_rules_remove(args.entry_id)
         else:

@@ -177,3 +177,38 @@ def test_fresh_installed_restore_targets_user_config(
     layout = current_recovery_layout()
 
     assert layout.config_path == home / "config.yaml"
+
+
+def test_restore_reconciles_legacy_rules_archive_and_preserves_structured_rollback(
+    tmp_path: Path,
+) -> None:
+    from trade_compass_agent.memory.rules_store import RulesStore
+
+    layout = _layout(tmp_path)
+    _seed(layout)
+    (layout.memory_dir / "RULES.md").write_text("旧版规则", encoding="utf-8")
+    legacy_backup = create_backup(layout=layout)
+
+    # Upgrade and mutate rules into structured rules.json with a disabled rule.
+    store = RulesStore(layout.memory_dir)
+    migrated = store.list_entries()[0]
+    assert migrated.text == "旧版规则"
+    store.set_enabled(migrated.id, False, actor="web")
+    store.add("升级后新增规则", actor="web")
+    assert (layout.memory_dir / "rules.json").is_file()
+    assert not (layout.memory_dir / "RULES.md").exists()
+
+    # Restoring the pre-upgrade backup activates legacy RULES.md and saves rollback archive.
+    restored = restore_backup(legacy_backup.path, force=True, layout=layout)
+    assert restored.recovery_backup is not None
+    assert not (layout.memory_dir / "rules.json").exists()
+    assert RulesStore(layout.memory_dir).read_for_prompt() == "旧版规则"
+
+    # Restoring the rollback archive restores structured rules.json with disabled rule still disabled.
+    restore_backup(restored.recovery_backup, force=True, layout=layout)
+    rolled_back = RulesStore(layout.memory_dir)
+    assert rolled_back.read_for_prompt() == "升级后新增规则"
+    assert [(e.text, e.enabled) for e in rolled_back.list_entries()] == [
+        ("旧版规则", False),
+        ("升级后新增规则", True),
+    ]

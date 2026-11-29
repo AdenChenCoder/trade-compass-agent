@@ -14,7 +14,7 @@
 .tab-label { display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
 .ui-tab-panel[hidden] { display: none !important; }
 .unsaved-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.jobs-views > .ui-tab-panel, .settings-tabs > .ui-tab-panel, .rules-tabs > .ui-tab-panel { margin-top: 24px; }
+.jobs-views > .ui-tab-panel, .settings-tabs > .ui-tab-panel { margin-top: 24px; }
 .settings-tabs > .ui-tab-panel > section { min-width: 0; }
 .schedule-board { position: relative; overflow: hidden; padding: 25px 30px 18px; border-radius: 22px; background: oklch(var(--primary)); color: oklch(var(--primary-foreground)); }
 .schedule-board-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; }
@@ -60,11 +60,10 @@
 .appearance-option:hover .appearance-option-body { transform: translateY(-5px); box-shadow: 0 10px 25px oklch(var(--foreground) / .06); }
 .appearance-option:active .appearance-option-body { transform: translateY(-2px) scale(.99); }
 .appearance-option > input:checked + .appearance-option-body { background: oklch(var(--secondary) / .5); }
-.rules-tabs .rule-editor, .rules-tabs .rule-entries { max-width: 1000px; }
-.rules-tabs .rule-document { min-height: 320px; }
-.rules-tabs .rule-entry-list { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
-.rules-tabs .rule-entry { padding: 0; margin: 0; border: 0; }
-.rules-tabs .rule-entry textarea { min-height: 120px; }
+.rules-page .rule-entries { max-width: 1000px; }
+.rules-page .rule-entry-list { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+.rules-page .rule-entry { padding: 0; margin: 0; border: 0; }
+.rules-page .rule-entry textarea { min-height: 120px; }
 .account-detail > summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; padding: 17px 24px; border-top: 1px solid oklch(var(--border)); font-size: 11px; color: oklch(var(--muted-foreground)); }
 .account-select-area { position: relative; border-radius: inherit; }
 .account-detail > summary::after { content: "+"; font-size: 18px; color: oklch(var(--primary)); transition: transform 220ms var(--motion-ease); }
@@ -202,7 +201,7 @@ html[data-theme] .welcome-intro, .welcome-intro { position: relative; display: g
   .settings-tabs .appearance-preview-rail { gap: 10px; padding-top: 15px; }
   .settings-tabs .ui-tab { padding-inline: 11px; }
   .settings-tabs .tab-label > svg { display: none; }
-  .rules-tabs .rule-entry-list { grid-template-columns: 1fr; gap: 20px; }
+  .rules-page .rule-entry-list { grid-template-columns: 1fr; gap: 20px; }
   .agent-welcome { margin-top: 14px; }
   html[data-theme] .welcome-intro, .welcome-intro { grid-template-columns: 1fr 118px; min-height: 228px; padding: 22px; }
   .agent-welcome h1 { font-size: 30px; }

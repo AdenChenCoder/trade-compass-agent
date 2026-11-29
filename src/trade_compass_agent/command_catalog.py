@@ -123,6 +123,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(("rules", "show"), "Print active human-owned rules.", "memory"),
     CommandSpec(("rules", "add"), "Add a human-owned rule.", "memory", mutates_state=True),
     CommandSpec(("rules", "edit"), "Edit a human-owned rule.", "memory", mutates_state=True),
+    CommandSpec(("rules", "enable"), "Enable a human-owned rule.", "memory", mutates_state=True),
+    CommandSpec(("rules", "disable"), "Disable a human-owned rule.", "memory", mutates_state=True),
     CommandSpec(("rules", "remove"), "Remove a human-owned rule.", "memory", mutates_state=True),
     CommandSpec(
         ("memory", "merge"),

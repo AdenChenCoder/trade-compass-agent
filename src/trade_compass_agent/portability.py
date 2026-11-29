@@ -28,6 +28,7 @@ from trade_compass_agent.recovery import (
     _ensure_destination_within_layout,
     _is_sqlite_sidecar,
     _native_runtime_exclusion,
+    _reconcile_restored_rules_files,
     _reject_destination_inside_state,
     _restore_destination,
     _sha256,
@@ -206,6 +207,7 @@ def import_portable_export(
                     _atomic_replace_from(staged, destination)
                     if archive_path.startswith("config/"):
                         os.chmod(destination, stat.S_IRUSR | stat.S_IWUSR)
+                _reconcile_restored_rules_files({path for path, _ in plan.files}, layout)
     except Exception as exc:
         raise RecoveryError(
             f"Import failed; current-state rollback archive: {recovery.path}"

@@ -645,7 +645,7 @@ export function PortfolioPage() {
                   记录模拟成交
                 </CardTitle>
                 <CardDescription>
-                  主板股票通常以 100 股为一手。其他标的按各自交易规则校验。
+                  增减按钮按标的每手股数调整（如主板 100 股）；手动输入支持任意正整数，便于如实记录实际成交。
                 </CardDescription>
               </CardHeader>
               <CardContent>

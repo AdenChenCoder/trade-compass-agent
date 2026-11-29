@@ -288,15 +288,10 @@ class RuleEntryPayload(_AttrBase):
 
 class RulesResponse(BaseModel):
     content: str
-    document: str
     entries: list[RuleEntryPayload]
     chars_used: int
     limit: int
     version: str
-
-
-class RulesReplace(BaseModel):
-    content: str
 
 
 class RuleEntryCreate(BaseModel):

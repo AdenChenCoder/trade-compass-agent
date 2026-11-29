@@ -195,7 +195,6 @@ export interface RuleEntry {
 
 export interface RulesResponse {
   content: string;
-  document?: string;
   entries: RuleEntry[];
   chars_used: number;
   limit: number;
