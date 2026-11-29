@@ -3,7 +3,9 @@
 import json
 from pathlib import Path
 
+from trade_compass_agent.concurrency import file_transaction
 from trade_compass_agent.evaluation.research import ResearchStore
+from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
 
 def validate_research_reference(data_dir: Path, data: dict) -> dict:
@@ -47,54 +49,91 @@ def resolve_signal_reference(data_dir: Path, signal_id: str | None, symbol: str,
 def reconcile_signal_executions(data_dir: Path, portfolio) -> int:
     """Derived tracking is rebuildable; never infer links for legacy fills."""
     from trade_compass_agent.evaluation.signal_tracker import SignalTracker
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
 
     tracker = SignalTracker(data_dir)
     changed = 0
-    from trade_compass_agent.concurrency import file_transaction
-    from trade_compass_agent.portfolio import JsonPaperPortfolio
-    with file_transaction(tracker.path.with_suffix(".lock")), tracker._lock:
-        # A caller may have an older snapshot after concurrent fills. Always
-        # read the authoritative ledger after acquiring the tracking lock.
-        portfolio = JsonPaperPortfolio(data_dir / "paper_trades.jsonl", costs=portfolio.costs)
-        allocations = portfolio.realized_trades()
-        records = tracker._load_all()
-        for record in records:
-            buys = [trade for trade in portfolio.trades if trade.side == "buy" and trade.signal_id == record.signal_id]
-            if not buys:
-                continue
-            accounts = {trade.account.value for trade in buys}
-            if len(accounts) != 1 or (record.account and record.account not in accounts):
-                record.attribution_status = "ambiguous_accounts"
-                record.status = "pending"
-                record.actual_entry = record.actual_exit = record.actual_pnl = None
-                record.net_pnl = record.fees = None
-                record.outcome = ""
-                record.closed_at = None
+    ledger_path = data_dir / "paper_trades.jsonl"
+    with portfolio_transaction(ledger_path), file_transaction(tracker.path.with_suffix(".lock")):
+        # Read a committed snapshot and serialize recovery before folding fills into tracking.
+        portfolio = JsonPaperPortfolio(ledger_path, costs=portfolio.costs)
+        _recover_execution_signals(data_dir, portfolio.trades, tracker)
+        with tracker._lock:
+            allocations = portfolio.realized_trades()
+            records = tracker._load_all()
+            for record in records:
+                buys = [trade for trade in portfolio.trades if trade.side == "buy" and trade.signal_id == record.signal_id]
+                if not buys:
+                    continue
+                accounts = {trade.account.value for trade in buys}
+                if len(accounts) != 1 or (record.account and record.account not in accounts):
+                    record.attribution_status = "ambiguous_accounts"
+                    record.status = "pending"
+                    record.actual_entry = record.actual_exit = record.actual_pnl = None
+                    record.net_pnl = record.fees = None
+                    record.outcome = ""
+                    record.closed_at = None
+                    changed += 1
+                    continue
+                record.account = next(iter(accounts))
+                record.entry_trade_ids = [trade.trade_id for trade in buys]
+                fills = [fill for fill in allocations if fill.entry_trade_id in record.entry_trade_ids]
+                record.exit_trade_ids = list(dict.fromkeys(fill.exit_trade_id for fill in fills))
+                record.entry_quantity = sum(trade.quantity for trade in buys)
+                record.resolved_quantity = sum(fill.quantity for fill in fills)
+                record.actual_entry = sum(trade.quantity * trade.price for trade in buys) / record.entry_quantity
+                record.net_pnl = round(sum(fill.pnl for fill in fills), 4)
+                record.fees = round(sum(fill.fees for fill in fills), 4)
+                entry_fee_by_id = {trade.trade_id: portfolio.estimate_fee(trade) / trade.quantity for trade in buys}
+                basis = sum(fill.quantity * (fill.entry_price + entry_fee_by_id[fill.entry_trade_id]) for fill in fills)
+                record.actual_pnl = round(record.net_pnl / basis * 100, 4) if basis else None
+                record.actual_exit = (sum(fill.exit_price * fill.quantity for fill in fills) / record.resolved_quantity
+                                      if record.resolved_quantity else None)
+                record.status = "closed" if record.resolved_quantity == record.entry_quantity else "active"
+                record.outcome = ("win" if record.net_pnl > 0 else "loss" if record.net_pnl < 0 else "breakeven") if record.status == "closed" else ""
+                record.closed_at = max(fill.closed_at for fill in fills).isoformat() if record.status == "closed" else None
+                if record.closed_at:
+                    record.days_held = (max(fill.closed_at for fill in fills).date() - min(trade.timestamp for trade in buys).date()).days
+                if any(trade.signal_attribution == "migrated_historical" for trade in buys):
+                    record.attribution_status = "migrated_historical"
+                elif record.attribution_status != "migrated_historical":
+                    record.attribution_status = "explicit_ledger"
+                record.outcome_basis = "execution_net_pnl"
                 changed += 1
-                continue
-            record.account = next(iter(accounts))
-            record.entry_trade_ids = [trade.trade_id for trade in buys]
-            fills = [fill for fill in allocations if fill.entry_trade_id in record.entry_trade_ids]
-            record.exit_trade_ids = list(dict.fromkeys(fill.exit_trade_id for fill in fills))
-            record.entry_quantity = sum(trade.quantity for trade in buys)
-            record.resolved_quantity = sum(fill.quantity for fill in fills)
-            record.actual_entry = sum(trade.quantity * trade.price for trade in buys) / record.entry_quantity
-            record.net_pnl = round(sum(fill.pnl for fill in fills), 4)
-            record.fees = round(sum(fill.fees for fill in fills), 4)
-            entry_fee_by_id = {trade.trade_id: portfolio.estimate_fee(trade) / trade.quantity for trade in buys}
-            basis = sum(fill.quantity * (fill.entry_price + entry_fee_by_id[fill.entry_trade_id]) for fill in fills)
-            record.actual_pnl = round(record.net_pnl / basis * 100, 4) if basis else None
-            record.actual_exit = (sum(fill.exit_price * fill.quantity for fill in fills) / record.resolved_quantity
-                                  if record.resolved_quantity else None)
-            record.status = "closed" if record.resolved_quantity == record.entry_quantity else "active"
-            record.outcome = ("win" if record.net_pnl > 0 else "loss" if record.net_pnl < 0 else "breakeven") if record.status == "closed" else ""
-            record.closed_at = max(fill.closed_at for fill in fills).isoformat() if record.status == "closed" else None
-            if record.closed_at:
-                record.days_held = (max(fill.closed_at for fill in fills).date() - min(trade.timestamp for trade in buys).date()).days
-            if record.attribution_status != "migrated_historical":
-                record.attribution_status = "explicit_ledger"
-            record.outcome_basis = "execution_net_pnl"
-            changed += 1
-        if changed:
-            tracker._save_all(records)
+            if changed:
+                tracker._save_all(records)
     return changed
+
+
+
+def _recover_execution_signals(data_dir, trades, tracker) -> None:
+    """Publish each missing projection of a committed autonomous buy."""
+    snapshots = [trade.execution_signal for trade in trades if trade.side == "buy" and trade.execution_signal]
+    if not snapshots:
+        return
+
+    from trade_compass_agent.domain.signals import TradingSignal
+    from trade_compass_agent.ops.audit import JsonAuditLog
+    from trade_compass_agent.runtime.tools.signals import _persist_signal, _record_audit
+
+    path = data_dir / "signals.jsonl"
+    signal_ids = {
+        json.loads(line).get("signal_id")
+        for line in (path.read_text(encoding="utf-8").splitlines() if path.exists() else [])
+        if line.strip()
+    }
+    audit = JsonAuditLog(data_dir / "audit.jsonl")
+    audited = {event.payload.get("signal_id") for event in audit.events if event.event_type == "trading_signal"}
+    tracked = {record.signal_id for record in tracker._load_all()}
+    for snapshot in snapshots:
+        signal = TradingSignal.model_validate(snapshot)
+        signal_id = signal.signal_id
+        if signal_id not in signal_ids:
+            _persist_signal(data_dir, signal)
+            signal_ids.add(signal_id)
+        if signal_id not in audited:
+            _record_audit(data_dir, signal, audit=audit)
+            audited.add(signal_id)
+        if signal_id not in tracked:
+            tracker.track_signal(snapshot)
+            tracked.add(signal_id)

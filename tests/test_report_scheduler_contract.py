@@ -186,3 +186,54 @@ def test_prompt_executor_capabilities_reach_model_and_execution_boundary(tmp_pat
     assert executed == ([] if denied else ["get_bars"])
     run = runs.recent_runs(job_id="custom:"+job.id)[0]
     assert run.status == ("degraded" if denied else "completed")
+
+
+def test_revenue_source_failure_survives_in_report_and_job_api(tmp_path, monkeypatch):
+    from trade_compass_agent.runtime.tools import search
+
+    query = "002415 2024 2025 年报 全年营收"
+    failure = json.dumps({"query": query, "error": "annual report source unavailable", "results": []})
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "free")
+    monkeypatch.delenv("WEB_SEARCH_FALLBACK_PROVIDER", raising=False)
+    for backend in ("_web_search_ddg", "_web_search_news"):
+        monkeypatch.setattr(search, backend, lambda **kwargs: failure)
+
+    class Client:
+        name = model = "mock"
+
+        def stream_complete(self, messages, *, tools=None, **kwargs):
+            tool_reply = next((m for m in reversed(messages) if m.role == "tool"), None)
+            if tool_reply is None:
+                assert [schema["function"]["name"] for schema in tools] == ["web_search"]
+                return ChatCompletion(content="", tool_calls=[ToolCall(
+                    "revenue", "web_search", json.dumps({"query": query}),
+                )])
+            assert json.loads(tool_reply.content)["error"] == "annual report source unavailable"
+            return ChatCompletion(content="年报来源暂不可用，缺少两年营收数据，无法比较。")
+
+        complete = stream_complete
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
+                       data_provider="sample", agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Client())
+    monkeypatch.setattr("trade_compass_agent.ops.delivery.DeliveryRouter.deliver", lambda *_: None)
+    monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
+
+    jobs = PromptJobStore(config.data_dir / "scheduler.db")
+    job = jobs.create(name="营收比较", prompt="查找年报并比较两年全年营收。",
+                      schedule="daily 12:00", delivery_channels=())
+    runs = SqliteRunStore(config.data_dir / "scheduler.db")
+    PromptJobExecutor(config, runs, tool_whitelist={"web_search"}).execute(job)
+    (run,) = runs.recent_runs(job_id=f"custom:{job.id}")
+
+    from trade_compass_agent.web.app import create_app
+
+    response = TestClient(create_app()).get(f"/api/jobs/runs/{run.id}")
+    assert response.status_code == 200
+    detail = response.json()
+    verification = detail["step_runs"][0]["data"]["verification"]
+    assert detail["status"] == "degraded"
+    assert "缺少两年营收数据，无法比较" in detail["analysis"]
+    assert verification["execution"] == "completed" and verification["data"] == "insufficient"
+    assert any(finding["code"] == "source_unavailable" and finding["tool"] == "web_search"
+               and finding["scope"] == query for finding in verification["findings"])

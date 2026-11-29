@@ -12,6 +12,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Optional
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 from trade_compass_agent.domain.models import AccountKind
@@ -88,7 +89,7 @@ class TradingSignal(BaseModel):
         description="Skills that influenced this signal (for performance attribution).",
     )
     timestamp: str = Field(
-        default_factory=lambda: datetime.now().isoformat(timespec="seconds"),
+        default_factory=lambda: datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
         description="ISO timestamp of signal creation.",
     )
 

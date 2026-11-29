@@ -173,6 +173,8 @@ class PaperTrade:
     strategy_version: str | None = None
     research_run_id: str | None = None
     source_skills: tuple[str, ...] = ()
+    signal_attribution: str | None = None
+    execution_signal: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)

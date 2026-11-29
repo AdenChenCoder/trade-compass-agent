@@ -120,7 +120,7 @@ def _persist_signal(data_dir: Path, signal: TradingSignal) -> None:
         f.write(signal.model_dump_json() + "\n")
 
 
-def _record_audit(data_dir: Path, signal: TradingSignal) -> None:
+def _record_audit(data_dir: Path, signal: TradingSignal, *, audit: JsonAuditLog | None = None) -> None:
     """Mirror signal to the audit log."""
     from trade_compass_agent.runtime.tools.portfolio import _market_now
 
@@ -134,7 +134,7 @@ def _record_audit(data_dir: Path, signal: TradingSignal) -> None:
             audit_ts = None
     if audit_ts is not None and audit_ts.tzinfo is not None:
         audit_ts = audit_ts.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
-    audit = JsonAuditLog(data_dir / "audit.jsonl")
+    audit = audit if audit is not None else JsonAuditLog(data_dir / "audit.jsonl")
     audit.record(
         event_type="trading_signal",
         summary=f"{signal.symbol} {signal.rating.value} (conf={signal.confidence:.0%})",

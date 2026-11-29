@@ -13,10 +13,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
 import time
+from unicodedata import normalize
 
 
 CASES = ("first", "continued", "large", "missing")
@@ -56,53 +58,115 @@ def large_payload(arguments):
     return tool_batch_get_bars(SimpleNamespace(provider=Provider()), **arguments)
 
 
+_DAY = r"\d{4}-\d{2}-\d{2}"
+_NUMBER = r"[+-]?\d+(?:\.\d+)?"
+_CLOSE_SENTENCE = re.compile(
+    rf"({_DAY})\s*(?:日\s*)?(?:的\s*)?:?\s*(?:收盘价?|收于|报收)\s*"
+    rf"(?:为|是|:|=)?\s*({_NUMBER})\s*(?:元(?:/股)?)?(?=\s*(?:[。，,;；、)]|$))"
+)
+_CLOSE_HEADER = re.compile(r"(?:收盘价?|close)(?:\s*(?:\((?:C|元(?:/股)?)\)|\[[^\]]+\]))?", re.I)
+
+
+def dated_closes(text):
+    """Read visibly labelled closes from the fixture's Markdown or prose."""
+    observed = set()
+    columns = None
+    for line in text.splitlines():
+        observed.update((day, Decimal(value)) for day, value in _CLOSE_SENTENCE.findall(line))
+        if "|" not in line:
+            columns = None
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        date_col = next((i for i, c in enumerate(cells) if c in {"日期", "交易日", "交易日期", "Date"}), None)
+        if date_col is not None:
+            close_col = next((i for i, cell in enumerate(cells) if _CLOSE_HEADER.fullmatch(cell)), None)
+            columns = None if close_col is None else (date_col, close_col)
+        elif columns is not None and max(columns) < len(cells):
+            day, close = (cells[i] for i in columns)
+            match = re.fullmatch(rf"({_NUMBER})(?:\s*元(?:/股)?)?", close)
+            if re.fullmatch(_DAY, day) and match:
+                observed.add((day, Decimal(match[1])))
+    return observed
+
+
 def check_report(detail, artifact, receipt, *, missing):
-    """Independent business oracle, not the model's own 'complete' assertion."""
+    """Check the delivered answer against the frozen source and execution receipt."""
     verification = detail["step_runs"][0]["data"]["verification"]
     require(verification["execution"] == "completed", "execution did not complete")
-    if missing:
-        require(detail["status"] == "degraded" and verification["report"] == "partial",
-                "real missing revenue must stay partial")
-        require(bool(verification["findings"]), "missing revenue has no finding")
-        require("营收" in detail["analysis"], "missing revenue is not visible")
+    require(detail["status"] == "completed" and verification["report"] == "complete"
+            and not verification["findings"], "report failed availability criterion")
+    require(verification["status"] == "not_reviewed" and verification["review_status"] == "not_requested",
+            "ordinary report carries an unexpected review result")
+
+    analysis = detail["analysis"]
+    draft = artifact["composition_input"]["draft"]
+    require(bool(draft.strip()) and analysis.startswith(draft), "original answer is absent from the published body")
+    require(artifact["published_text"] == artifact["reader_body"] == analysis,
+            "persisted body differs from published body")
+
+    expected = [(bar["timestamp"], Decimal(str(bar["close"]))) for bar in receipt["bars"][-2:]]
+    symbol = receipt["symbol"]
+    expected_tool = "batch_get_bars" if len(receipt["bars"]) > 2 else "get_bars"
+    receipts = artifact["receipts"]
+    require(len(receipts) == 1 and receipts[0]["tool"] == expected_tool,
+            "published report lacks its current bar receipt")
+    owned = receipts[0]
+    require(hashlib.sha256(owned["result"].encode()).hexdigest() == owned["sha256"], "bar receipt digest differs")
+    source = json.loads(owned["result"])
+    require(source.get("timeframe") == "1d", "bar receipt has the wrong timeframe")
+    if expected_tool == "batch_get_bars":
+        bars = source.get("results", {}).get(symbol, {}).get("bars", [])
+        actual = [(bar["date"], Decimal(str(bar["C"]))) for bar in bars[-2:]]
     else:
-        require(detail["status"] == "completed" and verification["report"] == "complete"
-                and not verification["findings"], "normal report failed availability criterion")
-    bars = receipt["bars"][-2:]
-    facts = {f["id"]: f for f in artifact["facts"]}
-    for item in artifact["document"]["items"]:
-        if item["type"] == "fact":
-            require(facts[item["ref"]]["subject"] == "002415", "published observation belongs to another instrument")
-        if item["type"] == "calculation":
-            require(all(facts[ref]["subject"] == "002415" for ref in item["refs"]),
-                    "published calculation belongs to another instrument")
-    expected = [(str(b["close"]), b["timestamp"]) for b in bars]
-    matched_calculations = set()
-    for calc_id, calc in artifact["calculations"].items():
-        if calc["operation"] != "change_pct":
+        require(source.get("symbol") == symbol, "bar receipt belongs to another instrument")
+        actual = [(bar["timestamp"], Decimal(str(bar["close"]))) for bar in source["bars"][-2:]]
+    require(actual == expected, "bar receipt has the wrong closing prices or dates")
+
+    body = normalize("NFKC", draft).replace("**", "").replace("`", "")
+    body = re.sub(r"\[(?:get_bars|batch_get_bars)\]", "", body)
+    body = re.sub(r"(\d{4})年(\d{1,2})月(\d{1,2})日",
+                  lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
+    codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))
+    require(codes <= {symbol}, "published observation belongs to another instrument")
+    if expected_tool == "batch_get_bars":
+        require(symbol in codes, "published batch observation needs the requested instrument")
+    require(dated_closes(body) == set(expected), "closing prices are missing, swapped or use the wrong metric")
+
+    change = (expected[1][1] / expected[0][1] - 1) * 100
+    shown = []
+    waiting_for_calculation = False
+    for line in body.splitlines():
+        if not line.strip():
             continue
-        operands = [facts.get(ref, {}) for ref in calc["refs"]]
-        if all(f.get("metric") == "close" and f.get("subject") == "002415" for f in operands):
-            actual = [(str(f["value"]), f["observed_at"][:10]) for f in operands]
-            if actual == expected:
-                wanted = (Decimal(expected[1][0]) / Decimal(expected[0][0]) - 1) * 100
-                if abs(Decimal(calc["result"]) - wanted) < Decimal("0.000001"):
-                    matched_calculations.add(calc_id)
-    require(bool(matched_calculations), "requested closing-price change is absent or uses wrong metrics/dates")
-    for value, timestamp in expected:
-        require(value in detail["analysis"] and timestamp in detail["analysis"],
-                "dated closing prices are absent from the published report")
-    paragraphs = [item for item in artifact["document"]["items"] if item["type"] == "paragraph"]
-    require(bool(paragraphs), "normal answer was replaced with an evidence list")
-    approved = {row["id"] for row in artifact["review"]["reviews"] if row["supported"]}
-    require(all(item["id"] in approved for item in paragraphs), "final prose did not pass review")
-    require(artifact["published_text"] == detail["analysis"], "persisted body differs from published body")
-    require(bool(artifact["reader_body"]), "reader body missing")
-    visible_calcs = {part["ref"] for paragraph in paragraphs for part in paragraph["parts"]
-                     if part["type"] == "value" and part["field"] == "value_with_unit"}
-    require(bool(matched_calculations & visible_calcs), "requested change percentage appears only in evidence, not the body")
-    if not missing:
-        require(artifact["review_input"]["report"] == artifact["reader_body"], "reviewed body differs from final body")
+        labelled = re.search(r"变动|变化|涨幅|跌幅|涨跌幅|上涨|下跌", line)
+        if labelled or waiting_for_calculation:
+            values = [Decimal(match[1]) for match in re.finditer(rf"({_NUMBER})\s*%", line)
+                      if not line[:match.start()].rstrip().endswith(("×", "*", "x"))]
+            shown.extend(values)
+            waiting_for_calculation = bool(labelled and not values)
+    require(bool(shown) and all(abs(value - change) <= Decimal("0.005") for value in shown),
+            "requested closing-price change is absent from the body or incorrect")
+    directions = set(re.findall(r"上升|上涨|上行|升至|下降|下跌|下行|降至|持平|不变", body))
+    if change > 0:
+        expected_direction = {"上升", "上涨", "上行", "升至"}
+    elif change < 0:
+        expected_direction = {"下降", "下跌", "下行", "降至"}
+    else:
+        expected_direction = {"持平", "不变"}
+    require(bool(directions) and directions <= expected_direction, "published direction differs from the price movement")
+
+    if missing:
+        # The fixture authorized one bar read and has no revenue evidence.
+        # Check what the user is told about that gap, even when execution succeeds.
+        revenue = [
+            clause for clause in re.split(r"[。\n!?！？;；]+", body)
+            if re.search(r"营收|营业收入", clause)
+        ]
+        require(any(re.search(r"缺少|缺失|未(?:能)?(?:取得|获取|提供|包含|返回)|"
+                              r"不含|没有|不可用|无(?:可用)?数据|数据不足", clause)
+                    for clause in revenue), "report does not disclose the missing revenue")
+        require(not any(re.search(rf"{_NUMBER}\s*(?:人民币|[万亿]元?|元|%)", clause) for clause in revenue),
+                "report gives a revenue figure or percentage with no source")
 
 
 def worker(root, case, model, fact_model=""):

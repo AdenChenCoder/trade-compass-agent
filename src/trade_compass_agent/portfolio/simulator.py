@@ -490,7 +490,7 @@ class JsonPaperPortfolio(PaperPortfolio):
                 before_record(self)
             super().record(trade)
             with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(_trade_payload(trade), ensure_ascii=False) + "\n")
+                f.write(json.dumps(_trade_payload(trade, for_ledger=True), ensure_ascii=False) + "\n")
 
     def persist_trade_metadata(self, decision_ids_by_trade: dict[str, str]) -> bool:
         """Atomically persist IDs for legacy rows without changing trade semantics."""
@@ -523,7 +523,7 @@ class JsonPaperPortfolio(PaperPortfolio):
                 for trade in trades
             ]
             content = "\n".join(
-                json.dumps(_trade_payload(trade), ensure_ascii=False) for trade in enriched
+                json.dumps(_trade_payload(trade, for_ledger=True), ensure_ascii=False) for trade in enriched
             ) + "\n"
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
             fd_open = True
@@ -566,6 +566,8 @@ class JsonPaperPortfolio(PaperPortfolio):
                     strategy_version=raw.get("strategy_version"),
                     research_run_id=raw.get("research_run_id"),
                     source_skills=tuple(raw.get("source_skills") or []),
+                    signal_attribution=raw.get("signal_attribution"),
+                    execution_signal=raw.get("execution_signal"),
                     price_source=str(raw.get("price_source") or "legacy_import"),
                     price_as_of=(
                         datetime.fromisoformat(raw["price_as_of"])
@@ -596,7 +598,7 @@ def _legacy_trade_id(raw: dict, line_number: int) -> str:
     return f"legacy-{digest}"
 
 
-def _trade_payload(trade: PaperTrade) -> dict:
+def _trade_payload(trade: PaperTrade, *, for_ledger: bool = False) -> dict:
     return {
         "trade_id": trade.trade_id,
         "decision_id": trade.decision_id,
@@ -620,4 +622,6 @@ def _trade_payload(trade: PaperTrade) -> dict:
         "is_st": trade.is_st,
         "is_t0": trade.is_t0,
         "price_limit_pct": trade.price_limit_pct,
+        **({"signal_attribution": trade.signal_attribution} if for_ledger and trade.signal_attribution else {}),
+        **({"execution_signal": trade.execution_signal} if for_ledger and trade.execution_signal else {}),
     }

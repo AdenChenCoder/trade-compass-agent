@@ -460,6 +460,7 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
 
     trade = PaperTrade(
         **signal_ref,
+        execution_signal=auto_signal.model_dump(mode="json") if auto_signal is not None else None,
         symbol=symbol,
         account=acct,
         side=side,
@@ -518,16 +519,6 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
             elif rules.board not in ("科创板", "北交所") and quantity % rules.min_lot:
                 if quantity != current_portfolio._position_qty(symbol, acct):
                     raise TradeRejected("零股卖出须一次性卖出该标的剩余持仓", "invalid_lot_size")
-        if auto_signal is not None:
-            from trade_compass_agent.runtime.tools.signals import (
-                _persist_signal,
-                _record_audit,
-                _track_signal,
-            )
-
-            _persist_signal(stack.config.data_dir, auto_signal)
-            _record_audit(stack.config.data_dir, auto_signal)
-            _track_signal(stack.config.data_dir, auto_signal)
 
     try:
         portfolio.record(trade, before_record=validate_execution)
@@ -536,7 +527,7 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
     except ValueError as exc:
         return json.dumps({"error": str(exc), "trade_rejected": True}, ensure_ascii=False)
 
-    # Once portfolio.record succeeds, the fill and any auto_signal are authoritative on disk.
+    # Publish recoverable signal records only after the authoritative fill is committed.
     try:
         _update_signal_tracker(stack.config.data_dir, portfolio)
     except BaseException as exc:

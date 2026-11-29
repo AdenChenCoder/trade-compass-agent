@@ -110,17 +110,20 @@ def resolve_pending_with_market(
         return {}, f"[{pending.job_id} {pending.run_date}] {pending.summary}{suffix}"
 
     eligible_snapshots: list[dict[str, Any]] = []
+    unresolved: list[dict[str, Any]] = []
     for snap in positions:
-        symbol = snap.get("symbol")
-        if not symbol or snap.get("price_is_fresh") is False:
-            continue
-        baseline = snap.get("pnl_pct", 0)
-        if not isinstance(baseline, (int, float)) or isinstance(baseline, bool) or not math.isfinite(baseline):
-            continue
-        eligible_snapshots.append(snap)
+        baseline = snap.get("pnl_pct")
+        if (
+            not snap.get("symbol") or snap.get("price_is_fresh") is False
+            or not isinstance(baseline, (int, float)) or isinstance(baseline, bool)
+            or not math.isfinite(baseline)
+        ):
+            unresolved.append({"symbol": snap.get("symbol"), "account": snap.get("account"), "reason": "missing_baseline"})
+        else:
+            eligible_snapshots.append(snap)
 
     if not eligible_snapshots:
-        return {}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（盘前无实时估值基线）"
+        return {"unresolved_positions": unresolved}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（盘前无实时估值基线）"
 
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.runtime.market_stack import MarketStack
@@ -134,11 +137,10 @@ def resolve_pending_with_market(
 
     comparisons: list[str] = []
     actuals: dict[str, Any] = {"positions": [], "alerts": extract_alerts(predictions)}
-    deferred_for_fresh_quote = False
 
     for snap in eligible_snapshots:
         symbol = snap["symbol"]
-        predicted_pnl = float(snap.get("pnl_pct", 0))
+        predicted_pnl = float(snap["pnl_pct"])
         acct_filter = snap.get("account")
         matches = [
             p for p in current_positions
@@ -146,11 +148,13 @@ def resolve_pending_with_market(
             and (not acct_filter or _position_account(p) == acct_filter)
         ]
         if len(matches) > 1:
+            unresolved.append({"symbol": symbol, "account": acct_filter, "reason": "ambiguous_account"})
             continue
         held = matches[0] if matches else None
         if held is None:
             actuals["positions"].append({
                 "symbol": symbol,
+                **({"account": acct_filter} if acct_filter else {}),
                 "predicted_pnl_pct": round(predicted_pnl, 2),
                 "status": "closed",
             })
@@ -158,7 +162,7 @@ def resolve_pending_with_market(
             continue
 
         if getattr(held, "price_is_fresh", True) is False:
-            deferred_for_fresh_quote = True
+            unresolved.append({"symbol": symbol, "account": _position_account(held), "reason": "stale_quote"})
             continue
         actual_pnl = (
             (held.last_price / held.avg_cost - 1) * 100
@@ -179,10 +183,11 @@ def resolve_pending_with_market(
         if abs(delta) >= 2.0:
             comparisons.append(f"{symbol} {predicted_pnl:+.1f}%→{actual_pnl:+.1f}% ({delta:+.1f}%)")
 
-    if not actuals["positions"]:
-        if deferred_for_fresh_quote and (today - run_date).days <= 5:
-            return None
-        return {}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（现价未刷新，已归档）"
+    if (today - run_date).days <= 5 and any(row["reason"] == "stale_quote" for row in unresolved):
+        return None
+
+    if unresolved:
+        actuals["unresolved_positions"] = unresolved
 
     if comparisons:
         shown = comparisons[:6]
@@ -190,7 +195,11 @@ def resolve_pending_with_market(
         if len(comparisons) > 6:
             lesson += f" 等{len(comparisons)}只"
     else:
-        lesson = f"[{pending.job_id} {pending.run_date}] {pending.summary}（持仓变动<2%）"
+        lesson = f"[{pending.job_id} {pending.run_date}] {pending.summary}"
+        if actuals["positions"]:
+            lesson += "（已核实持仓变动<2%）" if unresolved else "（持仓变动<2%）"
+    if unresolved:
+        lesson += f"（已核实 {len(actuals['positions'])}/{len(positions)} 只持仓，{len(unresolved)} 只未核实）"
 
     return actuals, lesson
 

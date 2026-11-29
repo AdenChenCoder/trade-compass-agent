@@ -167,7 +167,7 @@ class TestFollowThroughBearish:
         from trade_compass_agent.domain import AuditEvent, Bar
 
         bars = []
-        base_date = datetime(2025, 1, 1)
+        base_date = datetime(2025, 1, 2)
         for i in range(10):
             bars.append(Bar(
                 symbol="600519",
@@ -203,7 +203,7 @@ class TestFollowThroughBearish:
         from trade_compass_agent.domain import AuditEvent, Bar
 
         bars = []
-        base_date = datetime(2025, 1, 1)
+        base_date = datetime(2025, 1, 2)
         for i in range(10):
             bars.append(Bar(
                 symbol="600519",

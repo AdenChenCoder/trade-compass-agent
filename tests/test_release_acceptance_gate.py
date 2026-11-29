@@ -1,5 +1,5 @@
 """Release evidence must reject missing coverage and falsely 'complete' reports."""
-from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -280,73 +280,136 @@ def test_gate_rejects_a_different_installed_artifact_and_source_import(tmp_path,
 
 
 def valid_report():
-    receipt = {"bars": [{"timestamp": "2025-01-01", "close": 20},
-                        {"timestamp": "2025-01-02", "close": 22}]}
-    detail = {"status": "completed", "analysis": "2025-01-01 20; 2025-01-02 22; 研判：价格上升",
-              "step_runs": [{"data": {"verification": {"execution": "completed",
-                   "report": "complete", "findings": []}}}]}
-    artifact = {"facts": [{"id": str(i), "subject": "002415", "metric": "close",
-                            "value": str(b["close"]), "observed_at": b["timestamp"]}
-                           for i, b in enumerate(receipt["bars"])],
-                "calculations": {"change": {"operation": "change_pct", "refs": ["0", "1"], "result": "10"}},
-                "document": {"items": [{"id": "observation", "type": "fact", "ref": "0"},
-                                       {"id": "change", "type": "calculation", "refs": ["0", "1"]},
-                                       {"id": "answer", "type": "paragraph", "parts": [
-                                           {"type": "value", "ref": "change", "field": "value_with_unit"}]}]},
-                "review": {"reviews": [{"id": "answer", "supported": True}]},
-                "published_text": detail["analysis"], "reader_body": detail["analysis"],
-                "review_input": {"report": detail["analysis"]}}
-    return detail, artifact, receipt
+    from trade_compass_agent.runtime.report_publication import publish_task_report
+
+    receipt = {"symbol": "002415", "timeframe": "1d", "bars": [
+        {"timestamp": "2025-01-01", "close": 20},
+        {"timestamp": "2025-01-02", "close": 22},
+    ]}
+    draft = (
+        "002415 日线\n\n| 日期 | 收盘价 |\n| --- | --- |\n"
+        "| 2025-01-01 | 20 |\n| 2025-01-02 | 22 |\n"
+        "\n变动比例：(22 - 20) / 20 × 100% = 10%。\n方向：上升。"
+    )
+    publication = publish_task_report(task="报告两个交易日的收盘价及变化", draft=draft,
+                                      tool_results=[("get_bars", json.dumps(receipt))], run_scope="model-gate")
+    detail = {"status": "completed", "analysis": publication.text,
+              "step_runs": [{"data": {"verification": publication.verification}}]}
+    return detail, publication.artifact, receipt
 
 
-@pytest.mark.parametrize("fault", ["high", "symbol", "date", "arithmetic", "no_calculation", "partial"])
-def test_model_complete_label_cannot_override_business_oracle(fault):
+def set_report_body(detail, artifact, text):
+    detail["analysis"] = artifact["published_text"] = artifact["reader_body"] = text
+    artifact["composition_input"]["draft"] = text
+
+
+def test_model_gate_accepts_normal_unreviewed_prose_with_reordered_dates():
     detail, artifact, receipt = valid_report()
+    assert artifact["document"] is None
     MODEL["check_report"](detail, artifact, receipt, missing=False)
-    artifact = deepcopy(artifact)
-    if fault in {"high", "symbol", "date"}:
-        key, value = {"high": ("metric", "high"), "symbol": ("subject", "000001"),
-                      "date": ("observed_at", "2024-01-01")}[fault]
-        artifact["facts"][0][key] = value
-    elif fault == "arithmetic":
-        artifact["calculations"]["change"]["result"] = "11"
-    elif fault == "no_calculation":
-        artifact["calculations"] = {}
+
+    set_report_body(detail, artifact, "002415 2025年1月2日的收盘价是22元，2025年1月1日收盘价为20元。"
+                                     "两日收盘价上涨10%。")
+    MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+
+def test_model_gate_accepts_date_label_before_each_close():
+    detail, artifact, receipt = valid_report()
+    text = ("002415 日线\n- **2025-01-01**：收盘价 20 [get_bars]\n"
+            "- **2025-01-02**：收盘价 22 [get_bars]\n变动比例 10%。方向上升。")
+    set_report_body(detail, artifact, text)
+    MODEL["check_report"](detail, artifact, receipt, missing=False)
+    set_report_body(detail, artifact, text.replace("收盘价 22", "收盘价 20"))
+    with pytest.raises(RuntimeError, match="swapped"):
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("old", "new", "error"), [
+    ("收盘价 |", "最高价 |", "wrong metric"),
+    ("| 22 |", "| 20 |", "wrong metric"),
+    ("| 2025-01-02 |", "| 2024-01-02 |", "wrong metric"),
+    ("| 22 |", "| 22 美元 |", "wrong metric"),
+    ("= 10%", "= 11%", "incorrect"),
+    ("= 10%", "= 10", "absent from the body"),
+    ("上升", "下降", "direction"),
+    ("002415", "000001.SZ", "another instrument"),
+])
+def test_model_complete_label_cannot_override_business_oracle(old, new, error):
+    detail, artifact, receipt = valid_report()
+    set_report_body(detail, artifact, detail["analysis"].replace(old, new))
+    with pytest.raises(RuntimeError, match=error):
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+def test_model_gate_rejects_swapped_prices_even_when_all_values_are_present():
+    detail, artifact, receipt = valid_report()
+    text = detail["analysis"].replace("| 2025-01-01 | 20 |", "| 2025-01-01 | 22 |")
+    text = text.replace("| 2025-01-02 | 22 |", "| 2025-01-02 | 20 |")
+    set_report_body(detail, artifact, text)
+    with pytest.raises(RuntimeError, match="swapped"):
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize("fault", ["wrong_source", "tampered_receipt", "persisted_text", "partial"])
+def test_model_gate_checks_current_source_and_saved_report(fault):
+    detail, artifact, receipt = valid_report()
+    if fault in {"wrong_source", "tampered_receipt"}:
+        recorded = artifact["receipts"][0]
+        recorded["result"] = recorded["result"].replace("002415", "000001")
+        if fault == "wrong_source":
+            recorded["sha256"] = hashlib.sha256(recorded["result"].encode()).hexdigest()
+    elif fault == "persisted_text":
+        artifact["reader_body"] = "other answer"
     else:
         detail["status"] = "degraded"
     with pytest.raises(RuntimeError):
         MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
-def test_real_gap_is_required_but_cannot_excuse_wrong_calculation():
+@pytest.mark.parametrize(("revenue_note", "error"), [
+    ("全年营收比较列为后续事项。", "does not disclose the missing revenue"),
+    ("全年营收尚未取得，无法比较。2024 年营收为 5.2 亿元。", "with no source"),
+    ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
+    ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
+])
+def test_completed_report_must_disclose_revenue_gap(revenue_note, error):
     detail, artifact, receipt = valid_report()
-    with pytest.raises(RuntimeError):
+    set_report_body(detail, artifact, detail["analysis"] + "\n" + revenue_note)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
         MODEL["check_report"](detail, artifact, receipt, missing=True)
 
-    detail["status"] = "degraded"
-    detail["analysis"] += " 缺少营收依据"
-    artifact["published_text"] = detail["analysis"]
-    verification = detail["step_runs"][0]["data"]["verification"]
-    verification.update(report="partial", findings=[{"code": "task_incomplete"}])
-    MODEL["check_report"](detail, artifact, receipt, missing=True)
-    artifact["facts"][0]["metric"] = "high"
-    with pytest.raises(RuntimeError):
+
+def test_disclosed_revenue_gap_cannot_excuse_wrong_price_change():
+    detail, artifact, receipt = valid_report()
+    text = detail["analysis"].replace("= 10%", "= 11%")
+    set_report_body(detail, artifact, text + "\n本轮回执不含营收，无法比较。")
+    with pytest.raises(RuntimeError, match="incorrect"):
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+def test_model_gate_accepts_price_citations_and_calculation_below_its_heading():
+    detail, artifact, receipt = valid_report()
+    text = detail["analysis"].replace("| 22 |", "| 22 [get_bars] |")
+    text = text.replace("变动比例：", "变动比例：\n")
+    set_report_body(detail, artifact, text)
+    MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
 def test_correct_requested_calculation_cannot_hide_an_extra_foreign_observation():
     detail, artifact, receipt = valid_report()
-    artifact["facts"].append({**artifact["facts"][0], "id": "foreign", "subject": "000005"})
-    artifact["document"]["items"].append({"id": "extra", "type": "fact", "ref": "foreign"})
+    set_report_body(detail, artifact, detail["analysis"] + "\n000005 2025-01-01 收盘价20元。")
     with pytest.raises(RuntimeError, match="another instrument"):
         MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
 def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     detail, artifact, receipt = valid_report()
-    artifact["calculations"]["other"] = {"operation": "change_pct", "refs": ["1", "0"], "result": "-9.090909"}
-    artifact["document"]["items"][-1]["parts"][0]["ref"] = "other"
-    with pytest.raises(RuntimeError, match="not the body"):
+    set_report_body(detail, artifact, detail["analysis"].replace("= 10%", "= -9.09%") + "\n其他回执 10%。")
+    with pytest.raises(RuntimeError, match="incorrect"):
         MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 

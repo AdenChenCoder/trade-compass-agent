@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -17,7 +16,6 @@ from trade_compass_agent.concurrency import atomic_write, file_transaction
 from trade_compass_agent.evaluation.signal_execution import reconcile_signal_executions
 from trade_compass_agent.evaluation.signal_tracker import ENTRY_SIGNAL_RATINGS, SignalTracker
 from trade_compass_agent.portfolio import JsonPaperPortfolio
-from trade_compass_agent.portfolio.simulator import _trade_payload
 from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
 _CST = ZoneInfo("Asia/Shanghai")
@@ -88,7 +86,7 @@ def reconcile_historical_signals(
         ]
         entry_candidates = [
             r for r in records
-            if r.status == "pending" and not r.entry_trade_ids and r.rating.lower() in ENTRY_SIGNAL_RATINGS
+            if r.status in {"pending", "expired"} and not r.entry_trade_ids and r.rating.lower() in ENTRY_SIGNAL_RATINGS
         ]
         unlinked_buys = [t for t in portfolio.trades if t.side == "buy" and not t.signal_id]
 
@@ -152,7 +150,7 @@ def reconcile_historical_signals(
 
         would_expire_count = 0
         for r in entry_candidates:
-            if r.signal_id in matched_signal_ids:
+            if r.status != "pending" or r.signal_id in matched_signal_ids:
                 continue
             sig_dt = _to_cst_naive(r.emitted_at)
             if sig_dt is None or sig_dt.date() >= target_day:
@@ -196,34 +194,25 @@ def reconcile_historical_signals(
 
         if matched_trade_to_signal and ledger_path.exists():
             rewritten_lines: list[str] = []
-            for t in portfolio.trades:
-                sig_id = matched_trade_to_signal.get(t.trade_id)
-                if sig_id and not t.signal_id:
-                    sig_obj = signal_by_id[sig_id]
-                    t = replace(
-                        t,
-                        signal_id=sig_id,
-                        source_skills=tuple(sig_obj.source_skills or ()),
-                        strategy_id=sig_obj.strategy_id,
-                        strategy_version=sig_obj.strategy_version,
-                        research_run_id=sig_obj.research_run_id,
-                    )
-                    payload = {**_trade_payload(t), "signal_attribution": "migrated_historical"}
-                else:
-                    payload = _trade_payload(t)
-                rewritten_lines.append(json.dumps(payload, ensure_ascii=False))
-            atomic_write(ledger_path, "\n".join(rewritten_lines) + ("\n" if rewritten_lines else ""))
-
-        changed_meta = False
-        for r in records:
-            if r.signal_id in matched_signal_ids:
-                r.attribution_status = "migrated_historical"
-                changed_meta = True
-            elif r.status == "pending" and not r.entry_trade_ids and r.rating.lower() not in ENTRY_SIGNAL_RATINGS:
-                r.status = "observed"
-                changed_meta = True
-        if changed_meta:
-            tracker._save_all(records)
+            trades = iter(portfolio.trades)
+            for line in ledger_path.read_text(encoding="utf-8").splitlines(keepends=True):
+                if line.strip():
+                    trade = next(trades)
+                    sig_id = matched_trade_to_signal.get(trade.trade_id)
+                    if sig_id:
+                        signal = signal_by_id[sig_id]
+                        payload = json.loads(line)
+                        payload.update(
+                            trade_id=trade.trade_id,
+                            signal_id=sig_id,
+                            signal_attribution="migrated_historical",
+                        )
+                        for key in ("source_skills", "strategy_id", "strategy_version", "research_run_id"):
+                            if value := getattr(signal, key):
+                                payload[key] = value
+                        line = json.dumps(payload, ensure_ascii=False) + "\n"
+                rewritten_lines.append(line)
+            atomic_write(ledger_path, "".join(rewritten_lines))
 
     refreshed_portfolio = (
         JsonPaperPortfolio(ledger_path, costs=costs)
