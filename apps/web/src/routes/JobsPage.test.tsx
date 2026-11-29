@@ -170,3 +170,25 @@ it("opens the selected time, preserves its draft across views, and shows only sa
   expect(api.updateSchedulerConfig).not.toHaveBeenCalled();
   expect(api.runJob).not.toHaveBeenCalled();
 });
+
+it("renders run status badges and custom job source labels without falling back to unknown status", async () => {
+  vi.mocked(api.fetchJobs).mockResolvedValue([]);
+  vi.mocked(api.fetchCustomJobs).mockResolvedValue([
+    { id: "c1", name: "收盘题材巡检", prompt: "复盘题材", schedule: "trading_day 15:20", enabled: true, delivery_channels: ["web_log"], trading_day_only: true, created_by: "agent", created_at: null },
+  ]);
+  vi.mocked(api.fetchJobRuns).mockResolvedValue([
+    { id: "r-ok", job_id: "custom:c1", status: "completed", started_at: "2026-11-10T15:20:00Z", ok: true, message: "巡检完成" },
+    { id: "r-int", job_id: "premarket", status: "interrupted", started_at: "2026-11-10T08:50:00Z", ok: false, message: "调度中断" },
+  ]);
+  vi.mocked(api.fetchSchedulerConfig).mockResolvedValue({ enabled: true, timezone: "Asia/Shanghai", premarket_time: "08:50", morning_plan_time: "09:15", close_time: "15:10", eod_review_time: "15:30", postmarket_time: "16:30", weekly_day: "sat", weekly_time: "10:00" });
+  view = document.createElement("div"); document.body.append(view); root = createRoot(view);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  expect(view.querySelector('#custom-jobs')?.textContent).toContain('Agent 创建');
+  await click('[role="tab"][id$="-history"]');
+  const recentRunsText = view.querySelector('#recent-runs')?.textContent ?? '';
+  expect(recentRunsText).toContain('收盘题材巡检（自建）');
+  expect(recentRunsText).toContain('已完成');
+  expect(recentRunsText).toContain('已中断');
+  expect(recentRunsText).not.toContain('状态未知');
+});

@@ -1,9 +1,11 @@
+import { executionLabels } from "../../../shared/execution-labels";
+import { ConfirmButton } from "@/components/ui/ConfirmButton";
 import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { JobDeliveryChannels } from "@/components/JobDeliveryChannels";
 import { PageHeading } from "@/components/layout/PageHeading";
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CalendarDays, ChevronDown, ChevronRight, Clock, History, ListChecks, Moon, Sunrise, Sunset, Sun, Loader2, Pause, Play, Plus, Save, Settings2, Trash2 } from "lucide-react";
+import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CalendarDays, ChevronDown, ChevronRight, Clock, History, ListChecks, Moon, Sunrise, Sunset, Sun, Loader2, Play, Plus, Save, Settings2, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { motion } from "motion/react";
@@ -67,32 +69,53 @@ const DAY_STATIONS = [
   { key: "eod_review_time", label: "盘后复盘", icon: Moon },
   { key: "postmarket_time", label: "盘后归档", icon: CalendarDays },
 ] as const;
+const WEEKDAYS = { mon: "一", tue: "二", wed: "三", thu: "四", fri: "五", sat: "六", sun: "日" } as const;
+const JOB_NAMES: Record<string, string> = {
+  premarket: "盘前检查", morning_plan: "晨间计划", close: "收盘检查",
+  eod_review: "盘后复盘", postmarket: "盘后归档", weekly: "周度回顾", autonomous_trading: "自主交易",
+};
+const JOB_CREATOR_LABELS: Record<string, string> = {
+  user: "手动创建",
+  agent: "Agent 创建",
+  cli: "命令行",
+  scheduler: "定时调度",
+  background_review: "后台复盘",
+  dreaming: "后台归纳",
+  builtin: "内置",
+  project: "内置",
+};
+const scheduleSelect = "h-10 w-full rounded-md border border-input bg-background px-3 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring";
 const JOB_ICONS = { premarket: Sunrise, morning_plan: Sun, close: Sunset, eod_review: Moon, postmarket: CalendarDays, weekly: CalendarDays, autonomous_trading: Clock };
 function cadenceLabel(cadence: string) {
   if (cadence === "trading_session 30m") return "交易日盘中 · 8 轮";
   const daily = /^trading_day (\d{2}:\d{2})$/.exec(cadence);
   if (daily) return `交易日 · ${daily[1]}`;
+  const everyDay = /^cron (\d{1,2}) (\d{1,2}) \* \* \*$/.exec(cadence);
+  if (everyDay) return `每天 · ${everyDay[2].padStart(2, "0")}:${everyDay[1].padStart(2, "0")}`;
   const weekly = /^(mon|tue|wed|thu|fri|sat|sun) (\d{2}:\d{2})$/.exec(cadence);
-  if (weekly) return `每周${({mon:"一",tue:"二",wed:"三",thu:"四",fri:"五",sat:"六",sun:"日"} as Record<string,string>)[weekly[1]]} · ${weekly[2]}`;
+  if (weekly) return `每周${WEEKDAYS[weekly[1] as keyof typeof WEEKDAYS]} · ${weekly[2]}`;
   return cadence;
 }
 
 function RunStatusBadge({ status }: { status: string }) {
   switch (status) {
     case "completed":
-      return <Badge variant="outline">成功</Badge>;
+    case "ok":
+      return <Badge variant="outline">{executionLabels[status]}</Badge>;
     case "degraded":
-      return <Badge className="border-amber-300 bg-amber-500/15 text-amber-700 dark:text-amber-300">降级</Badge>;
+    case "interrupted":
+      return <Badge className="border-amber-300 bg-amber-500/15 text-amber-700 dark:text-amber-300">{executionLabels[status]}</Badge>;
     case "running":
-      return <Badge className="animate-pulse bg-blue-500/15 text-blue-600 dark:text-blue-300 border-blue-300">运行中</Badge>;
+      return <Badge className="animate-pulse bg-blue-500/15 text-blue-600 dark:text-blue-300 border-blue-300">{executionLabels[status]}</Badge>;
     case "queued":
-      return <Badge variant="secondary">排队中</Badge>;
     case "skipped":
-      return <Badge variant="secondary">跳过</Badge>;
+      return <Badge variant="secondary">{executionLabels[status]}</Badge>;
+    case "failed":
+    case "error":
     case "timed_out":
-      return <Badge variant="destructive">超时</Badge>;
+      return <Badge variant="destructive">{executionLabels[status]}</Badge>;
     default:
-      return <Badge variant="destructive">失败</Badge>;
+      return <Badge variant="secondary">{executionLabels[status] ?? "状态未知"}</Badge>;
   }
 }
 
@@ -159,7 +182,7 @@ function formatStepData(step: StepRun): string | null {
 
   // Dreaming
   if (data.patterns !== undefined) {
-    return `Patterns: ${data.patterns}, Promoted: ${data.promoted}, Insights: ${data.insights}`;
+    return `发现规律 ${data.patterns} 条 · 采纳 ${data.promoted} 条 · 提炼洞察 ${data.insights} 条`;
   }
 
   // Fallback: show raw JSON for non-empty data
@@ -217,10 +240,10 @@ function StepRunCard({ step }: { step: StepRun }) {
 }
 
 function formatJobLabel(jobId: string, customJobs: CustomJob[]): string {
-  if (!jobId.startsWith("custom:")) return jobId;
+  if (!jobId.startsWith("custom:")) return JOB_NAMES[jobId] ?? jobId;
   const customId = jobId.slice("custom:".length);
   const job = customJobs.find((j) => j.id === customId);
-  return job ? `${job.name} (自建)` : `custom:${customId.slice(0, 8)}…`;
+  return job ? `${job.name}（自建）` : `custom:${customId.slice(0, 8)}…`;
 }
 
 function JobCadence({ cadence }: { cadence: string }) {
@@ -288,7 +311,7 @@ function RunRow({
               <div className="grid gap-x-8 gap-y-1 text-xs sm:grid-cols-2">
                 <div>
                   <span className="text-muted-foreground">状态：</span>
-                  {currentRun.status}
+                  {executionLabels[currentRun.status] ?? "状态未知"}
                 </div>
                 <div>
                   <span className="text-muted-foreground">开始：</span>
@@ -374,10 +397,19 @@ export function JobsPage() {
   const [newJob, setNewJob] = useState({
     name: "",
     prompt: "",
-    schedule: "",
+    frequency: "trading_day",
+    time: "14:30",
+    weekday: "mon",
+    expression: "",
     trading_day_only: false,
     delivery_channels: ["web_log"] as string[],
   });
+
+  const [hour, minute] = newJob.time.split(":");
+  const customSchedule = newJob.frequency === "advanced" ? newJob.expression.trim()
+    : !newJob.time ? ""
+    : newJob.frequency === "daily" ? `cron ${Number(minute)} ${Number(hour)} * * *`
+    : `${newJob.frequency === "weekly" ? newJob.weekday : "trading_day"} ${newJob.time}`;
 
   const jobsQuery = useQuery({
     queryKey: ["jobs"],
@@ -411,6 +443,7 @@ export function JobsPage() {
   }, [schedulerQuery.data]);
 
   const runMutation = useMutation({
+    mutationKey: ["trigger-job"],
     mutationFn: runJob,
     onSuccess: (result) => {
       if (result.status === "running" || result.status === "queued") {
@@ -443,12 +476,15 @@ export function JobsPage() {
   const createMutation = useMutation({
     mutationFn: createCustomJob,
     onSuccess: (result) => {
-      toast.success(`已创建: ${result.name}`);
+      toast.success(`已创建：${result.name}`);
       setShowAddForm(false);
       setNewJob({
         name: "",
         prompt: "",
-        schedule: "",
+        frequency: "trading_day",
+        time: "14:30",
+        weekday: "mon",
+        expression: "",
         trading_day_only: false,
         delivery_channels: ["web_log"],
       });
@@ -476,6 +512,7 @@ export function JobsPage() {
   });
 
   const runCustomMutation = useMutation({
+    mutationKey: ["trigger-custom-job"],
     mutationFn: runCustomJob,
     onSuccess: (result) => {
       if (result.status === "running" || result.status === "queued") {
@@ -490,6 +527,15 @@ export function JobsPage() {
     onError: (err: unknown) => {
       toast.error(err instanceof Error ? err.message : "触发失败");
     },
+  });
+
+  const pendingJobs = useMutationState<string | undefined>({
+    filters: { mutationKey: ["trigger-job"], status: "pending" },
+    select: mutation => mutation.state.variables as string | undefined,
+  });
+  const pendingCustomJobs = useMutationState<string | undefined>({
+    filters: { mutationKey: ["trigger-custom-job"], status: "pending" },
+    select: mutation => mutation.state.variables as string | undefined,
   });
 
   const channelsMutation = useMutation({
@@ -589,11 +635,11 @@ export function JobsPage() {
                             size="sm"
                             variant="outline"
                             className="job-run-button"
-                            disabled={!job.enabled || runMutation.isPending}
+                            disabled={!job.enabled || pendingJobs.includes(job.id)}
                             aria-label={`运行 ${job.name}`}
                             onClick={() => runMutation.mutate(job.id)}
                           >
-                            {runMutation.isPending ? (
+                            {pendingJobs.includes(job.id) ? (
                               <Loader2 className="mr-1 h-3 w-3 animate-spin" />
                             ) : (
                               <Play className="mr-1 h-3 w-3" />
@@ -653,12 +699,12 @@ export function JobsPage() {
                             </p>
                           </div>
                         </TableCell>
-                        <TableCell><JobCadence cadence={cj.schedule} /></TableCell>
+                        <TableCell><JobCadence cadence={cj.schedule} />{cj.trading_day_only && !cj.schedule.startsWith("trading_day ") ? <small className="text-xs text-muted-foreground">仅交易日</small> : null}</TableCell>
                         <TableCell>
                           <JobDeliveryChannels name={cj.name} channels={cj.delivery_channels} disabled={channelsMutation.isPending} onChange={delivery_channels => channelsMutation.mutateAsync({ id: cj.id, delivery_channels })} />
                         </TableCell>
                         <TableCell>
-                          <Badge variant="outline">{cj.created_by}</Badge>
+                          <Badge variant="outline">{JOB_CREATOR_LABELS[cj.created_by] ?? cj.created_by}</Badge>
                         </TableCell>
                         <TableCell>
                           <JobEnabled enabled={cj.enabled} inactive="暂停" />
@@ -675,28 +721,32 @@ export function JobsPage() {
                                 toggleMutation.mutate({ id: cj.id, enabled: !cj.enabled })
                               }
                             >
-                              <Pause className="h-3 w-3" />
+                              {cj.enabled ? "暂停" : "恢复"}
                             </Button>
                             <Button
                               type="button"
                               size="sm"
                               variant="ghost"
-                              disabled={!cj.enabled || runCustomMutation.isPending}
+                              disabled={!cj.enabled || pendingCustomJobs.includes(cj.id)}
                               aria-label={`运行 ${cj.name}`}
                               onClick={() => runCustomMutation.mutate(cj.id)}
                             >
-                              <Play className="h-3 w-3" />
+                              {pendingCustomJobs.includes(cj.id) ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
                             </Button>
-                            <Button
+                            <ConfirmButton
                               type="button"
                               size="sm"
                               variant="ghost"
                               className="text-destructive hover:text-destructive"
                               aria-label={`删除任务 ${cj.name}`}
-                              onClick={() => deleteMutation.mutate(cj.id)}
+                              title={`删除「${cj.name}」？`}
+                              description="删除后，这项任务将从日程中移除。"
+                              confirmLabel="删除任务"
+                              disabled={deleteMutation.isPending}
+                              onConfirm={() => deleteMutation.mutate(cj.id)}
                             >
                               <Trash2 className="h-3 w-3" />
-                            </Button>
+                            </ConfirmButton>
                           </div>
                         </TableCell>
                       </TableRow>
@@ -722,15 +772,24 @@ export function JobsPage() {
                       onChange={(e) => setNewJob({ ...newJob, name: e.target.value })}
                     />
                   </div>
-                  <div className="space-y-1.5">
-                    <label htmlFor="custom-job-schedule" className="text-sm font-medium">调度表达式</label>
-                    <Input
-                      id="custom-job-schedule"
-                      placeholder="trading_day 14:30"
-                      value={newJob.schedule}
-                      onChange={(e) => setNewJob({ ...newJob, schedule: e.target.value })}
-                    />
-                  </div>
+                  <label className="space-y-1.5 text-sm font-medium">执行频率
+                    <select className={scheduleSelect} value={newJob.frequency} onChange={e => setNewJob({ ...newJob, frequency: e.target.value })}>
+                      <option value="trading_day">每个交易日</option>
+                      <option value="daily">每天</option>
+                      <option value="weekly">每周</option>
+                      <option value="advanced">其他日程</option>
+                    </select>
+                  </label>
+                  {newJob.frequency === "advanced" ? <label className="space-y-1.5 text-sm font-medium">调度表达式
+                    <Input value={newJob.expression} onChange={e => setNewJob({ ...newJob, expression: e.target.value })} placeholder="例如 every 30m" />
+                  </label> : <label className="space-y-1.5 text-sm font-medium">执行时间
+                    <Input type="time" value={newJob.time} onChange={e => setNewJob({ ...newJob, time: e.target.value })} />
+                  </label>}
+                  {newJob.frequency === "weekly" ? <label className="space-y-1.5 text-sm font-medium">执行日
+                    <select className={scheduleSelect} value={newJob.weekday} onChange={e => setNewJob({ ...newJob, weekday: e.target.value })}>
+                      {Object.entries(WEEKDAYS).map(([value, day]) => <option key={value} value={value}>星期{day}</option>)}
+                    </select>
+                  </label> : null}
                 </div>
                 <div className="space-y-1.5">
                   <label htmlFor="custom-job-prompt" className="text-sm font-medium">执行指令</label>
@@ -767,7 +826,7 @@ export function JobsPage() {
                     ))}
                   </div>
                 </div>
-                <div className="flex items-center gap-4">
+                {["weekly", "advanced"].includes(newJob.frequency) ? <div className="flex items-center gap-4">
                   <label className="flex items-center gap-2 text-sm">
                     <input
                       type="checkbox"
@@ -779,7 +838,7 @@ export function JobsPage() {
                     />
                     仅交易日执行
                   </label>
-                </div>
+                </div> : null}
                 <div className="flex justify-end gap-2">
                   <Button
                     type="button"
@@ -791,9 +850,13 @@ export function JobsPage() {
                   <Button
                     type="button"
                     disabled={
-                      !newJob.name || !newJob.prompt || !newJob.schedule || createMutation.isPending
+                      !newJob.name.trim() || !newJob.prompt.trim() || !customSchedule || createMutation.isPending
                     }
-                    onClick={() => createMutation.mutate(newJob)}
+                    onClick={() => createMutation.mutate({
+                      name: newJob.name, prompt: newJob.prompt, schedule: customSchedule,
+                      trading_day_only: newJob.frequency === "trading_day" || (newJob.frequency !== "daily" && newJob.trading_day_only),
+                      delivery_channels: newJob.delivery_channels,
+                    })}
                   >
                     {createMutation.isPending ? (
                       <Loader2 className="mr-1 h-4 w-4 animate-spin" />
@@ -928,17 +991,11 @@ export function JobsPage() {
                     <label htmlFor="weekly_day" className="text-sm font-medium">
                       周度回顾（星期）
                     </label>
-                    <Input
-                      id="weekly_day"
-                      value={schedulerDraft.weekly_day}
-                      placeholder="sat"
-                      onChange={(e) =>
-                        setSchedulerDraft({
-                          ...schedulerDraft,
-                          weekly_day: e.target.value.toLowerCase(),
-                        })
-                      }
-                    />
+                    <select id="weekly_day" className={scheduleSelect} value={schedulerDraft.weekly_day.toLowerCase()}
+                      onChange={e => setSchedulerDraft({ ...schedulerDraft, weekly_day: e.target.value })}>
+                      {!(schedulerDraft.weekly_day.toLowerCase() in WEEKDAYS) ? <option value={schedulerDraft.weekly_day.toLowerCase()}>{schedulerDraft.weekly_day}</option> : null}
+                      {Object.entries(WEEKDAYS).map(([value, day]) => <option key={value} value={value}>星期{day}</option>)}
+                    </select>
                   </div>
                 </div>
 

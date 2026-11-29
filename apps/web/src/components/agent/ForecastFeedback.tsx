@@ -22,7 +22,7 @@ export function ForecastUnavailableNotice({ error }: { error: unknown }) {
             {recoveryCommand}
           </code>
           {restartRequired ? (
-            <p className="mb-0 mt-1">安装完成后请重启 Trade Compass。</p>
+            <p className="mb-0 mt-1">安装完成后请重启交易罗盘。</p>
           ) : null}
         </div>
       ) : null}

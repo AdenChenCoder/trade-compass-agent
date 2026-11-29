@@ -1,3 +1,4 @@
+import { QueryNotice } from "@/components/layout/WorkspaceState";
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -12,25 +13,26 @@ export function AgentConnection() {
   const cache = useQueryClient();
   const query = useQuery({ queryKey: ["agent-connection"], queryFn: fetchAgentConnection });
   const [draft, setDraft] = useState<{ provider: string; model: string } | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState<"saving" | "checking" | null>(null);
+  const busy = action !== null;
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const current = draft ?? query.data;
   const native = current?.provider === "codex";
   const dirty = draft !== null && (draft.provider !== query.data?.provider || draft.model !== query.data?.model);
 
-  async function act(work: () => Promise<void>) {
-    setBusy(true); setError(""); setMessage("");
+  async function act(next: "saving" | "checking", work: () => Promise<void>) {
+    setAction(next); setError(""); setMessage("");
     try { await work(); }
     catch (err) { setError(err instanceof Error ? err.message : "操作未完成，请重试。"); }
-    finally { setBusy(false); }
+    finally { setAction(null); }
   }
 
   return <Card>
     <CardHeader><CardTitle className="text-base">Agent 接入</CardTitle></CardHeader>
     <CardContent className="space-y-4">
       {query.isPending ? <p className="text-sm text-muted-foreground">正在读取接入设置…</p> : null}
-      {query.error ? <p role="alert" className="text-sm text-destructive">无法读取接入设置，请刷新重试。</p> : null}
+      {query.error ? <QueryNotice title="无法读取接入设置" error={query.error} retry={() => void query.refetch()} /> : null}
       {current && query.data ? <>
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="space-y-2">
@@ -61,19 +63,19 @@ export function AgentConnection() {
         </div>
         {native ? <p className="text-sm text-muted-foreground">
           Agent 在运行交易罗盘的电脑上执行，推理可能使用云端服务及账户额度。
-          首次使用请在该电脑运行 codex login。
+          首次使用请在该电脑运行 <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">codex login</code>。
         </p> : null}
         <div className="flex flex-wrap gap-2">
-          <Button disabled={busy || !dirty} onClick={() => act(async () => {
+          <Button disabled={busy || !dirty} onClick={() => act("saving", async () => {
             const result = await saveAgentConnection(current.provider, current.model);
             cache.setQueryData(["agent-connection"], result);
             setDraft(null);
             setMessage("接入设置已保存，将用于后续任务。");
-          })}>保存</Button>
-          <Button variant="outline" disabled={busy || dirty} onClick={() => act(async () => {
+          })}>{action === "saving" ? "保存中…" : "保存"}</Button>
+          <Button variant="outline" disabled={busy || dirty} onClick={() => act("checking", async () => {
             const result = await checkAgentConnection();
             setMessage(result.message);
-          })}>{busy ? "处理中…" : "检查接入状态"}</Button>
+          })}>{action === "checking" ? "检查中…" : "检查接入状态"}</Button>
         </div>
       </> : null}
       {message ? <p role="status" className="text-sm text-muted-foreground">{message}</p> : null}

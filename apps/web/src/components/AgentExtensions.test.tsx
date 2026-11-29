@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -12,7 +13,7 @@ const settle = async () => { await act(async () => { await new Promise(resolve =
 async function render() {
   view = document.createElement("div"); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><AgentExtensions /></QueryClientProvider>)); await settle();
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><AgentExtensions /></MemoryRouter></QueryClientProvider>)); await settle();
 }
 afterEach(async () => { await act(async () => root?.unmount()); view?.remove(); client?.clear(); vi.resetAllMocks(); });
 
@@ -35,6 +36,7 @@ it("keeps complete skill identities, descriptions and fallback sources with read
   expect(rows[2].textContent).toContain("external-source");
   expect(rows[2].querySelector('.extension-state')?.textContent).toBe("已启用");
   expect(view.querySelector('button,input')).toBeNull();
+  expect(view.querySelector('a[href="/skills"]')?.textContent).toBe("管理与阅读技能全文");
   expect(view.textContent).toContain("暂未配置外部工具服务");
 });
 

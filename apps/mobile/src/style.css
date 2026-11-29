@@ -283,11 +283,13 @@ details button { margin: 8px 0; }
 .notice { background: oklch(var(--muted)); border: 1px solid var(--line); border-radius: 14px; font-size: 13px; padding: 12px 14px; margin: 0 0 18px; overflow-wrap: anywhere; }
 .notice.error { background: oklch(var(--destructive) / .08); color: oklch(var(--destructive)); border-color: oklch(var(--destructive) / .25); }
 .notice small { display: block; margin-top: 6px; color: inherit; }
-footer { flex-shrink: 0; text-align: center; font-size: 9px; letter-spacing: .1em; color: var(--muted-text); padding: 18px 20px calc(18px + env(safe-area-inset-bottom)); }
-.app-update { flex: 0 0 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 10px; background: oklch(var(--muted)); }
+footer { flex-shrink: 0; text-align: center; font-size: 11px; letter-spacing: .1em; color: var(--muted-text); padding: 18px 20px calc(18px + env(safe-area-inset-bottom)); }
+.app-update { flex: 0 0 100%; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: oklch(var(--muted)); }
+.app-update-copy { min-width: 0; flex: 1; }
+.app-update-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .app-update strong { display: block; font-size: 13px; font-weight: 600; }
 .app-update span { display: block; font-size: 12px; line-height: 1.7; margin-top: 2px; color: var(--muted-text); }
-.app-update button { flex-shrink: 0; border: 0; border-radius: 8px; background: var(--ink); color: var(--canvas); padding: 10px; min-width: 44px; min-height: 44px; font-size: 11px; }
+.app-update button { flex-shrink: 0; border: 0; border-radius: 9px; background: var(--brand); color: oklch(var(--primary-foreground)); padding: 0 12px; min-width: 44px; min-height: 44px; font-size: 12px; font-weight: 550; }
 @media (min-width: 600px) {
   main { padding: 32px; }
   .app-header { padding-left: 28px; padding-right: 28px; }
@@ -461,3 +463,7 @@ html[data-theme="glacier"] { --status-success: oklch(0.79 0.12 155); --status-wa
   .refresh-button[aria-busy="true"] svg { animation: connection-refresh 800ms linear infinite; }
   @keyframes connection-refresh { to { transform: rotate(360deg); } }
 }
+
+.message-skill { display: inline-block; margin-bottom: 6px; border: 1px solid currentColor; border-radius: 999px; padding: 2px 8px; font-size: 12px; }
+.confirm-action button:not(.confirm-action-submit) { background: oklch(var(--card)); color: oklch(var(--foreground)); }
+.app-update button:last-child { background: transparent; color: var(--muted-text); font-weight: 500; }

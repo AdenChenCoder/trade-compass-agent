@@ -50,6 +50,8 @@ it("searches skills including stale records, opens full content and keeps pinnin
   expect(view.querySelector('[aria-label="技能详情"]')?.textContent).toContain("完整技能内容及失效条件");
   await act(async () => [...view.querySelectorAll("button")].find(button => button.textContent === "清除搜索")!.click());
   expect(view.querySelectorAll(".skill-open")).toHaveLength(2);
+  await click('[aria-label="关闭详情"]');
+  expect(view.querySelector('[aria-label="技能详情"]')?.textContent).toContain("选择一个技能");
 });
 
 it("distinguishes loading and failed skills from an empty library and offers retry", async () => {
