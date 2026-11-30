@@ -39,6 +39,13 @@ export interface DonePayload {
   sections?: unknown;
 }
 
+const INVISIBLE_ANSWER_CHARACTERS = /[\s\u200b\u200c\u200d\u2060\ufeff]/g;
+
+/** Text that paints in the assistant bubble. Blank deltas are not a reply. */
+export function hasVisibleAnswerText(text: string | undefined): boolean {
+  return (text ?? "").replace(INVISIBLE_ANSWER_CHARACTERS, "").length > 0;
+}
+
 export function hasAssistantPayload(
   summary: string | undefined,
   sections: TurnSection[] | undefined,

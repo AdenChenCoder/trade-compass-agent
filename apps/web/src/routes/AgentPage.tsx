@@ -60,6 +60,7 @@ import { filterVisibleSections } from "@/lib/sections";
 import {
   createTurnOutcomeRefs,
   hasAssistantPayload,
+  hasVisibleAnswerText,
   markAssistantDelivered,
   markTurnSucceeded,
   parseDonePayload,
@@ -483,21 +484,33 @@ export function AgentPage() {
           sseEventReceivedRef.current = true;
           const chunk = typeof d.text === "string" ? d.text : "";
           if (!chunk) return;
+          streamingContentRef.current += chunk;
+          // A blank or whitespace-only delta is not the reply. Painting it
+          // opens an empty assistant bubble and collapses the tool trace.
+          if (!hasVisibleAnswerText(streamingContentRef.current)) return;
           if (!streamingIdRef.current) {
             streamingIdRef.current = nextId();
-            streamingContentRef.current = chunk;
             markAssistantDelivered(turnOutcomeRef.current);
             setStreamingMessage({
               id: streamingIdRef.current,
               role: "assistant",
-              content: chunk,
+              content: streamingContentRef.current,
               timestamp: Date.now(),
               streaming: true,
             });
           } else {
-            streamingContentRef.current += chunk;
+            const content = streamingContentRef.current;
+            const id = streamingIdRef.current;
             setStreamingMessage((prev) =>
-              prev ? { ...prev, content: prev.content + chunk } : prev,
+              prev
+                ? { ...prev, content }
+                : {
+                    id,
+                    role: "assistant",
+                    content,
+                    timestamp: Date.now(),
+                    streaming: true,
+                  },
             );
           }
           scrollToBottom();
