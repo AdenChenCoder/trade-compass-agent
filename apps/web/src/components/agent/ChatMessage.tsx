@@ -11,8 +11,9 @@ import {
 } from "@/lib/forecast";
 import { fetchForecast } from "@/lib/workbench-api";
 import { filterVisibleSections } from "@/lib/sections";
+import { hasVisibleAnswerText } from "@/lib/turn-outcome";
 import { cn } from "@/lib/utils";
-import type { ChatMessage as ChatMessageType } from "@/lib/types";
+import type { ChatMessage as ChatMessageType, TurnSection } from "@/lib/types";
 
 const Markdown = lazy(async () => {
   const module = await import("@/components/ui/MarkdownRenderer");
@@ -47,6 +48,12 @@ function ToolCallsSummary({ toolCalls }: { toolCalls: { name: string }[] }) {
 }
 
 const SYMBOL_RE = /[（(](\d{6})[）)]/;
+
+function sectionRendersContent(section: TurnSection): boolean {
+  if (section.symbols?.length) return true;
+  if (section.kind === "summary") return hasVisibleAnswerText(section.content);
+  return hasVisibleAnswerText(section.title) || hasVisibleAnswerText(section.content);
+}
 
 function useForecastChart(content: string, role: string) {
   const detected = useMemo(() => {
@@ -85,10 +92,21 @@ export function ChatMessage({
   const userMessage = isUser ? readSkillMessage(message.content) : null;
   const isError = message.role === "error";
   const isStreaming = message.streaming === true;
+  const visibleText = hasVisibleAnswerText(message.content);
   const visibleSections =
     message.role === "assistant" ? filterVisibleSections(message.sections) : [];
+  const renderedSections = visibleSections.filter(sectionRendersContent);
 
   const forecastChart = useForecastChart(message.content, message.role);
+
+  if (
+    message.role === "assistant" &&
+    !visibleText &&
+    renderedSections.length === 0 &&
+    !message.toolCalls?.length
+  ) {
+    return null;
+  }
 
   return (
     <div
@@ -105,9 +123,9 @@ export function ChatMessage({
           isError && "border border-destructive/40 bg-destructive/10 text-destructive",
         )}
       >
-        {message.role === "assistant" && (message.content || visibleSections.length > 0 || message.toolCalls?.length || isStreaming) ? (
+        {message.role === "assistant" && (visibleText || renderedSections.length > 0 || message.toolCalls?.length) ? (
           <div className="space-y-3">
-            {message.content || isStreaming ? (
+            {visibleText ? (
               <div className="prose prose-sm max-w-none dark:prose-invert">
                 <MarkdownContent>{message.content}</MarkdownContent>
                 {isStreaming ? (
@@ -137,7 +155,7 @@ export function ChatMessage({
             {message.toolCalls?.length ? (
               <ToolCallsSummary toolCalls={message.toolCalls} />
             ) : null}
-            {visibleSections.map((section, i) =>
+            {renderedSections.map((section, i) =>
               section.kind === "summary" && section.symbols?.length ? (
                 <SectionCard key={`${section.title}-${i}`} section={section} />
               ) : section.kind === "summary" ? (

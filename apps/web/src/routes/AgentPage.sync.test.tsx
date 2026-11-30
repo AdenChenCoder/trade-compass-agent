@@ -222,6 +222,57 @@ it('does not restore a sent draft when streaming already confirmed success befor
 });
 
 
+it('does not open a blank assistant bubble when a turn starts with empty deltas', async () => {
+  const listeners = new Map<string, (event: MessageEvent) => void>();
+  vi.stubGlobal('EventSource', class {
+    addEventListener(name: string, listener: (event: MessageEvent) => void) { listeners.set(name, listener); }
+    close() {}
+  });
+  const existingFetch = fetch;
+  let respond!: (response: Response) => void;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
+    if (String(path).endsWith('/turn') && options?.method === 'POST') {
+      return await new Promise<Response>(resolve => { respond = resolve; });
+    }
+    return existingFetch(path, options);
+  }));
+  const blankBubbles = () => [...element.querySelectorAll('.chat-bubble-assistant')].filter(node => !node.textContent?.trim());
+
+  await draft('AI 所有自动交易的盈亏情况和胜率');
+  await submit();
+  await act(async () => {
+    listeners.get('delta')!(new MessageEvent('delta', { data: JSON.stringify({ text: '\n\n' }) }));
+    listeners.get('delta')!(new MessageEvent('delta', { data: JSON.stringify({ text: ' \u200b' }) }));
+    for (const tool of ['analyze_portfolio', 'list_trades', 'account_summary']) {
+      listeners.get('tool_start')!(new MessageEvent('tool_start', { data: JSON.stringify({ tool, label: tool }) }));
+    }
+  });
+
+  expect(element.querySelector('button[title="停止"]')).not.toBeNull();
+  expect(element.textContent).toContain('AI 所有自动交易的盈亏情况和胜率');
+  expect(blankBubbles()).toEqual([]);
+  expect(element.textContent).toContain('analyze_portfolio');
+  expect(element.textContent).toContain('执行中');
+  expect(element.textContent).not.toContain('工具调用');
+
+  await act(async () => {
+    listeners.get('delta')!(new MessageEvent('delta', { data: JSON.stringify({ text: '三笔交易均已结算。' }) }));
+  });
+  expect(blankBubbles()).toEqual([]);
+  expect(element.textContent).toContain('三笔交易均已结算。');
+  expect(element.textContent).toContain('工具调用');
+  expect(element.textContent).toContain('(3)');
+
+  await act(async () => {
+    respond(Response.json({
+      session_id: 'original',
+      turn_id: 'turn-1',
+      summary: '三笔交易均已结算。',
+      sections: [],
+    }));
+  });
+});
+
 it('fills a welcome question without sending and never replaces an existing draft', async () => {
   await act(async () => [...element.querySelectorAll('button')].find(button => button.textContent?.trim() === '新对话')!.click());
   const prompt = element.querySelector<HTMLButtonElement>('.welcome-prompts button')!;
