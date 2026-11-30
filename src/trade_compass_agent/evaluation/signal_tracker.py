@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from trade_compass_agent.append_log import repair_append_log_tail
 from trade_compass_agent.concurrency import file_transaction
 
 logger = logging.getLogger(__name__)
@@ -98,6 +99,7 @@ class SignalTracker:
             research_run_id=signal_data.get("research_run_id"),
         )
         with file_transaction(self.path.with_suffix(".lock")), self._lock:
+            repair_append_log_tail(self.path)
             existing = self._load_all()
             if any(r.signal_id == signal_id for r in existing):
                 return tracked

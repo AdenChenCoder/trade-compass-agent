@@ -33,9 +33,9 @@ def atomic_write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
-        os.write(fd, content.encode("utf-8"))
-        os.close(fd)
-        fd = -1
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(content.encode("utf-8"))
         os.replace(tmp_path, str(path))
     except Exception:
         if fd >= 0:

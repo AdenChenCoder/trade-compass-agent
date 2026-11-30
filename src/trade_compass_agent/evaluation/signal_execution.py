@@ -1,8 +1,8 @@
 """Explicit signal references and ledger-derived, account-aware outcomes."""
 
-import json
 from pathlib import Path
 
+from trade_compass_agent.append_log import read_append_log, repair_append_log_tail
 from trade_compass_agent.concurrency import file_transaction
 from trade_compass_agent.evaluation.research import ResearchStore
 from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
@@ -30,13 +30,10 @@ def validate_research_reference(data_dir: Path, data: dict) -> dict:
 def resolve_signal_reference(data_dir: Path, signal_id: str | None, symbol: str, account: str) -> dict:
     if not signal_id:
         return {}
-    path = data_dir / "signals.jsonl"
-    records = []
-    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
-        if line.strip():
-            record = json.loads(line)
-            if record.get("signal_id") == signal_id:
-                records.append(record)
+    records = [
+        record for record in read_append_log(data_dir / "signals.jsonl")
+        if record.get("signal_id") == signal_id
+    ]
     if len(records) != 1:
         raise ValueError("信号不存在或 ID 不唯一")
     signal = records[0]
@@ -57,6 +54,8 @@ def reconcile_signal_executions(data_dir: Path, portfolio) -> int:
     with portfolio_transaction(ledger_path), file_transaction(tracker.path.with_suffix(".lock")):
         # Read a committed snapshot and serialize recovery before folding fills into tracking.
         portfolio = JsonPaperPortfolio(ledger_path, costs=portfolio.costs)
+        portfolio.remember_signal_metadata(portfolio.trades)
+        repair_append_log_tail(tracker.path)
         _recover_execution_signals(data_dir, portfolio.trades, tracker)
         with tracker._lock:
             allocations = portfolio.realized_trades()
@@ -116,12 +115,7 @@ def _recover_execution_signals(data_dir, trades, tracker) -> None:
     from trade_compass_agent.ops.audit import JsonAuditLog
     from trade_compass_agent.runtime.tools.signals import _persist_signal, _record_audit
 
-    path = data_dir / "signals.jsonl"
-    signal_ids = {
-        json.loads(line).get("signal_id")
-        for line in (path.read_text(encoding="utf-8").splitlines() if path.exists() else [])
-        if line.strip()
-    }
+    signal_ids = {row.get("signal_id") for row in read_append_log(data_dir / "signals.jsonl")}
     audit = JsonAuditLog(data_dir / "audit.jsonl")
     audited = {event.payload.get("signal_id") for event in audit.events if event.event_type == "trading_signal"}
     tracked = {record.signal_id for record in tracker._load_all()}

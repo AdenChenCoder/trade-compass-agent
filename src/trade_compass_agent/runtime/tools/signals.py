@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from trade_compass_agent.append_log import append_log_record
 from trade_compass_agent.domain.signals import SignalRating, TradingSignal
 from trade_compass_agent.evaluation.signal_tracker import SignalTracker
 from trade_compass_agent.ops.audit import JsonAuditLog
@@ -114,10 +115,7 @@ def tool_emit_signal(stack: MarketStack, **kwargs: object) -> str:
 
 def _persist_signal(data_dir: Path, signal: TradingSignal) -> None:
     """Append signal to signals.jsonl."""
-    signals_path = data_dir / "signals.jsonl"
-    signals_path.parent.mkdir(parents=True, exist_ok=True)
-    with signals_path.open("a", encoding="utf-8") as f:
-        f.write(signal.model_dump_json() + "\n")
+    append_log_record(data_dir / "signals.jsonl", signal.model_dump_json())
 
 
 def _record_audit(data_dir: Path, signal: TradingSignal, *, audit: JsonAuditLog | None = None) -> None:

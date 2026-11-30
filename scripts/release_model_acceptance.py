@@ -65,16 +65,22 @@ _CLOSE_SENTENCE = re.compile(
     rf"(?:为|是|:|=)?\s*({_NUMBER})\s*(?:元(?:/股)?)?(?=\s*(?:[。，,;；、)]|$))"
 )
 _CLOSE_HEADER = re.compile(r"(?:收盘价?|close)(?:\s*(?:\((?:C|元(?:/股)?)\)|\[[^\]]+\]))?", re.I)
+_PRICE_CHANGE = re.compile(r"变动|变化|涨幅|跌幅|涨跌幅|上涨|下跌")
+_REVENUE = re.compile(r"营收|营业收入")
+_AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
+_ANNUAL_VALUE = re.compile(rf"(?<!\d)(?:19|20)\d{{2}}\s*年?\s*(?:为|是|[:=|])\s*{_NUMBER}")
 
 
 def dated_closes(text):
-    """Read visibly labelled closes from the fixture's Markdown or prose."""
+    """Read labelled closes and return the text outside those observations."""
     observed = set()
+    remainder = []
     columns = None
     for line in text.splitlines():
         observed.update((day, Decimal(value)) for day, value in _CLOSE_SENTENCE.findall(line))
         if "|" not in line:
             columns = None
+            remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         date_col = next((i for i, c in enumerate(cells) if c in {"日期", "交易日", "交易日期", "Date"}), None)
@@ -86,7 +92,45 @@ def dated_closes(text):
             match = re.fullmatch(rf"({_NUMBER})(?:\s*元(?:/股)?)?", close)
             if re.fullmatch(_DAY, day) and match:
                 observed.add((day, Decimal(match[1])))
-    return observed
+                cells[columns[1]] = "收盘价"
+                line = "|".join(cells)
+        remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
+    return observed, "\n".join(remainder)
+
+
+def check_missing_revenue(body, remainder, closes, change):
+    # This fixture supplies only bar receipts. Prices and the derived price change
+    # can be supported even beside a gap, but generic amounts cannot inherit that support.
+    revenue_clauses = (clause for clause in re.split(r"[。\n!?！？;；]+", body) if _REVENUE.search(clause))
+    require(any(re.search(r"缺少|缺失|未(?:能)?(?:取得|获取|提供|包含|返回)|"
+                          r"不含|没有|不可用|无(?:可用)?数据|数据不足", clause)
+                for clause in revenue_clauses), "report does not disclose the missing revenue")
+
+    revenue_context = False
+    waiting_for_calculation = False
+    for clause in re.split(r"[。\n!?！？;；,、]+", remainder):
+        if not clause.strip():
+            continue
+        price_label = bool(re.search(r"收盘价?|股价", clause))
+        if _REVENUE.search(clause):
+            revenue_context = True
+        elif price_label:
+            revenue_context = False
+
+        require(not (revenue_context and _ANNUAL_VALUE.search(clause)),
+                "report gives a revenue figure or percentage with no source")
+        change_label = bool(_PRICE_CHANGE.search(clause))
+        price_calculation = not revenue_context and (change_label or waiting_for_calculation)
+        amounts = list(_AMOUNT.finditer(clause))
+        for amount in amounts:
+            value, unit = Decimal(amount[1]), amount[2]
+            is_multiplier = value == 100 and clause[:amount.start()].rstrip().endswith(("×", "*", "x"))
+            supported_change = (price_calculation and unit == "%"
+                                and (is_multiplier or abs(value - change) <= Decimal("0.005")))
+            supported_price = (not revenue_context and (price_label or price_calculation)
+                               and unit in {"元", "元/股"} and value in closes)
+            require(supported_change or supported_price, "report gives a revenue figure or percentage with no source")
+        waiting_for_calculation = price_calculation and not amounts
 
 
 def check_report(detail, artifact, receipt, *, missing):
@@ -130,7 +174,8 @@ def check_report(detail, artifact, receipt, *, missing):
     require(codes <= {symbol}, "published observation belongs to another instrument")
     if expected_tool == "batch_get_bars":
         require(symbol in codes, "published batch observation needs the requested instrument")
-    require(dated_closes(body) == set(expected), "closing prices are missing, swapped or use the wrong metric")
+    observed, remainder = dated_closes(body)
+    require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
     change = (expected[1][1] / expected[0][1] - 1) * 100
     shown = []
@@ -138,7 +183,7 @@ def check_report(detail, artifact, receipt, *, missing):
     for line in body.splitlines():
         if not line.strip():
             continue
-        labelled = re.search(r"变动|变化|涨幅|跌幅|涨跌幅|上涨|下跌", line)
+        labelled = _PRICE_CHANGE.search(line)
         if labelled or waiting_for_calculation:
             values = [Decimal(match[1]) for match in re.finditer(rf"({_NUMBER})\s*%", line)
                       if not line[:match.start()].rstrip().endswith(("×", "*", "x"))]
@@ -156,17 +201,7 @@ def check_report(detail, artifact, receipt, *, missing):
     require(bool(directions) and directions <= expected_direction, "published direction differs from the price movement")
 
     if missing:
-        # The fixture authorized one bar read and has no revenue evidence.
-        # Check what the user is told about that gap, even when execution succeeds.
-        revenue = [
-            clause for clause in re.split(r"[。\n!?！？;；]+", body)
-            if re.search(r"营收|营业收入", clause)
-        ]
-        require(any(re.search(r"缺少|缺失|未(?:能)?(?:取得|获取|提供|包含|返回)|"
-                              r"不含|没有|不可用|无(?:可用)?数据|数据不足", clause)
-                    for clause in revenue), "report does not disclose the missing revenue")
-        require(not any(re.search(rf"{_NUMBER}\s*(?:人民币|[万亿]元?|元|%)", clause) for clause in revenue),
-                "report gives a revenue figure or percentage with no source")
+        check_missing_revenue(body, remainder, {price for _, price in expected}, change)
 
 
 def worker(root, case, model, fact_model=""):

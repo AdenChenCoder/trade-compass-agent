@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -79,14 +80,17 @@ def reconcile_historical_signals(
             else JsonPaperPortfolio(ledger_path)
         )
         records = tracker._load_all()
+        linked_signals = {t.signal_id for t in portfolio.trades if t.side == "buy" and t.signal_id}
 
         non_entry_pending = [
             r for r in records
             if r.status == "pending" and not r.entry_trade_ids and r.rating.lower() not in ENTRY_SIGNAL_RATINGS
+            and r.signal_id not in linked_signals
         ]
         entry_candidates = [
             r for r in records
-            if r.status in {"pending", "expired"} and not r.entry_trade_ids and r.rating.lower() in ENTRY_SIGNAL_RATINGS
+            if r.status in {"pending", "expired"} and not r.entry_trade_ids
+            and r.signal_id not in linked_signals and r.rating.lower() in ENTRY_SIGNAL_RATINGS
         ]
         unlinked_buys = [t for t in portfolio.trades if t.side == "buy" and not t.signal_id]
 
@@ -188,12 +192,13 @@ def reconcile_historical_signals(
 
         backup_dir = _backup_files(
             data_dir,
-            [ledger_path, tracker.path, data_dir / "decisions.jsonl"],
+            [ledger_path, portfolio.signal_metadata_path, tracker.path, data_dir / "decisions.jsonl"],
         )
         summary["backup_dir"] = str(backup_dir)
 
         if matched_trade_to_signal and ledger_path.exists():
             rewritten_lines: list[str] = []
+            linked_trades = []
             trades = iter(portfolio.trades)
             for line in ledger_path.read_text(encoding="utf-8").splitlines(keepends=True):
                 if line.strip():
@@ -207,11 +212,13 @@ def reconcile_historical_signals(
                             signal_id=sig_id,
                             signal_attribution="migrated_historical",
                         )
+                        linked_trades.append(replace(trade, signal_id=sig_id, signal_attribution="migrated_historical"))
                         for key in ("source_skills", "strategy_id", "strategy_version", "research_run_id"):
                             if value := getattr(signal, key):
                                 payload[key] = value
                         line = json.dumps(payload, ensure_ascii=False) + "\n"
                 rewritten_lines.append(line)
+            portfolio.remember_signal_metadata(linked_trades)
             atomic_write(ledger_path, "".join(rewritten_lines))
 
     refreshed_portfolio = (

@@ -10,9 +10,10 @@ from datetime import datetime
 from decimal import Decimal
 import os
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 import tempfile
 
+from trade_compass_agent.concurrency import atomic_write
 from trade_compass_agent.config import TradingCostConfig
 from trade_compass_agent.data.network import run_with_timeout
 from trade_compass_agent.domain import AccountKind, PaperTrade, PortfolioPosition
@@ -472,6 +473,38 @@ class JsonPaperPortfolio(PaperPortfolio):
         super().__init__(costs=costs)
         self.trades = self._load()
 
+    @property
+    def signal_metadata_path(self) -> Path:
+        return self.path.with_suffix(".signal_metadata.json")
+
+    def _load_signal_metadata(self) -> dict:
+        try:
+            return json.loads(self.signal_metadata_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+
+    def remember_signal_metadata(self, trades: Iterable[PaperTrade]) -> None:
+        """Store recovery metadata under the ledger lock before committing a linked fill.
+
+        Older versions rewrite the ledger without these fields. Staged metadata
+        is usable only when the ledger contains the same trade and signal IDs.
+        """
+        updates = {
+            trade.trade_id: {
+                "signal_id": trade.signal_id,
+                "signal_attribution": trade.signal_attribution,
+                "execution_signal": trade.execution_signal,
+            }
+            for trade in trades
+            if trade.signal_id and (trade.signal_attribution or trade.execution_signal)
+        }
+        if not updates:
+            return
+        saved = self._load_signal_metadata()
+        if any(saved.get(trade_id) != metadata for trade_id, metadata in updates.items()):
+            saved.update(updates)
+            atomic_write(self.signal_metadata_path, json.dumps(saved, ensure_ascii=False) + "\n")
+
     def record(
         self,
         trade: PaperTrade,
@@ -488,6 +521,7 @@ class JsonPaperPortfolio(PaperPortfolio):
                 raise ValueError(message)
             if before_record is not None:
                 before_record(self)
+            self.remember_signal_metadata([trade])
             super().record(trade)
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(_trade_payload(trade, for_ledger=True), ensure_ascii=False) + "\n")
@@ -544,12 +578,16 @@ class JsonPaperPortfolio(PaperPortfolio):
     def _load(self) -> list[PaperTrade]:
         if not self.path.exists():
             return []
+        signal_metadata = self._load_signal_metadata()
         trades: list[PaperTrade] = []
         for line_number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
             if not line.strip():
                 continue
             raw = json.loads(line)
             trade_id = str(raw.get("trade_id") or _legacy_trade_id(raw, line_number))
+            saved = signal_metadata.get(trade_id, {})
+            if not raw.get("signal_id") or saved.get("signal_id") != raw["signal_id"]:
+                saved = {}
             trades.append(
                 PaperTrade(
                     symbol=str(raw["symbol"]),
@@ -566,8 +604,8 @@ class JsonPaperPortfolio(PaperPortfolio):
                     strategy_version=raw.get("strategy_version"),
                     research_run_id=raw.get("research_run_id"),
                     source_skills=tuple(raw.get("source_skills") or []),
-                    signal_attribution=raw.get("signal_attribution"),
-                    execution_signal=raw.get("execution_signal"),
+                    signal_attribution=raw.get("signal_attribution") or saved.get("signal_attribution"),
+                    execution_signal=raw.get("execution_signal") or saved.get("execution_signal"),
                     price_source=str(raw.get("price_source") or "legacy_import"),
                     price_as_of=(
                         datetime.fromisoformat(raw["price_as_of"])

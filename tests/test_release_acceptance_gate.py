@@ -370,8 +370,13 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
 @pytest.mark.parametrize(("revenue_note", "error"), [
     ("全年营收比较列为后续事项。", "does not disclose the missing revenue"),
     ("全年营收尚未取得，无法比较。2024 年营收为 5.2 亿元。", "with no source"),
+    ("全年营收未取得。2024 年为 52 亿元，2025 年为 61 亿元。", "with no source"),
+    ("2024 年为 52 亿元。2025 年度营业收入数据缺失。", "with no source"),
+    ("全年营业收入数据缺失。\n涨幅 10%。", "with no source"),
+    ("全年营收未取得。\n| 年份 | 全年金额 |\n| 2024 | 52 |", "with no source"),
     ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
     ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
+    ("全年营收数据缺失。2024 年与 2025 年均无法比较。收盘价上涨 10%。", None),
 ])
 def test_completed_report_must_disclose_revenue_gap(revenue_note, error):
     detail, artifact, receipt = valid_report()
@@ -388,6 +393,16 @@ def test_disclosed_revenue_gap_cannot_excuse_wrong_price_change():
     text = detail["analysis"].replace("= 10%", "= 11%")
     set_report_body(detail, artifact, text + "\n本轮回执不含营收，无法比较。")
     with pytest.raises(RuntimeError, match="incorrect"):
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_gap():
+    detail, artifact, receipt = valid_report()
+    for prices in (
+        "2025-01-01收盘价20元。2025-01-02收盘价22元。",
+        "| 日期 | 收盘价（元） |\n| --- | --- |\n| 2025-01-01 | 20 元 |\n| 2025-01-02 | 22 元 |",
+    ):
+        set_report_body(detail, artifact, f"全年营业收入暂不可用。\n{prices}\n变动比例：\n10%。方向上升。")
         MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 

@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from trade_compass_agent.append_log import append_log_record, read_append_log
 from trade_compass_agent.domain import AuditEvent, Recommendation, Signal
 
 
@@ -78,8 +79,7 @@ class JsonAuditLog(AuditLog):
         timestamp: datetime | None = None,
     ) -> AuditEvent:
         event = super().record(event_type, summary, payload, timestamp=timestamp)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(self._serialize(event) + "\n")
+        append_log_record(self.path, self._serialize(event))
         return event
 
     def recent(self, limit: int = 50) -> list[AuditEvent]:
@@ -114,13 +114,8 @@ class JsonAuditLog(AuditLog):
         return list(reversed(events[-limit:]))
 
     def _load(self) -> list[AuditEvent]:
-        if not self.path.exists():
-            return []
         events: list[AuditEvent] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            raw = json.loads(line)
+        for raw in read_append_log(self.path):
             events.append(
                 AuditEvent(
                     id=str(raw["id"]),

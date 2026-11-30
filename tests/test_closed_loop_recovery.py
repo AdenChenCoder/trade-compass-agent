@@ -552,8 +552,28 @@ def test_review_counterexamples_cache_gap_premarket_reflection_and_utc_migration
     assert preview["non_entry_pending_to_observed"] == 1
 
 
-@pytest.mark.parametrize("failed_file", ["paper_trades.jsonl", "signals.jsonl", "audit.jsonl", "signal_tracking.jsonl"])
-def test_auto_buy_publishes_only_committed_signals_and_repairs_after_restart(tmp_path, monkeypatch, failed_file):
+def _strip_new_trade_fields(ledger):
+    # The 0.5.16 Decision Journal rewrite serializes ledger rows without these fields.
+    rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+    for row in rows:
+        row.pop("execution_signal", None)
+        row.pop("signal_attribution", None)
+    ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize(("failed_file", "torn", "rolled_back"), [
+    ("paper_trades.jsonl", False, False),
+    ("signals.jsonl", False, False),
+    ("audit.jsonl", False, False),
+    ("signal_tracking.jsonl", False, False),
+    ("signals.jsonl", True, False),
+    ("audit.jsonl", True, False),
+    ("signal_tracking.jsonl", True, False),
+    ("signals.jsonl", False, True),
+])
+def test_auto_buy_publishes_only_committed_signals_and_repairs_after_restart(
+    tmp_path, monkeypatch, failed_file, torn, rolled_back,
+):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     now = datetime(2026, 11, 26, 13, 36)
     monkeypatch.setattr(portfolio_tools, "_market_now", lambda: now)
@@ -564,9 +584,18 @@ def test_auto_buy_publishes_only_committed_signals_and_repairs_after_restart(tmp
     registry = ToolRegistry(SimpleNamespace(config=config, provider=provider), memory_actor="scheduler")
     registry.execute("load_skill", {"name": "autonomous-paper-trading"})
     real_open = Path.open
+    fragment = b'{"reasoning":"\xe4'
+    prior_signal = None
+    if torn:
+        prior_signal = json.loads(tool_emit_signal(
+            SimpleNamespace(config=config), symbol="600519", rating="hold", reasoning="观察",
+        ))["signal_id"]
 
     def fail_append(path, mode="r", *args, **kwargs):
         if path.name == failed_file and mode == "a":
+            if torn:
+                with real_open(path, "ab") as log:
+                    log.write(fragment)
             raise OSError("injected append failure")
         return real_open(path, mode, *args, **kwargs)
 
@@ -576,11 +605,16 @@ def test_auto_buy_publishes_only_committed_signals_and_repairs_after_restart(tmp
             "symbol": "002042", "side": "buy", "quantity": 100, "reason": "回踩确认买入",
         }))
 
+    ledger = config.data_dir / "paper_trades.jsonl"
+    if rolled_back:
+        assert json.loads(ledger.read_text())["execution_signal"]
+        _strip_new_trade_fields(ledger)
+
     ctx = StepContext(config=config, date=now.date(), job_id="postmarket", run_id="after-restart")
     for _ in range(2):
         asyncio.run(builtin_operations.update_signal_tracker(ctx))
 
-    trades = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades
+    trades = JsonPaperPortfolio(ledger).trades
     tracker = SignalTracker(config.data_dir)
     audited = JsonAuditLog(config.data_dir / "audit.jsonl").trading_signals()
     if failed_file == "paper_trades.jsonl":
@@ -589,13 +623,35 @@ def test_auto_buy_publishes_only_committed_signals_and_repairs_after_restart(tmp
         assert not (config.data_dir / "signals.jsonl").exists()
     else:
         assert receipt["status"] == "executed"
-        assert len(trades) == len(audited) == len(tracker.get_active()) == 1
-        assert trades[0].signal_id == receipt["signal_id"] == audited[0].payload["signal_id"]
-        signals = (config.data_dir / "signals.jsonl").read_text().splitlines()
-        assert len(signals) == 1 and json.loads(signals[0]) == audited[0].payload
+        assert len(trades) == len(tracker.get_active()) == 1
+        assert trades[0].signal_id == receipt["signal_id"]
+        expected_ids = {receipt["signal_id"]} | ({prior_signal} if prior_signal else set())
+        signals = [json.loads(line) for line in (config.data_dir / "signals.jsonl").read_text().splitlines()]
+        assert len(signals) == len(audited) == len(expected_ids)
+        assert {s["signal_id"]: s for s in signals} == {e.payload["signal_id"]: e.payload for e in audited}
+        assert {s["signal_id"] for s in signals} == expected_ids
         tracked = tracker.get_active()[0]
         assert tracked.entry_trade_ids == [trades[0].trade_id]
         assert tracked.source_skills == ["autonomous-paper-trading"]
+    if torn:
+        (backup,) = (config.data_dir / "recovery").glob(f"{failed_file}.partial-*")
+        assert backup.read_bytes() == fragment
+
+
+def test_audit_recovery_preserves_complete_records_and_leaves_interior_corruption_visible(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    first = JsonAuditLog(path).record("recommendation", "保存的历史")
+    path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+    second = JsonAuditLog(path).record("recommendation", "新的记录")
+    assert [event.id for event in JsonAuditLog(path).events] == [first.id, second.id]
+
+    one, two = path.read_bytes().splitlines(keepends=True)
+    corrupt = one + b'{"bad":\n' + two
+    path.write_bytes(corrupt)
+    with pytest.raises(json.JSONDecodeError):
+        JsonAuditLog(path)
+    assert path.read_bytes() == corrupt
+    assert not (tmp_path / "recovery").exists()
 
 
 def test_historical_reconcile_after_expiry_and_interrupted_apply(tmp_path, monkeypatch, capsys):
@@ -635,11 +691,38 @@ def test_historical_reconcile_after_expiry_and_interrupted_apply(tmp_path, monke
     assert json.loads(ledger.read_text())["signal_attribution"] == "migrated_historical"
     assert SignalTracker(data)._load_all()[0].status == "expired"
 
+    _strip_new_trade_fields(ledger)
     cli.run_signals_reconcile(apply=True, as_json=True)
     assert json.loads(capsys.readouterr().out)["unambiguous_matches_count"] == 0
     linked = SignalTracker(data).get_active()[0]
     assert linked.attribution_status == "migrated_historical"
     assert linked.entry_trade_ids == ["old-fill"]
+
+
+@pytest.mark.parametrize("status", ["pending", "expired"])
+def test_historical_reconcile_leaves_unlinked_buy_alone_when_ledger_already_links_signal(tmp_path, status):
+    tracker = SignalTracker(tmp_path)
+    tracker.track_signal({"signal_id": "s1", "symbol": "000001", "rating": "buy", "account": "short_stock",
+                          "timestamp": "2026-11-16T09:30:00"})
+    records = tracker._load_all()
+    records[0].status = status
+    tracker._save_all(records)
+    ledger = tmp_path / "paper_trades.jsonl"
+    portfolio = JsonPaperPortfolio(ledger)
+    for hour, fill_id, signal_id in [(10, "explicit-fill", "s1"), (11, "separate-fill", None)]:
+        portfolio.record(PaperTrade(
+            symbol="000001", account=AccountKind.SHORT_STOCK, side="buy", quantity=100, price=10,
+            timestamp=datetime(2026, 11, 16, hour), reason="历史买入", trade_id=fill_id, signal_id=signal_id,
+        ))
+    original = ledger.read_bytes()
+    target = date(2026, 11, 27)
+    for apply in (False, True):
+        result = reconcile_historical_signals(tmp_path, as_of=target, apply=apply)
+        assert result["unambiguous_matches_count"] == result["stale_buy_pending_to_expired"] == 0
+        assert ledger.read_bytes() == original
+    (tracked,) = SignalTracker(tmp_path).get_active()
+    assert tracked.entry_trade_ids == ["explicit-fill"]
+    assert tracked.entry_quantity == 100 and tracked.attribution_status == "explicit_ledger"
 
 
 @pytest.mark.parametrize("missing_day", [17, 19, None])
