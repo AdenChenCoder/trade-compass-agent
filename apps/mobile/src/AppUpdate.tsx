@@ -4,9 +4,9 @@ import { Capacitor } from '@capacitor/core';
 // A different worker can take over without replacing the JavaScript already
 // executing in the document. Compare both versions; never force a live reload.
 export function AppUpdate() {
-  const [available, setAvailable] = useState(false);
-  const [dismissed, setDismissed] = useState(false);
-  const [error, setError] = useState('');
+  const [candidateVersion, setCandidateVersion] = useState<string | null>(null);
+  const [deferredVersion, setDeferredVersion] = useState<string | null>(null);
+  const [failedVersion, setFailedVersion] = useState<string | null>(null);
   useEffect(() => {
     if (Capacitor.isNativePlatform() || location.protocol !== 'https:' || !('serviceWorker' in navigator)) return;
     const version = document.querySelector<HTMLMetaElement>('meta[name="compass-version"]')?.content;
@@ -16,7 +16,9 @@ export function AppUpdate() {
     let lastCheck = 0;
     const ports = new Set<MessageChannel>();
     function compare(candidate: unknown) {
-      if (active && typeof candidate === 'string' && /^[a-f0-9]{12}$/.test(candidate)) setAvailable(!!version && candidate !== version);
+      if (active && typeof candidate === 'string' && /^[a-f0-9]{12}$/.test(candidate)) {
+        setCandidateVersion(version && candidate !== version ? candidate : null);
+      }
     }
     function readVersion() {
       const worker = navigator.serviceWorker.controller || registration?.active;
@@ -24,7 +26,10 @@ export function AppUpdate() {
       const channel = new MessageChannel(); ports.add(channel);
       const close = () => { clearTimeout(timeout); channel.port1.close(); channel.port2.close(); ports.delete(channel); };
       const timeout = setTimeout(close, 3000);
-      channel.port1.onmessage = event => { compare(event.data?.version); close(); };
+      channel.port1.onmessage = event => {
+        if (worker === (navigator.serviceWorker.controller || registration?.active)) compare(event.data?.version);
+        close();
+      };
       worker.postMessage({ type: 'compass-shell-version', clientVersion: version }, [channel.port2]);
     }
     async function check() {
@@ -59,13 +64,26 @@ export function AppUpdate() {
       for (const channel of ports) { channel.port1.close(); channel.port2.close(); }
     };
   }, []);
-  if (!available || dismissed) return null;
-  return <aside className="app-update" role="status"><div className="app-update-copy"><strong>发现新版本</strong>{error ? <span>{error}</span> : null}</div>
-    <div className="app-update-actions"><button onClick={() => {
-      const event = new Event('compass-before-update', { cancelable: true });
-      if (!window.dispatchEvent(event)) { setError('暂时无法保存当前页面，请稍后重试。'); return; }
-      location.reload();
-    }}>立即更新</button><button type="button" onClick={() => setDismissed(true)}>稍后</button></div></aside>;
+  if (!candidateVersion) return null;
+  if (deferredVersion === candidateVersion) {
+    return <aside className="app-update app-update-deferred">
+      <button type="button" onClick={() => setDeferredVersion(null)}>查看可用更新</button>
+    </aside>;
+  }
+  return <aside className="app-update" role="status">
+    <div className="app-update-copy">
+      <strong>发现新版本</strong>
+      {failedVersion === candidateVersion ? <span>暂时无法保存当前页面，请稍后重试。</span> : null}
+    </div>
+    <div className="app-update-actions">
+      <button type="button" onClick={() => {
+        const event = new Event('compass-before-update', { cancelable: true });
+        if (!window.dispatchEvent(event)) { setFailedVersion(candidateVersion); return; }
+        location.reload();
+      }}>立即更新</button>
+      <button type="button" onClick={() => setDeferredVersion(candidateVersion)}>稍后</button>
+    </div>
+  </aside>;
 }
 
 export function restoreUpdateView(computerId?: string) {

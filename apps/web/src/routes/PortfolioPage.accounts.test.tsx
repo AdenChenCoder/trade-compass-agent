@@ -107,8 +107,9 @@ describe("trade form account selection and submission", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
 
     const tradeForm = container.querySelector("#trade-form")!;
-    expect(tradeForm.textContent).toContain("增减按钮按标的每手股数调整");
-    expect(tradeForm.textContent).toContain("手动输入支持任意正整数");
+    expect(tradeForm.textContent).toContain("科创板和北交所可逐股增减");
+    expect(tradeForm.textContent).toContain("可手动输入任意正整数");
+    expect(tradeForm.querySelector<HTMLInputElement>("#trade-symbol")?.placeholder).toBe("例如 600519");
     expect(tradeForm.textContent).not.toContain("其他标的按各自交易规则校验");
 
     const tradeAccountSelect = container.querySelector<HTMLSelectElement>("#trade-account")!;

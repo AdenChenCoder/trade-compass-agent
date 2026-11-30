@@ -645,14 +645,14 @@ export function PortfolioPage() {
                   记录模拟成交
                 </CardTitle>
                 <CardDescription>
-                  增减按钮按标的每手股数调整（如主板 100 股）；手动输入支持任意正整数，便于如实记录实际成交。
+                  买入增减按钮依标的调整数量，例如主板以 100 股为步长，科创板和北交所可逐股增减。可手动输入任意正整数记录实际成交。
                 </CardDescription>
               </CardHeader>
               <CardContent>
                 <form onSubmit={handleTradeSubmit} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
                   <div className="space-y-1.5">
                     <label htmlFor="trade-symbol" className="text-xs font-medium text-muted-foreground">代码</label>
-                    <Input id="trade-symbol" placeholder="例如 600519 或 SH600000" value={symbol} onChange={(e) => setSymbol(e.target.value)} className="font-mono" />
+                    <Input id="trade-symbol" placeholder="例如 600519" value={symbol} onChange={(e) => setSymbol(e.target.value)} className="font-mono" />
                   </div>
                   <div className="space-y-1.5">
                     <label htmlFor="trade-account" className="text-xs font-medium text-muted-foreground">账户</label>

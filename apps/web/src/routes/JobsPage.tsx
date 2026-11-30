@@ -200,6 +200,10 @@ function StepRunCard({ step }: { step: StepRun }) {
         ? "运行中…"
         : "—";
 
+  const verification = step.data?.verification as { execution?: string; report?: string } | undefined;
+  const reportStatus = verification?.report === "partial" ? "报告部分完成"
+    : verification?.report === "unknown" ? "报告完整度未确认" : null;
+  const showReportStatus = verification?.execution === "completed" && reportStatus;
   const richContent = formatStepData(step);
   const hasContent = !!richContent || !!step.error;
 
@@ -223,6 +227,7 @@ function StepRunCard({ step }: { step: StepRun }) {
       </button>
       {showData && hasContent && (
         <div className="border-t px-3 py-2 space-y-2">
+          {showReportStatus && <p className="text-muted-foreground">执行完成 · {reportStatus}</p>}
           {step.error && (
             <pre className="whitespace-pre-wrap rounded bg-destructive/5 border border-destructive/20 p-2 text-destructive">
               {step.error}
@@ -343,8 +348,10 @@ function RunRow({
 
               {currentRun.error && (
                 <div className="text-xs">
-                  <p className="font-medium text-destructive mb-1">错误</p>
-                  <p className="whitespace-pre-wrap rounded border border-destructive/30 bg-destructive/5 p-2 text-destructive">
+                  <p className="font-medium mb-1">{currentRun.status === "degraded" ? "未完成原因" : "错误"}</p>
+                  <p className={`whitespace-pre-wrap rounded border p-2 ${currentRun.status === "degraded"
+                    ? "border-amber-300 bg-amber-500/10"
+                    : "border-destructive/30 bg-destructive/5 text-destructive"}`}>
                     {currentRun.error}
                   </p>
                 </div>

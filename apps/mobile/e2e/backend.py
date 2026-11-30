@@ -116,16 +116,19 @@ if pwa_mode:
             old_sw = (Path(__file__).parent / 'fixtures/sw-before-updates.js').read_text()
             (directory / 'sw.js').write_text(old_sw.replace('__VERSION__', version).replace('__PRECACHE__', assets).replace('__PEER_MODE__', 'false'))
         releases[label] = directory
-    # A later release with exactly the same business code exercises the update UI.
-    next_release = root / 'next-release'
-    shutil.copytree(bundle, next_release)
+    # Later releases with the same business code exercise update deferral.
     current_sw = (bundle / 'sw.js').read_text()
+    current_html = (bundle / 'index.html').read_text()
     match = re.search(r"const VERSION = '([a-f0-9]{12})'", current_sw)
-    if match:
-        version = match.group(1)
-        (next_release / 'sw.js').write_text(current_sw.replace(version, 'eeeeeeeeeeee'))
-        (next_release / 'index.html').write_text((bundle / 'index.html').read_text().replace(version, 'eeeeeeeeeeee'))
-    releases['next'] = next_release
+    for label, candidate in (('next', 'eeeeeeeeeeee'), ('later', 'ffffffffffff')):
+        directory = root / f'{label}-release'
+        shutil.copytree(bundle, directory)
+        if match:
+            version = match.group(1)
+            (directory / 'sw.js').write_text(current_sw.replace(version, candidate))
+            (directory / 'index.html').write_text(current_html.replace(version, candidate))
+        releases[label] = directory
+    next_release = releases['next']
     incomplete = root / 'incomplete-release'
     shutil.copytree(next_release, incomplete)
     (incomplete / 'sw.js').write_text((next_release / 'sw.js').read_text().replace('eeeeeeeeeeee', 'dddddddddddd'))

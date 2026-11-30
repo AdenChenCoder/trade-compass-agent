@@ -50,7 +50,7 @@ it.each([
   expect(api.runCustomJob).not.toHaveBeenCalled();
 });
 it("shows a partial report's concrete gap without exposing verification internals", async () => {
-  const run = { id: "partial", job_id: "close", status: "degraded" as const, started_at: "2026-11-10T15:10:00Z", ok: false, message: "部分分析未完成" };
+  const run = { id: "partial", job_id: "close", status: "degraded" as const, started_at: "2026-11-10T15:10:00Z", ok: false, message: "部分分析未完成", error: "持仓逻辑尚未评估" };
   vi.mocked(api.fetchJobs).mockResolvedValue([]);
   vi.mocked(api.fetchCustomJobs).mockResolvedValue([]);
   vi.mocked(api.fetchJobRuns).mockResolvedValue([run]);
@@ -64,6 +64,8 @@ it("shows a partial report's concrete gap without exposing verification internal
   await click('[role="tab"][id$="-history"]');
   await click('.run-disclosure');
   await click('[aria-label="步骤 report"]');
+  expect(view.textContent).toContain('执行完成 · 报告部分完成');
+  expect(view.textContent).toContain('未完成原因');
   expect(view.textContent).toContain('持仓逻辑尚未评估');
   expect(view.textContent).not.toContain('private-reference');
   expect(view.textContent).not.toContain('required_content_missing');

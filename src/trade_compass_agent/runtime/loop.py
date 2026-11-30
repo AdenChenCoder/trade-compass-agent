@@ -229,6 +229,7 @@ class AgentLoop:
     planning_reference_date: str | None = None
     initial_portfolio: dict | None = None
     verify_report_grounding: bool = False
+    capture_task_report_completion: bool = False
     initial_evidence: list[tuple[str, str]] = field(default_factory=list)
     initial_findings: list[dict] = field(default_factory=list)
     report_run_id: str = ""
@@ -521,8 +522,12 @@ class AgentLoop:
             message, attachments=enriched[len(message.strip()):].strip() if attachments else "",
             previous_reply=next((m.content for m in reversed(history) if m.role == "assistant" and m.content), ""),
         )
+        model_request = enriched
+        if self.capture_task_report_completion:
+            from trade_compass_agent.runtime.report_publication import TASK_REPORT_STATUS_INSTRUCTION
+            model_request += TASK_REPORT_STATUS_INSTRUCTION
         messages = context.build_messages(
-            history, enriched, session_state=context.current_session_state(),
+            history, model_request, session_state=context.current_session_state(),
         )
 
         # Phase 0: token budget check — Phase 1 trim (in ContextBuilder) + Phase 2 summarize
@@ -1033,6 +1038,7 @@ class AgentLoop:
                 run_id=report_run_id, current_tool_results=tool_calls_log,
                 check_active=publication_active, reference_date=self.report_date,
                 reference_timezone=self.config.scheduler.timezone,
+                capture_completion=self.capture_task_report_completion,
             )
             final_text = publication.text + _build_provenance_footer(tool_calls_log)
             verification = publication.verification

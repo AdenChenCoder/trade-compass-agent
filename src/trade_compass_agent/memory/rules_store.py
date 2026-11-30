@@ -88,7 +88,7 @@ class RulesStore:
             if expected_version is not None and expected_version != current_version:
                 return _conflict_result(current_version)
             existing_ids = {entry.id for entry in entries}
-            entry_id = _allocate_entry_id(cleaned, existing_ids)
+            entry_id = _allocate_entry_id(existing_ids)
             now = _now()
             candidate = [
                 *entries,
@@ -279,11 +279,8 @@ class RulesStore:
     def _migrate_legacy(self) -> tuple[int, list[RuleEntry]]:
         if self._legacy_md_file.is_symlink() or self._legacy_meta_file.is_symlink():
             raise ValueError("Legacy rules files cannot be symlinks")
-        raw_md = (
-            self._legacy_md_file.read_text(encoding="utf-8")
-            if self._legacy_md_file.is_file()
-            else ""
-        )
+        has_legacy_md = self._legacy_md_file.is_file()
+        raw_md = self._legacy_md_file.read_text(encoding="utf-8") if has_legacy_md else ""
         legacy_meta = self._load_legacy_meta()
 
         if not self._migration_backup_file.exists():
@@ -310,7 +307,8 @@ class RulesStore:
                 meta_by_hash.setdefault(h, []).append(item)
 
         matched_pairs: list[tuple[str, dict[str, Any] | None]] = []
-        if texts:
+        # Even empty Markdown is authoritative: the legacy writer replaced it before metadata.
+        if has_legacy_md:
             for text in texts:
                 bucket = meta_by_hash.get(_content_hash(text), [])
                 matched_pairs.append((text, bucket.pop(0) if bucket else None))
@@ -333,7 +331,10 @@ class RulesStore:
                 reserved_by_index[idx] = candidate_id
 
         for idx, (text, meta) in enumerate(matched_pairs):
-            entry_id = reserved_by_index.get(idx) or _allocate_entry_id(text, used_ids)
+            legacy_id = "rule_" + _content_hash(text)[:12]
+            entry_id = reserved_by_index.get(idx)
+            if entry_id is None:
+                entry_id = _allocate_entry_id(used_ids) if legacy_id in used_ids else legacy_id
             used_ids.add(entry_id)
             if meta is not None:
                 raw_enabled = meta.get("enabled", True)
@@ -438,15 +439,11 @@ def _conflict_result(version: str) -> dict[str, Any]:
     }
 
 
-def _allocate_entry_id(text: str, existing_ids: set[str]) -> str:
-    candidate = _entry_id(text)
+def _allocate_entry_id(existing_ids: set[str]) -> str:
+    candidate = "rule_" + uuid4().hex
     while candidate in existing_ids:
-        candidate = "rule_" + uuid4().hex[:12]
+        candidate = "rule_" + uuid4().hex
     return candidate
-
-
-def _entry_id(text: str) -> str:
-    return "rule_" + _content_hash(text)[:12]
 
 
 def _content_hash(text: str) -> str:

@@ -71,6 +71,45 @@ def test_session_prefix_stays_stable_when_trading_flag_changes(tmp_path, monkeyp
     assert versions["n"] >= 2
 
 
+def test_continued_api_session_receives_only_current_rules_and_keeps_history(tmp_path, monkeypatch):
+    from trade_compass_agent.memory.rules_store import RulesStore
+
+    requests = []
+
+    def stream(messages, **kwargs):
+        requests.append(list(messages))
+        return ChatCompletion(content="已检查。")
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(
+        stream_complete=stream, name="lmstudio",
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    config, agent = _agent(tmp_path, stream)
+    store = RulesStore(config.memory_dir)
+    rule_text = "现金观察以青鹭条款为准。"
+    assert store.add(rule_text, actor="web")["ok"]
+    entry = store.list_entries()[0]
+    first = agent.run_turn("先检查账户。")
+    assert any(rule_text in m.content for m in requests[-1])
+
+    assert store.set_enabled(entry.id, False, actor="web")["ok"]
+    restarted = loop.AgentLoop.from_config(config)
+    restarted.run_turn("再检查一次。", session_id=first.session_id)
+    assert not any(rule_text in m.content for m in requests[-1])
+    assert any("当前没有启用的用户规则" in m.content for m in requests[-1])
+    assert any("先检查账户" in m.content for m in requests[-1])
+
+    assert store.set_enabled(entry.id, True, actor="web")["ok"]
+    restarted.run_turn("重新检查账户。", session_id=first.session_id)
+    assert rule_text in requests[-1][-2].content
+    assert not any("当前没有启用的用户规则" in m.content for m in requests[-1])
+    persisted = restarted.session_store.load(first.session_id).messages
+    assert any("当前没有启用的用户规则" in m.content for m in persisted)
+    assert [m.content for m in persisted if m.role == "user" and m.name != "session_state"] == [
+        "先检查账户。", "再检查一次。", "重新检查账户。",
+    ]
+
+
 def test_final_round_keeps_tool_definitions(tmp_path, monkeypatch):
     seen = []
 

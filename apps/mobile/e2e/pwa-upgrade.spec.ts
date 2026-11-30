@@ -75,6 +75,12 @@ test('existing cached install upgrades without removing pairing, drafts or an op
     expect(await phone.locator('meta[name="compass-version"]').getAttribute('content')).toBe(currentVersion);
     await phone.screenshot({ path: testInfo.outputPath('update-ready.png'), animations: 'disabled' });
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('发现更新时，仍保留当前草稿');
+    await phone.getByRole('button', { name: '稍后', exact: true }).click();
+    await phone.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
+    await expect(phone.getByRole('button', { name: '立即更新', exact: true })).toHaveCount(0);
+    await phone.getByRole('button', { name: '查看可用更新', exact: true }).click();
+    await expect(phone.getByRole('button', { name: '立即更新', exact: true })).toBeVisible();
+    await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('发现更新时，仍保留当前草稿');
     await phone.getByRole('button', { name: '立即更新', exact: true }).click();
     await expect(phone.locator('meta[name="compass-version"]')).toHaveAttribute('content', 'eeeeeeeeeeee');
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('发现更新时，仍保留当前草稿');
@@ -149,6 +155,21 @@ test('a fresh document loads the new version automatically, while a live or resu
     expect(await reopened.evaluate(() => (window as any).liveDocumentMarker)).toBe('still-open');
     await expect(reopened.locator('meta[name="compass-version"]')).toHaveAttribute('content', 'eeeeeeeeeeee');
     await expect(reopened.getByLabel('消息', { exact: true })).toHaveValue('关闭后重新打开，保留这份草稿');
+    await reopened.getByRole('button', { name: '稍后', exact: true }).click();
+    await expect(reopened.getByRole('button', { name: '查看可用更新', exact: true })).toBeVisible();
+    await release('later');
+    await reopened.evaluate(async () => { await (await navigator.serviceWorker.getRegistration())!.update(); });
+    await expect(reopened.getByRole('button', { name: '立即更新', exact: true })).toBeVisible();
+    expect(await reopened.evaluate(() => (window as any).liveDocumentMarker)).toBe('still-open');
+    await expect(reopened.getByLabel('消息', { exact: true })).toHaveValue('关闭后重新打开，保留这份草稿');
+    // Restore the expected baseline before the incomplete-release case.
+    await release('current');
+    await reopened.evaluate(async () => { await (await navigator.serviceWorker.getRegistration())!.update(); });
+    await expect.poll(() => reopened.evaluate(() => new Promise<string>(resolve => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = event => { channel.port1.close(); resolve(event.data?.version); };
+      navigator.serviceWorker.controller!.postMessage({ type: 'compass-shell-version' }, [channel.port2]);
+    }))).toBe(currentVersion);
     await reopened.close();
     // A partially deployed release must not replace the last working shell at startup.
     await release('incomplete');

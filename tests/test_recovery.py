@@ -198,10 +198,17 @@ def test_restore_reconciles_legacy_rules_archive_and_preserves_structured_rollba
     assert (layout.memory_dir / "rules.json").is_file()
     assert not (layout.memory_dir / "RULES.md").exists()
 
-    # Restoring the pre-upgrade backup activates legacy RULES.md and saves rollback archive.
+    ledger = layout.memory_dir / "rules.json"
+    preview = restore_backup(legacy_backup.path, layout=layout)
+    assert preview.removals == (("memory/rules.json", ledger),)
+    assert ledger.is_file()
+    assert store.read_for_prompt() == "升级后新增规则"
+
+    # Applying the preview restores the old rules and backs up the current ledger.
     restored = restore_backup(legacy_backup.path, force=True, layout=layout)
     assert restored.recovery_backup is not None
-    assert not (layout.memory_dir / "rules.json").exists()
+    assert restored.removals == preview.removals
+    assert not ledger.exists()
     assert RulesStore(layout.memory_dir).read_for_prompt() == "旧版规则"
 
     # Restoring the rollback archive restores structured rules.json with disabled rule still disabled.

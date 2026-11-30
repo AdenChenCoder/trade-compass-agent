@@ -89,6 +89,37 @@ def test_rules_store_migrates_legacy_markdown_and_preserves_disabled_entries(tmp
     assert entries[2].enabled is True
 
 
+def test_empty_legacy_markdown_wins_over_metadata_left_by_interrupted_delete(tmp_path):
+    (tmp_path / "RULES.md").write_text("", encoding="utf-8")
+    (tmp_path / ".rules_meta.json").write_text(json.dumps({"entries": [
+        {"id": "rule_deleted", "text": "这条已删除的规则不能重新生效。", "enabled": True},
+    ]}), encoding="utf-8")
+
+    assert "这条已删除的规则" not in build_system_prompt(memory_dir=tmp_path, skills=[])
+    assert RulesStore(tmp_path).list_entries() == []
+    backup = json.loads((tmp_path / ".rules-migration-v1.json").read_text())
+    assert backup["rules_meta"][0]["id"] == "rule_deleted"
+
+
+def test_deleted_rule_identity_is_not_reused_when_same_text_is_created(tmp_path):
+    store = RulesStore(tmp_path)
+    store.add("原来的规则", actor="web")
+    deleted = store.list_entries()[0]
+    old_version = store.version()
+
+    assert store.remove(deleted.id, actor="cli")["ok"]
+    restarted = RulesStore(tmp_path)
+    assert restarted.add(deleted.text, actor="cli")["ok"]
+    replacement = restarted.list_entries()[0]
+
+    assert replacement.id != deleted.id
+    assert restarted.replace(deleted.id, "旧草稿", actor="web", expected_version=old_version)["code"] == "conflict"
+    assert restarted.replace(
+        deleted.id, "旧草稿", actor="web", expected_version=restarted.version(),
+    )["code"] == "not_found"
+    assert restarted.list_entries() == [replacement]
+
+
 def test_user_rules_prompt_order(tmp_path) -> None:
     RulesStore(tmp_path).add("禁止追涨停。", actor="user")
 

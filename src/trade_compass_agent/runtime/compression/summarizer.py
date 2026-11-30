@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from trade_compass_agent.runtime.bootstrap import SESSION_STATE_NAME
 from trade_compass_agent.runtime.compression.trim import _resolve_protect_tail_boundary
 
 if TYPE_CHECKING:
@@ -272,10 +273,18 @@ def summarize_middle_turns(
     # summary messages in the reconstructed context.
     previous_summary = previous_summary or latest_persisted_summary(messages)
     head_msgs = [message for message in head_msgs if not _is_persisted_summary(message)]
-    summary_input_msgs = [message for message in middle_msgs if not _is_persisted_summary(message)]
+    current_state = next((m for m in reversed(messages) if m.name == SESSION_STATE_NAME), None)
+    state_anchor = [current_state] if any(m is current_state for m in middle_msgs) else []
+    summary_input_msgs = [
+        message for message in middle_msgs
+        if message.name != SESSION_STATE_NAME and not _is_persisted_summary(message)
+    ]
     tail_msgs = [message for message in tail_msgs if not _is_persisted_summary(message)]
     in_progress = messages[-1].role != "user"
-    current_user = next((m for m in reversed(messages) if m.role == "user" and not _is_persisted_summary(m)), None)
+    current_user = next((
+        m for m in reversed(messages)
+        if m.role == "user" and m.name != SESSION_STATE_NAME and not _is_persisted_summary(m)
+    ), None)
     task_anchor = []
     if in_progress and current_user is not None and any(m is current_user for m in summary_input_msgs):
         # Preserve the exact live request ahead of its compacted progress.
@@ -341,6 +350,7 @@ def summarize_middle_turns(
     if system_msg:
         compressed.append(system_msg)
     compressed.extend(head_msgs)
+    compressed.extend(state_anchor)
     compressed.extend(task_anchor)
     compressed.append(ChatMessage(role="user", content=summary_msg_content))
     compressed.extend(protected_images)
@@ -349,7 +359,7 @@ def summarize_middle_turns(
     # so the LLM knows this is the current task
     compressed.extend(tail_msgs)
 
-    preserved_middle = [*task_anchor, *protected_images, *protected_progress]
+    preserved_middle = [*state_anchor, *task_anchor, *protected_images, *protected_progress]
     messages_summarized = len(middle_msgs) - len(preserved_middle)
     chars_saved = (sum(len(m.content or "") for m in middle_msgs)
                    - sum(len(m.content or "") for m in preserved_middle) - len(summary_msg_content))

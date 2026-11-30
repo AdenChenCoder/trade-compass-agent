@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import hashlib
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -488,9 +489,57 @@ def _dismissed_gaps(review, gaps, verified_ids):
     return dismissed
 
 
+TASK_REPORT_STATUS_INSTRUCTION = (
+    "\n\n【定时报告完成状态】最终回复先写正常报告，再在最后单独一行附上状态："
+    '<task-report-status>{"missing_data":[],"unfinished":[]}</task-report-status>。'
+    "只列任务明确要求但仍未完成的项目：缺少必要证据写入 missing_data，其他未交付项目写入 unfinished。"
+    "每个项目用一句简短的中文说明；可选内容未取得不计入。无未完成项时必须提交空列表。"
+    "此行用来记录完成度，正文仍须写明结论、关键依据和确实存在的缺口。"
+)
+_TASK_STATUS_OPEN = "<task-report-status>"
+_TASK_STATUS_CLOSE = "</task-report-status>"
+_TASK_STATUS_BLOCK = re.compile(r"^[ \t]*<task-report-status>([^<]*)</task-report-status>[ \t]*$", re.MULTILINE)
+_TASK_STATUS_LINE = re.compile(r"^[ \t]*</?task-report-status>[^\n]*(?:\n|$)", re.MULTILINE)
+
+
+def _read_task_report_status(draft: str) -> tuple[str, str, str, list[Finding]]:
+    """Read the agent's completion declaration without interpreting its prose."""
+    matches = list(_TASK_STATUS_BLOCK.finditer(draft))
+    body = _TASK_STATUS_BLOCK.sub("", draft).rstrip()
+    try:
+        if (len(matches) != 1 or not body.strip() or draft[matches[0].end():].strip()
+                or _TASK_STATUS_LINE.search(body)):
+            raise ValueError
+        declaration = matches[0].group(1)
+        if len(declaration) > 8000:
+            raise ValueError
+        payload = json.loads(declaration)
+        if not isinstance(payload, dict) or set(payload) != {"missing_data", "unfinished"}:
+            raise ValueError
+        if any(not isinstance(items, list) or len(items) > 12
+               or any(not isinstance(item, str) or not item.strip() or len(item) > 300
+                      or _TASK_STATUS_OPEN in item or _TASK_STATUS_CLOSE in item for item in items)
+               for items in payload.values()):
+            raise ValueError
+    except (ValueError, RecursionError):
+        # A failed metadata declaration cannot prevent the user's report from being read.
+        return _TASK_STATUS_LINE.sub("", body).rstrip(), "unknown", "available", [
+            Finding("report", "completion_unconfirmed", "报告完整度未确认。"),
+        ]
+
+    findings = [
+        Finding("data", "required_data_missing", message)
+        for message in dict.fromkeys(item.strip() for item in payload["missing_data"])
+    ]
+    findings.extend(Finding("report", "required_content_missing", message)
+                    for message in dict.fromkeys(item.strip() for item in payload["unfinished"]))
+    return (body.rstrip(), "partial" if findings else "complete",
+            "insufficient" if payload["missing_data"] else "available", findings)
+
+
 def publish_task_report(*, task, draft, tool_results, run_scope, run_id="", current_tool_results=None,
                         check_active=check_execution_active, reference_date=None,
-                        reference_timezone="Asia/Shanghai"):
+                        reference_timezone="Asia/Shanghai", capture_completion=False):
     """Deliver the agent's answer without semantic publication gates or rewrites.
 
     Immutable receipts support later, separately reviewed durable writes. Saving
@@ -504,8 +553,13 @@ def publish_task_report(*, task, draft, tool_results, run_scope, run_id="", curr
         identifier = hashlib.sha256(f"{run_scope}:{index}:{tool}:{digest}".encode()).hexdigest()[:24]
         receipts.append({"id": identifier, "tool": tool, "sha256": digest, "result": raw})
     execution = execution_evidence(current_tool_results if current_tool_results is not None else tool_results)
-    verification = verification_result(execution.findings,
-        execution="unknown" if execution.findings else "completed", review_status="not_requested")
+    report, data, report_findings = "complete", "available", []
+    if capture_completion:
+        draft, report, data, report_findings = _read_task_report_status(draft)
+    verification = verification_result(
+        [*execution.findings, *report_findings], report=report, data=data,
+        execution="unknown" if execution.findings else "completed", review_status="not_requested",
+    )
     text = draft + execution.render()
     artifact = {"schema_version": 1, "run_scope": run_scope, "run_id": run_id,
         "purpose": "task_report", "report_context": {"reference_date": reference_date,

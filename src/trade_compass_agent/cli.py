@@ -978,12 +978,16 @@ def run_restore(path: str, *, force: bool = False) -> None:
             print(f"  {action}: {archive_path} -> {destination}")
         if len(plan.files) > 20:
             print(f"  ... and {len(plan.files) - 20} more files")
-        print("Run again with --force to create a recovery backup and apply this merge restore.")
+        for archive_path, destination in plan.removals:
+            print(f"  remove superseded rules file: {archive_path} -> {destination}")
+        print("Run again with --force to create a recovery backup and apply this restore.")
         return
     print("Restore complete")
+    for archive_path, destination in plan.removals:
+        print(f"  removed superseded rules file: {archive_path} -> {destination}")
     print(f"  files:    {len(plan.files)}")
     print(f"  rollback: {plan.recovery_backup}")
-    print("Files absent from the selected backup were preserved.")
+    print("Other files absent from the selected backup were preserved.")
 
 
 def run_export(output: str | None = None) -> None:
@@ -1046,12 +1050,16 @@ def run_import(path: str, *, force: bool = False) -> None:
             print(f"  {action}: {archive_path} -> {destination}")
         if len(plan.files) > 20:
             print(f"  ... and {len(plan.files) - 20} more files")
-        print("Run again with --force to back up current state and apply the merge import.")
+        for archive_path, destination in plan.removals:
+            print(f"  remove superseded rules file: {archive_path} -> {destination}")
+        print("Run again with --force to back up current state and apply the import.")
         return
     print("Portable import complete")
+    for archive_path, destination in plan.removals:
+        print(f"  removed superseded rules file: {archive_path} -> {destination}")
     print(f"  files:    {len(plan.files)}")
     print(f"  rollback: {plan.recovery_backup}")
-    print("Existing files absent from the archive and local .env/MCP credentials were preserved.")
+    print("Other files absent from the archive and local .env/MCP credentials were preserved.")
 
 
 def _configure_data_check_parser(parser: argparse.ArgumentParser) -> None:
@@ -1297,7 +1305,7 @@ def main() -> None:
     p_restore.add_argument(
         "--force",
         action="store_true",
-        help="Apply merge restore after automatically backing up current state",
+        help="Apply restore after automatically backing up current state",
     )
 
     p_export = sub.add_parser("export", help="Create or inspect a private migration archive")
@@ -1320,7 +1328,7 @@ def main() -> None:
     p_import.add_argument(
         "--force",
         action="store_true",
-        help="Apply merge import after automatically backing up current state",
+        help="Apply import after automatically backing up current state",
     )
 
     p_serve = sub.add_parser("serve", help=command_help("serve"))
