@@ -2,6 +2,12 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [0.5.17] - 2026-11-30
+
+- Whitespace-only stream deltas no longer paint a blank assistant bubble or
+  collapse the live tool trace into 「工具调用 (N)」. Visible reply text and
+  the tool-call chip still appear as before.
+
 ## [0.5.16] - 2026-11-28
 
 - Evaluate emitted `trading_signal` audit records alongside legacy
