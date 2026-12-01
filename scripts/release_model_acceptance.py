@@ -158,6 +158,8 @@ def worker(root, case, model, fact_model=""):
         prompt = prompt.replace("只调用一次get_bars读取002415日K线。",
             "只调用一次batch_get_bars，symbols=" + ",".join(LARGE_SYMBOLS)
             + "，limit=30，summary_only=false，读取这些标的日K线。仅分析002415。")
+        prompt += ("批量代码只传给工具，标题、正文和来源都不能复述 symbols 参数或出现其他证券代码。"
+                   "来源只标注工具名称。这是冻结回执，正文不用判断它是否为实时或真实行情。")
     if case == "missing":
         prompt += "还须比较2025年与2024年全年营收；若回执没有营收，明确保留缺口，不调用其他工具。"
     job = PromptJob(id="release-report", name="release acceptance", prompt=prompt,
