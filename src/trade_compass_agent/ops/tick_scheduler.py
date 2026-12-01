@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from trade_compass_agent.config import AppConfig, load_app_config
 from trade_compass_agent.ops.delivery import DeliveryRouter
@@ -263,7 +263,7 @@ class TickScheduler:
                 continue
             if (now - slot).total_seconds() > GRACE_WINDOW_SECONDS:
                 continue
-            if pjob.trading_day_only and not _is_trading_day_cached():
+            if pjob.trading_day_only and not _is_trading_day_cached(slot.date()):
                 continue
             if not self._claim_slot(pjob_key, slot_key):
                 continue
@@ -338,7 +338,6 @@ def _parse_schedule_slot(schedule: str, now: datetime) -> datetime | None:
     if m and (m.group(1) or m.group(2)):
         hours = int(m.group(1) or 0)
         minutes = int(m.group(2) or 0)
-        from datetime import timedelta
         interval = timedelta(hours=hours, minutes=minutes)
         if interval.total_seconds() <= 0:
             return None
@@ -482,18 +481,28 @@ def _compute_slot(job: JobDefinition, now: datetime) -> datetime | None:
 
 
 def _compute_prompt_slot(pjob: PromptJob, now: datetime) -> datetime | None:
+    # The workbench stores "daily" jobs as fixed-time cron. Keep the stored
+    # format and recover the most recent slot through the scheduler's grace window.
+    daily = re.fullmatch(r"cron\s+(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*", pjob.schedule.strip())
+    if daily:
+        minute, hour = map(int, daily.groups())
+        if minute >= 60 or hour >= 24:
+            return None
+        slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if slot > now:
+            slot -= timedelta(days=1)
+        return slot if (now - slot).total_seconds() <= GRACE_WINDOW_SECONDS else None
     return _parse_schedule_slot(pjob.schedule, now)
 
 
-_trading_day_cache: dict[str, bool] = {}
+_trading_day_cache: dict[date, bool] = {}
 
 
-def _is_trading_day_cached() -> bool:
-    today = datetime.now().strftime("%Y-%m-%d")
-    if today not in _trading_day_cache:
+def _is_trading_day_cached(day: date) -> bool:
+    if day not in _trading_day_cache:
         from trade_compass_agent.ops.trading_calendar import is_trading_day
-        _trading_day_cache[today] = is_trading_day()
-    return _trading_day_cache[today]
+        _trading_day_cache[day] = is_trading_day(day)
+    return _trading_day_cache[day]
 
 
 # ---------------------------------------------------------------------------

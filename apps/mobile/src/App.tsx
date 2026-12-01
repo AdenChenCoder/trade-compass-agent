@@ -1,3 +1,4 @@
+import { readSkillMessage } from "../../shared/skill-message";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Markdown } from './Markdown';
@@ -404,9 +405,14 @@ export function App() {
       requestAnimationFrame(() => { area.scrollTop = previousTop + area.scrollHeight - previousHeight; });
     } catch (err) { setError(errorText(err)); } finally { setOlder(false); }
   }
+  const forgetDialog = useRef<HTMLDialogElement>(null);
+  const [forgetting, setForgetting] = useState(false);
   async function forget() {
-    if (!window.confirm('移除手机上的连接和已缓存历史？电脑里的原始会话不会删除。')) return;
-    try { await Compass.forget(); } catch (err) { setError(errorText(err)); return; }
+    if (forgetting) return;
+    setForgetting(true);
+    try { await Compass.forget(); }
+    catch (err) { setError(errorText(err)); return; }
+    finally { setForgetting(false); }
     for (const key of Object.keys(localStorage)) if (key.startsWith(root)) localStorage.removeItem(key);
     refreshRequest.current.pending = false; setRefreshing(false); setRefreshResult(''); setCreateError('');
     setConnection({ connected: false }); setApproved(null); setSelected(null); setPage(null); setAuthorizationLost(false); setError(''); setTab('sessions');
@@ -469,7 +475,7 @@ export function App() {
               }}><Icon name="refresh" /><span>{refreshing ? '刷新中…' : '刷新状态'}</span></button>
                 <span className="refresh-result" role="status">{refreshResult}</span></div>
             </div>
-            <details className="connection-details"><summary><Icon name="link" /><span>连接管理</span><Icon name="chevron" /></summary><dl className="connection-record"><div><dt>当前手机</dt><dd>{deviceName}</dd></div><div><dt>连接地址</dt><dd className="endpoint">{connection.endpoint}</dd></div></dl><p className="muted">移除连接后，需要重新扫码。电脑中的会话会保留。</p><button className="danger-link" onClick={() => void forget()}>移除连接</button></details>
+            <details className="connection-details"><summary><Icon name="link" /><span>连接管理</span><Icon name="chevron" /></summary><dl className="connection-record"><div><dt>当前手机</dt><dd>{deviceName}</dd></div><div><dt>连接地址</dt><dd className="endpoint">{connection.endpoint}</dd></div></dl><p className="muted">移除连接后，需要重新扫码。电脑中的会话会保留。</p><button className="danger-link" disabled={forgetting} onClick={() => forgetDialog.current?.showModal()}>{forgetting ? '正在移除…' : '移除连接'}</button></details>
           </section>
           <AppearanceSettings />
           {!native ? <PushSettings /> : null}
@@ -479,21 +485,21 @@ export function App() {
           <div className="connection-illustration" aria-hidden="true"><span><Icon name="computer" /></span><i /><span><Icon name="phone" /></span></div>
           <div className="setup-progress" aria-label="连接进度"><span className={!connection.connected ? 'current' : ''}>01 连接电脑</span><i /><span className={connection.connected ? 'current' : ''}>02 输入配对码</span></div>
           <h2>{authorizationLost ? '重新连接你的电脑' : connection.connected ? '最后一步，输入配对码' : '让对话，随你而行。'}</h2>
-          <p className="connect-description">{authorizationLost ? '在电脑上生成新的二维码，然后重新扫码。' : connection.connected ? '在电脑「设置 → 连接手机」中，找到为这台手机显示的六位数字。' : '连接这台电脑，在手机上继续会话、接收任务消息。'}</p>
+          <p className="connect-description">{authorizationLost ? '在电脑上生成新的二维码，然后重新扫码。' : connection.connected ? '在电脑「设置 → 手机连接」中，找到为这台手机显示的六位数字。' : '连接这台电脑，在手机上继续会话、接收任务消息。'}</p>
           {peerMode && !native ? <PeerSetup onConnected={() => { void Compass.connection().then(setConnection); }} /> : null}
           {connection.connected ? <>
-            {authorizationLost ? <button className="primary" onClick={() => void forget()}>清除失效连接</button> : <PairingCode onVerified={() => {
+            {authorizationLost ? <button className="primary" disabled={forgetting} onClick={() => forgetDialog.current?.showModal()}>清除失效连接</button> : <PairingCode onVerified={() => {
               setApproved(true); setOnline(true); setError('');
               setTab(value => value === 'connection' ? 'sessions' : value);
               setConnection(value => ({ ...value }));
             }} />}
             <p className="pairing-device">正在连接 · {deviceName}</p>
-            {!authorizationLost ? <button className="text-button" onClick={() => void forget()}>取消连接</button> : null}
+            {!authorizationLost ? <button className="text-button" disabled={forgetting} onClick={() => forgetDialog.current?.showModal()}>取消连接</button> : null}
           </> : peerMode ? null : <>
             {!native ? <InstallGuide /> : null}
             <label className="name-field">手机名称<input value={name} maxLength={80} placeholder="我的手机" autoComplete="off" onChange={e => setName(e.target.value)} /><span>方便在电脑上识别这台手机</span></label>
             {native ? <button className="primary connect-primary" disabled={busy || !name.trim()} onClick={() => void scan()}>扫描电脑二维码<Icon name="arrow" /></button>
-              : <button className="primary connect-primary" disabled={busy || !invitation || !name.trim()} onClick={() => void pair(invitation)}>{busy ? '正在连接…' : '连接这台电脑'}<Icon name="arrow" /></button>}
+              : <button className="primary connect-primary" disabled={busy || !name.trim() || !invitation} onClick={() => void pair(invitation)}>{busy ? '正在连接…' : '连接这台电脑'}<Icon name="arrow" /></button>}
             {!native && !invitation ? <p className="muted">请先用手机相机扫描电脑上的连接二维码。</p> : null}
             <details className="pairing-help"><summary>扫码或安装遇到问题？</summary>
               <p>主屏幕应用没有带入连接信息时，可粘贴配对链接继续。</p>
@@ -519,12 +525,12 @@ export function App() {
           {selected === missingSession ? <div className="empty" role="status"><Icon name="chat" /><h3>这段会话已删除</h3><p>可以返回会话列表，或开始新的对话。</p><button className="secondary" disabled={!online || busy} onClick={() => void createSession()}>{draft ? '用草稿新建会话' : '新建会话'}</button></div> : !page ? <ReadState subject="会话内容" state={error ? 'unavailable' : 'loading'} /> : page.messages.map((message, index) => <article className={`message ${message.role === 'user' ? 'user' : 'assistant'}`} data-message-index={page.page.start_index + index} key={page.page.start_index + index}>
             <span className="message-identity" aria-hidden="true"><span className="message-avatar">{message.role === 'user'
               ? <Icon name="person" /> : <span className="brand-mark" aria-hidden="true" />}</span><span>{message.role === 'user' ? '你' : '交易罗盘'}</span></span>
-            <div className="message-body"><span className="sr-only">{message.role === 'user' ? '你' : '交易罗盘'}</span><div className="message-bubble"><Markdown text={message.content} />
+            <div className="message-body"><span className="sr-only">{message.role === 'user' ? '你' : '交易罗盘'}</span><div className="message-bubble">{message.role === 'user' ? <UserMessage content={message.content} /> : <Markdown text={message.content} />}
               {message.sections?.map((section, i) => <div key={i}><h3>{section.title}</h3><Markdown text={section.content} /></div>)}
               {message.tool_calls?.length ? <details className="message-tools"><summary>使用了 {message.tool_calls.length} 个工具</summary><p>{message.tool_calls.map(tool => tool.name).join('、')}</p></details> : null}
             </div>{message.timestamp && Number.isFinite(Date.parse(message.timestamp)) ? <time className="message-time" dateTime={message.timestamp}>{new Date(message.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time> : null}</div>
           </article>)}
-          {showSubmission ? <article className="message user message-pending" aria-label="刚提交的消息"><div className="message-body"><div className="message-bubble"><Markdown text={submission.message} /></div><span className="message-delivery">{receipt === 'running' || receipt === 'completed' ? <><Icon name="check" />已接收</> : receipt === 'failed' ? '未完成' : receipt === 'interrupted' ? '已停止' : busy ? '发送中' : '等待确认'}</span></div></article> : null}
+          {showSubmission ? <article className="message user message-pending" aria-label="刚提交的消息"><div className="message-body"><div className="message-bubble"><UserMessage content={submission.message} /></div><span className="message-delivery">{receipt === 'running' || receipt === 'completed' ? <><Icon name="check" />已接收</> : receipt === 'failed' ? '未完成' : receipt === 'interrupted' ? '已停止' : busy ? '发送中' : '等待确认'}</span></div></article> : null}
           <TurnFeedback receipt={receipt} pending={!!pending} sending={busy && !!pending} active={!!page?.has_active_turn}
             online={online} onRetry={() => void send()} />
         </div>
@@ -549,6 +555,14 @@ export function App() {
         }}>{loadingSessions ? '正在加载…' : '查看更早会话'}</button> : null}
       </section>}
     </main>
+    <dialog ref={forgetDialog} className="confirm-action" role="alertdialog" aria-labelledby="forget-title" aria-describedby="forget-description">
+      <h2 id="forget-title">移除手机连接？</h2>
+      <p id="forget-description">手机上缓存的会话记录将被清除。电脑里的原始会话会保留。再次连接需要重新扫码。</p>
+      <div className="confirm-action-buttons">
+        <button type="button" autoFocus onClick={() => forgetDialog.current?.close()}>取消</button>
+        <button type="button" className="confirm-action-submit" onClick={() => { forgetDialog.current?.close(); void forget(); }}>移除连接</button>
+      </div>
+    </dialog>
     {showNavigation ? <nav className="bottom-nav" aria-label="主导航"><div className="nav-track" data-active={tab}>
       {([['sessions', '会话'], ['notices', '任务消息'], ['connection', '设置']] as const).map(([value, label]) => <button key={value}
         className={`nav-item ${tab === value ? 'active' : ''}`}
@@ -568,4 +582,9 @@ function InstallGuide() {
     <p>{ios ? '在 Safari 中轻点分享，选择「添加到主屏幕」。请从新图标打开后连接电脑。' : '打开浏览器菜单，选择「安装应用」或「添加到主屏幕」，再从新图标打开。'}</p>
     <p>若打开后没有连接信息，可再次扫码，或在下方「扫码或安装遇到问题？」中复制配对链接。</p>
   </details>;
+}
+
+function UserMessage({ content }: { content: string }) {
+  const { skill, text } = readSkillMessage(content);
+  return <>{skill ? <span className="message-skill">技能 · {skill}</span> : null}{text ? <Markdown text={text} /> : null}</>;
 }

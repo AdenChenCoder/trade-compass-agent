@@ -3,11 +3,14 @@ from __future__ import annotations
 import logging
 
 from trade_compass_agent.llm.providers import ChatMessage
-from trade_compass_agent.runtime.bootstrap import build_session_state, build_stable_system_prompt
+from trade_compass_agent.runtime.bootstrap import (
+    SESSION_RULES_DIGEST_PREFIX,
+    SESSION_STATE_NAME,
+    build_session_state,
+    build_stable_system_prompt,
+)
 from trade_compass_agent.runtime.compression.trim import trim_tool_results
 from trade_compass_agent.runtime.skills import AgentSkillsConfig, SkillInfo
-
-SESSION_STATE_NAME = "session_state"
 
 logger = logging.getLogger(__name__)
 
@@ -80,8 +83,8 @@ class ContextBuilder:
     """Builds a session-stable instruction prefix and append-only session state.
 
     The system message and tool list are snapshotted for the session. Memory,
-    user rules, the skills catalog and the trading flag are later messages, so
-    a change extends the cached prompt instead of rewriting its beginning.
+    user rules, the skills catalog and the trading flag are later messages.
+    Superseded rule snapshots are excluded from model input.
     """
 
     def __init__(
@@ -136,7 +139,13 @@ class ContextBuilder:
         session_state: str = "",
     ) -> list[ChatMessage]:
         messages = [ChatMessage(role="system", content=self._system)]
-        sanitized = _sanitize_tool_calls(history)
+        rules_digest = _rules_snapshot_digest(session_state)
+        model_history = [
+            item for item in history
+            if not rules_digest or item.name != SESSION_STATE_NAME
+            or _rules_snapshot_digest(item.content or "") == rules_digest
+        ]
+        sanitized = _sanitize_tool_calls(model_history)
         # Phase 1: smart tool-result trimming when compression is enabled
         if self._compression_config and self._compression_config.enabled:
             trimmed, pruned, _ = trim_tool_results(
@@ -149,7 +158,9 @@ class ContextBuilder:
             messages.extend(trimmed)
         else:
             messages.extend(sanitized)
-        if session_state and _latest_session_state(messages) != session_state:
+        # Compare the unfiltered history so A → B → A still records a new
+        # snapshot and forces a native thread to rebuild from current context.
+        if session_state and _latest_session_state(history) != session_state:
             messages.append(ChatMessage(
                 role="user", content=session_state, name=SESSION_STATE_NAME,
             ))
@@ -162,3 +173,10 @@ def _latest_session_state(messages: list[ChatMessage]) -> str | None:
         if message.name == SESSION_STATE_NAME:
             return message.content or ""
     return None
+
+
+def _rules_snapshot_digest(state: str) -> str:
+    _, _, header = state.partition("\n")
+    if not header.startswith(SESSION_RULES_DIGEST_PREFIX):
+        return ""
+    return header.partition("\n")[0].removeprefix(SESSION_RULES_DIGEST_PREFIX)

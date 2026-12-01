@@ -8,8 +8,13 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-ENTRY_DELIMITER = "\n§\n"
+from trade_compass_agent.concurrency import file_transaction
+
+PROMPT_RULE_SEPARATOR = "\n\n"
+LEGACY_ENTRY_DELIMITER = "\n§\n"
+RULES_SCHEMA_VERSION = 1
 DEFAULT_RULES_CHAR_LIMIT = 4000
 HUMAN_ACTORS = {"user", "web", "cli"}
 
@@ -26,252 +31,419 @@ class RuleEntry:
 
 
 class RulesStore:
-    """Human-owned top-level rules stored in memory_vault/RULES.md."""
+    """Human-owned investment rules stored as structured entries in rules.json."""
 
     def __init__(self, memory_dir: Path, *, char_limit: int = DEFAULT_RULES_CHAR_LIMIT) -> None:
-        self._dir = memory_dir
-        self._rules_file = memory_dir / "RULES.md"
-        self._meta_file = memory_dir / ".rules_meta.json"
+        self._dir = Path(memory_dir)
+        self._rules_file = self._dir / "rules.json"
+        self._legacy_md_file = self._dir / "RULES.md"
+        self._legacy_meta_file = self._dir / ".rules_meta.json"
+        self._migration_backup_file = self._dir / ".rules-migration-v1.json"
+        self._lock_file = self._dir / ".rules.lock"
         self._char_limit = char_limit
         self._dir.mkdir(parents=True, exist_ok=True)
 
-    def read_for_prompt(self) -> str:
-        entries = self._parse_entries(self._read_rules())
-        meta_by_hash: dict[str, list[dict[str, Any]]] = {}
-        for item in self._load_meta():
-            meta_by_hash.setdefault(str(item.get("content_hash", "")), []).append(item)
+    def transaction(self):
+        return file_transaction(self._lock_file)
 
-        enabled_entries: list[str] = []
-        for text in entries:
-            h = _content_hash(text)
-            item = meta_by_hash.get(h, [{}]).pop(0)
-            if bool(item.get("enabled", True)):
-                enabled_entries.append(text)
-        return ENTRY_DELIMITER.join(enabled_entries).strip()
+    def read_for_prompt(self) -> str:
+        with self.transaction():
+            _, entries = self._load_state()
+            enabled_texts = [entry.text for entry in entries if entry.enabled]
+            return PROMPT_RULE_SEPARATOR.join(enabled_texts).strip()
 
     def list_entries(self) -> list[RuleEntry]:
-        entries = self._parse_entries(self._read_rules())
-        meta = self._reconcile_meta(entries)
-        return [
-            RuleEntry(
-                id=str(item.get("id", _entry_id(text))),
-                text=text,
-                enabled=bool(item.get("enabled", True)),
-                updated_by=str(item.get("updated_by", "user")),
-                created_at=str(item.get("created_at", "")),
-                updated_at=str(item.get("updated_at", "")),
-                content_hash=str(item.get("content_hash", _content_hash(text))),
-            )
-            for text, item in zip(entries, meta, strict=False)
-        ]
+        with self.transaction():
+            _, entries = self._load_state()
+            return list(entries)
 
     def chars_used(self) -> int:
-        return len(self._read_rules())
+        with self.transaction():
+            _, entries = self._load_state()
+            return _entries_char_count(entries)
 
     @property
     def char_limit(self) -> int:
         return self._char_limit
 
     def version(self) -> str:
-        content = self._read_rules()
-        mtime = self._rules_file.stat().st_mtime_ns if self._rules_file.exists() else 0
-        return f"{mtime:x}-{_content_hash(content)}"
+        with self.transaction():
+            revision, entries = self._load_state()
+            return _compute_version(revision, entries)
 
-    def add(self, text: str, *, actor: str) -> dict[str, Any]:
-        self._require_human(actor)
-        text = text.strip()
-        if not text:
-            return {"ok": False, "error": "Empty rule"}
-        entries = self._parse_entries(self._read_rules())
-        entries.append(text)
-        return self._replace_entries(entries, actor=actor)
-
-    def replace(self, entry_id: str, text: str, *, actor: str) -> dict[str, Any]:
-        self._require_human(actor)
-        text = text.strip()
-        if not text:
-            return {"ok": False, "error": "Empty rule"}
-        entries = self.list_entries()
-        for idx, entry in enumerate(entries):
-            if entry.id == entry_id:
-                raw = [item.text for item in entries]
-                raw[idx] = text
-                return self._replace_entries(raw, actor=actor, preserve_ids={idx: entry.id})
-        return {"ok": False, "error": f"Rule not found: {entry_id}"}
-
-    def remove(self, entry_id: str, *, actor: str) -> dict[str, Any]:
-        self._require_human(actor)
-        entries = self.list_entries()
-        kept = [entry.text for entry in entries if entry.id != entry_id]
-        if len(kept) == len(entries):
-            return {"ok": False, "error": f"Rule not found: {entry_id}"}
-        return self._replace_entries(kept, actor=actor)
-
-    def replace_all(self, content: str, *, actor: str) -> dict[str, Any]:
-        self._require_human(actor)
-        entries = self._parse_entries(content)
-        return self._replace_entries(entries, actor=actor)
-
-    def _replace_entries(
+    def add(
         self,
-        entries: list[str],
+        text: str,
         *,
         actor: str,
-        preserve_ids: dict[int, str] | None = None,
+        expected_version: str | None = None,
     ) -> dict[str, Any]:
-        content = ENTRY_DELIMITER.join(entry.strip() for entry in entries if entry.strip()).strip()
-        if len(content) > self._char_limit:
+        self._require_human(actor)
+        cleaned = text.strip()
+        if not cleaned:
+            return {"ok": False, "code": "invalid", "error": "Empty rule"}
+        with self.transaction():
+            revision, entries = self._load_state()
+            current_version = _compute_version(revision, entries)
+            if expected_version is not None and expected_version != current_version:
+                return _conflict_result(current_version)
+            existing_ids = {entry.id for entry in entries}
+            entry_id = _allocate_entry_id(existing_ids)
+            now = _now()
+            candidate = [
+                *entries,
+                RuleEntry(
+                    id=entry_id,
+                    text=cleaned,
+                    enabled=True,
+                    updated_by=actor,
+                    created_at=now,
+                    updated_at=now,
+                    content_hash=_content_hash(cleaned),
+                ),
+            ]
+            return self._commit_entries(revision, candidate)
+
+    def replace(
+        self,
+        entry_id: str,
+        text: str,
+        *,
+        actor: str,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_human(actor)
+        cleaned = text.strip()
+        if not cleaned:
+            return {"ok": False, "code": "invalid", "error": "Empty rule"}
+        with self.transaction():
+            revision, entries = self._load_state()
+            current_version = _compute_version(revision, entries)
+            if expected_version is not None and expected_version != current_version:
+                return _conflict_result(current_version)
+            for idx, entry in enumerate(entries):
+                if entry.id == entry_id:
+                    updated = list(entries)
+                    updated[idx] = RuleEntry(
+                        id=entry.id,
+                        text=cleaned,
+                        enabled=entry.enabled,
+                        updated_by=actor,
+                        created_at=entry.created_at,
+                        updated_at=_now(),
+                        content_hash=_content_hash(cleaned),
+                    )
+                    return self._commit_entries(revision, updated)
+            return {"ok": False, "code": "not_found", "error": f"Rule not found: {entry_id}"}
+
+    def set_enabled(
+        self,
+        entry_id: str,
+        enabled: bool,
+        *,
+        actor: str,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_human(actor)
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled must be a boolean")
+        with self.transaction():
+            revision, entries = self._load_state()
+            current_version = _compute_version(revision, entries)
+            if expected_version is not None and expected_version != current_version:
+                return _conflict_result(current_version)
+            for idx, entry in enumerate(entries):
+                if entry.id == entry_id:
+                    if entry.enabled == enabled:
+                        return {
+                            "ok": True,
+                            "entries": len(entries),
+                            "chars_used": _entries_char_count(entries),
+                            "limit": self._char_limit,
+                            "version": current_version,
+                        }
+                    updated = list(entries)
+                    updated[idx] = RuleEntry(
+                        id=entry.id,
+                        text=entry.text,
+                        enabled=enabled,
+                        updated_by=actor,
+                        created_at=entry.created_at,
+                        updated_at=_now(),
+                        content_hash=entry.content_hash or _content_hash(entry.text),
+                    )
+                    return self._commit_entries(revision, updated, check_limit=False)
+            return {"ok": False, "code": "not_found", "error": f"Rule not found: {entry_id}"}
+
+    def remove(
+        self,
+        entry_id: str,
+        *,
+        actor: str,
+        expected_version: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_human(actor)
+        with self.transaction():
+            revision, entries = self._load_state()
+            current_version = _compute_version(revision, entries)
+            if expected_version is not None and expected_version != current_version:
+                return _conflict_result(current_version)
+            kept = [entry for entry in entries if entry.id != entry_id]
+            if len(kept) == len(entries):
+                return {"ok": False, "code": "not_found", "error": f"Rule not found: {entry_id}"}
+            return self._commit_entries(revision, kept, check_limit=False)
+
+    def _commit_entries(
+        self,
+        previous_revision: int,
+        entries: list[RuleEntry],
+        *,
+        check_limit: bool = True,
+    ) -> dict[str, Any]:
+        used = _entries_char_count(entries)
+        if check_limit and used > self._char_limit:
             return {
                 "ok": False,
-                "error": f"Would exceed rules limit ({len(content)}/{self._char_limit} chars).",
+                "code": "invalid",
+                "error": f"Would exceed rules limit ({used}/{self._char_limit} chars).",
             }
-        self._atomic_write(self._rules_file, content)
-        self._save_meta_for_entries(self._parse_entries(content), actor=actor, preserve_ids=preserve_ids)
+        next_revision = previous_revision + 1
+        self._write_ledger(next_revision, entries)
         return {
             "ok": True,
-            "entries": len(self._parse_entries(content)),
-            "chars_used": len(content),
+            "entries": len(entries),
+            "chars_used": used,
             "limit": self._char_limit,
-            "version": self.version(),
+            "version": _compute_version(next_revision, entries),
         }
 
-    def _reconcile_meta(self, entries: list[str]) -> list[dict[str, Any]]:
-        existing = self._load_meta()
-        by_hash: dict[str, list[dict[str, Any]]] = {}
-        for item in existing:
-            by_hash.setdefault(str(item.get("content_hash", "")), []).append(item)
+    def _load_state(self) -> tuple[int, list[RuleEntry]]:
+        if self._rules_file.is_symlink():
+            raise ValueError("Rules ledger cannot be a symlink")
+        if self._rules_file.exists():
+            if not self._rules_file.is_file():
+                raise ValueError("Rules ledger path is not a regular file")
+            return self._read_ledger()
+        if self._legacy_md_file.exists() or self._legacy_meta_file.exists():
+            return self._migrate_legacy()
+        return 0, []
 
-        changed = len(existing) != len(entries)
-        reconciled: list[dict[str, Any]] = []
-        for text in entries:
-            h = _content_hash(text)
-            if by_hash.get(h):
-                item = dict(by_hash[h].pop(0))
-                item["content_hash"] = h
-                item.setdefault("id", _entry_id(text))
-                item.setdefault("enabled", True)
-                item.setdefault("updated_by", "user")
-                item.setdefault("created_at", "")
-                item.setdefault("updated_at", "")
-            else:
-                item = _meta_item(text, actor="user", created_at="")
-                changed = True
-            reconciled.append(item)
+    def _read_ledger(self) -> tuple[int, list[RuleEntry]]:
+        try:
+            raw = self._rules_file.read_text(encoding="utf-8")
+            payload = json.loads(raw)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                "Rules ledger is unreadable; restore a verified backup before continuing"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Rules ledger must be a JSON object")
+        schema_version = payload.get("schema_version")
+        if type(schema_version) is not int or schema_version != RULES_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported rules schema version: {schema_version!r}")
+        revision = payload.get("revision", 0)
+        if type(revision) is not int or revision < 0:
+            raise ValueError("Rules ledger has an invalid revision")
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, list):
+            raise ValueError("Rules ledger entries must be a list")
 
-        if changed or reconciled != existing:
-            self._save_meta(reconciled)
-        return reconciled
-
-    def _save_meta_for_entries(
-        self,
-        entries: list[str],
-        *,
-        actor: str,
-        preserve_ids: dict[int, str] | None = None,
-    ) -> None:
-        preserve_ids = preserve_ids or {}
-        old = self._load_meta()
-        old_by_hash: dict[str, list[dict[str, Any]]] = {}
-        old_by_id: dict[str, dict[str, Any]] = {}
-        for item in old:
-            old_by_hash.setdefault(str(item.get("content_hash", "")), []).append(item)
-            old_by_id[str(item.get("id", ""))] = item
-
-        meta: list[dict[str, Any]] = []
-        now = _now()
-        for idx, text in enumerate(entries):
-            h = _content_hash(text)
-            if idx in preserve_ids:
-                preserved = old_by_id.get(preserve_ids[idx], {})
-                item = _meta_item(
-                    text,
-                    actor=actor,
-                    entry_id=preserve_ids[idx],
-                    created_at=str(preserved.get("created_at", "")),
-                    updated_at=now,
+        seen_ids: set[str] = set()
+        entries: list[RuleEntry] = []
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                raise ValueError("Rules ledger contains a non-object entry")
+            entry_id = str(item.get("id", "")).strip()
+            text = str(item.get("text", "")).strip()
+            enabled = item.get("enabled", True)
+            if not entry_id or not text:
+                raise ValueError("Rules ledger entry requires non-empty id and text")
+            if not isinstance(enabled, bool):
+                raise ValueError("Rules ledger entry enabled flag must be a boolean")
+            if entry_id in seen_ids:
+                raise ValueError(f"Rules ledger contains duplicate entry id: {entry_id}")
+            seen_ids.add(entry_id)
+            entries.append(
+                RuleEntry(
+                    id=entry_id,
+                    text=text,
+                    enabled=enabled,
+                    updated_by=str(item.get("updated_by", "user") or "user"),
+                    created_at=str(item.get("created_at", "")),
+                    updated_at=str(item.get("updated_at", "")),
+                    content_hash=_content_hash(text),
                 )
-            elif old_by_hash.get(h):
-                item = dict(old_by_hash[h].pop(0))
-                item.update({"content_hash": h, "updated_by": actor, "updated_at": now})
-            else:
-                item = _meta_item(text, actor=actor, updated_at=now)
-            meta.append(item)
-        self._save_meta(meta)
+            )
+        return revision, entries
 
-    def _load_meta(self) -> list[dict[str, Any]]:
-        if not self._meta_file.is_file():
+    def _migrate_legacy(self) -> tuple[int, list[RuleEntry]]:
+        if self._legacy_md_file.is_symlink() or self._legacy_meta_file.is_symlink():
+            raise ValueError("Legacy rules files cannot be symlinks")
+        has_legacy_md = self._legacy_md_file.is_file()
+        raw_md = self._legacy_md_file.read_text(encoding="utf-8") if has_legacy_md else ""
+        legacy_meta = self._load_legacy_meta()
+
+        if not self._migration_backup_file.exists():
+            self._atomic_write(
+                self._migration_backup_file,
+                json.dumps(
+                    {
+                        "RULES.md": raw_md,
+                        "rules_meta": legacy_meta,
+                        "migrated_at": _now(),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+            )
+
+        texts = [part.strip() for part in raw_md.split("§") if part.strip()]
+        meta_by_hash: dict[str, list[dict[str, Any]]] = {}
+        for item in legacy_meta:
+            item_text = str(item.get("text", "")).strip()
+            h = str(item.get("content_hash", "")) or (_content_hash(item_text) if item_text else "")
+            if h:
+                meta_by_hash.setdefault(h, []).append(item)
+
+        matched_pairs: list[tuple[str, dict[str, Any] | None]] = []
+        # Even empty Markdown is authoritative: the legacy writer replaced it before metadata.
+        if has_legacy_md:
+            for text in texts:
+                bucket = meta_by_hash.get(_content_hash(text), [])
+                matched_pairs.append((text, bucket.pop(0) if bucket else None))
+        else:
+            for item in legacy_meta:
+                item_text = str(item.get("text", "")).strip()
+                if item_text:
+                    matched_pairs.append((item_text, item))
+
+        used_ids: set[str] = set()
+        entries: list[RuleEntry] = []
+        # First pass reserves existing valid IDs so newly generated IDs never steal them.
+        reserved_by_index: dict[int, str] = {}
+        for idx, (_, meta) in enumerate(matched_pairs):
+            if meta is None:
+                continue
+            candidate_id = str(meta.get("id", "")).strip()
+            if candidate_id and candidate_id not in used_ids:
+                used_ids.add(candidate_id)
+                reserved_by_index[idx] = candidate_id
+
+        for idx, (text, meta) in enumerate(matched_pairs):
+            legacy_id = "rule_" + _content_hash(text)[:12]
+            entry_id = reserved_by_index.get(idx)
+            if entry_id is None:
+                entry_id = _allocate_entry_id(used_ids) if legacy_id in used_ids else legacy_id
+            used_ids.add(entry_id)
+            if meta is not None:
+                raw_enabled = meta.get("enabled", True)
+                if not isinstance(raw_enabled, bool):
+                    raise ValueError("Legacy rules metadata has a non-boolean enabled flag")
+                enabled = raw_enabled
+                updated_by = str(meta.get("updated_by", "user") or "user")
+                created_at = str(meta.get("created_at", ""))
+                updated_at = str(meta.get("updated_at", ""))
+            else:
+                enabled = True
+                updated_by = "user"
+                created_at = ""
+                updated_at = ""
+            entries.append(
+                RuleEntry(
+                    id=entry_id,
+                    text=text,
+                    enabled=enabled,
+                    updated_by=updated_by,
+                    created_at=created_at,
+                    updated_at=updated_at,
+                    content_hash=_content_hash(text),
+                )
+            )
+
+        revision = 1 if (entries or raw_md.strip() or legacy_meta) else 0
+        self._write_ledger(revision, entries)
+        self._legacy_md_file.unlink(missing_ok=True)
+        self._legacy_meta_file.unlink(missing_ok=True)
+        return revision, entries
+
+    def _load_legacy_meta(self) -> list[dict[str, Any]]:
+        if not self._legacy_meta_file.exists():
             return []
         try:
-            raw = json.loads(self._meta_file.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return []
+            raw = json.loads(self._legacy_meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                "Legacy rules metadata is unreadable; restore a verified backup before continuing"
+            ) from exc
         if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]
+            if any(not isinstance(item, dict) for item in raw):
+                raise ValueError("Legacy rules metadata contains an invalid entry")
+            return list(raw)
         if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
-            return [item for item in raw["entries"] if isinstance(item, dict)]
-        return []
+            if any(not isinstance(item, dict) for item in raw["entries"]):
+                raise ValueError("Legacy rules metadata contains an invalid entry")
+            return list(raw["entries"])
+        raise ValueError("Legacy rules metadata has an unsupported structure")
 
-    def _save_meta(self, entries: list[dict[str, Any]]) -> None:
+    def _write_ledger(self, revision: int, entries: list[RuleEntry]) -> None:
+        payload = {
+            "schema_version": RULES_SCHEMA_VERSION,
+            "revision": revision,
+            "entries": [asdict(entry) for entry in entries],
+        }
         self._atomic_write(
-            self._meta_file,
-            json.dumps({"entries": entries}, ensure_ascii=False, indent=2),
+            self._rules_file,
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         )
-
-    def _read_rules(self) -> str:
-        if not self._rules_file.is_file():
-            return ""
-        return self._rules_file.read_text(encoding="utf-8").strip()
-
-    def _parse_entries(self, content: str) -> list[str]:
-        if not content.strip():
-            return []
-        return [entry.strip() for entry in content.split("§") if entry.strip()]
 
     def _require_human(self, actor: str) -> None:
         if actor not in HUMAN_ACTORS:
-            raise PermissionError("RULES.md is human-owned and cannot be modified by agents")
+            raise PermissionError("User rules are human-owned and cannot be modified by agents")
 
     def _atomic_write(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
         try:
-            os.write(fd, content.encode("utf-8"))
-            os.close(fd)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp, path)
         except Exception:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
             if os.path.exists(tmp):
                 os.unlink(tmp)
             raise
 
 
-def _meta_item(
-    text: str,
-    *,
-    actor: str,
-    entry_id: str | None = None,
-    created_at: str | None = None,
-    updated_at: str | None = None,
-) -> dict[str, Any]:
-    now = _now()
-    return asdict(
-        RuleEntry(
-            id=entry_id or _entry_id(text),
-            text=text,
-            enabled=True,
-            updated_by=actor,
-            created_at=now if created_at is None else created_at,
-            updated_at=updated_at or now,
-            content_hash=_content_hash(text),
-        )
-    ) | {"text": text}
+def _entries_char_count(entries: list[RuleEntry]) -> int:
+    if not entries:
+        return 0
+    return len(PROMPT_RULE_SEPARATOR.join(entry.text for entry in entries))
 
 
-def _entry_id(text: str) -> str:
-    return "rule_" + _content_hash(text)[:12]
+def _compute_version(revision: int, entries: list[RuleEntry]) -> str:
+    state = [(entry.id, entry.text, entry.enabled) for entry in entries]
+    digest = hashlib.sha256(
+        json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:16]
+    return f"r{revision}-{digest}"
+
+
+def _conflict_result(version: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "code": "conflict",
+        "version": version,
+        "error": "Rules version mismatch",
+    }
+
+
+def _allocate_entry_id(existing_ids: set[str]) -> str:
+    candidate = "rule_" + uuid4().hex
+    while candidate in existing_ids:
+        candidate = "rule_" + uuid4().hex
+    return candidate
 
 
 def _content_hash(text: str) -> str:

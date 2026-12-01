@@ -50,7 +50,7 @@ it.each([
   expect(api.runCustomJob).not.toHaveBeenCalled();
 });
 it("shows a partial report's concrete gap without exposing verification internals", async () => {
-  const run = { id: "partial", job_id: "close", status: "degraded" as const, started_at: "2026-11-10T15:10:00Z", ok: false, message: "部分分析未完成" };
+  const run = { id: "partial", job_id: "close", status: "degraded" as const, started_at: "2026-11-10T15:10:00Z", ok: false, message: "部分分析未完成", error: "持仓逻辑尚未评估" };
   vi.mocked(api.fetchJobs).mockResolvedValue([]);
   vi.mocked(api.fetchCustomJobs).mockResolvedValue([]);
   vi.mocked(api.fetchJobRuns).mockResolvedValue([run]);
@@ -64,6 +64,8 @@ it("shows a partial report's concrete gap without exposing verification internal
   await click('[role="tab"][id$="-history"]');
   await click('.run-disclosure');
   await click('[aria-label="步骤 report"]');
+  expect(view.textContent).toContain('执行完成 · 报告部分完成');
+  expect(view.textContent).toContain('未完成原因');
   expect(view.textContent).toContain('持仓逻辑尚未评估');
   expect(view.textContent).not.toContain('private-reference');
   expect(view.textContent).not.toContain('required_content_missing');
@@ -169,4 +171,26 @@ it("opens the selected time, preserves its draft across views, and shows only sa
   expect(view.querySelector('[role="status"]')?.textContent).toBe('有未保存的更改');
   expect(api.updateSchedulerConfig).not.toHaveBeenCalled();
   expect(api.runJob).not.toHaveBeenCalled();
+});
+
+it("renders run status badges and custom job source labels without falling back to unknown status", async () => {
+  vi.mocked(api.fetchJobs).mockResolvedValue([]);
+  vi.mocked(api.fetchCustomJobs).mockResolvedValue([
+    { id: "c1", name: "收盘题材巡检", prompt: "复盘题材", schedule: "trading_day 15:20", enabled: true, delivery_channels: ["web_log"], trading_day_only: true, created_by: "agent", created_at: null },
+  ]);
+  vi.mocked(api.fetchJobRuns).mockResolvedValue([
+    { id: "r-ok", job_id: "custom:c1", status: "completed", started_at: "2026-11-10T15:20:00Z", ok: true, message: "巡检完成" },
+    { id: "r-int", job_id: "premarket", status: "interrupted", started_at: "2026-11-10T08:50:00Z", ok: false, message: "调度中断" },
+  ]);
+  vi.mocked(api.fetchSchedulerConfig).mockResolvedValue({ enabled: true, timezone: "Asia/Shanghai", premarket_time: "08:50", morning_plan_time: "09:15", close_time: "15:10", eod_review_time: "15:30", postmarket_time: "16:30", weekly_day: "sat", weekly_time: "10:00" });
+  view = document.createElement("div"); document.body.append(view); root = createRoot(view);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  expect(view.querySelector('#custom-jobs')?.textContent).toContain('Agent 创建');
+  await click('[role="tab"][id$="-history"]');
+  const recentRunsText = view.querySelector('#recent-runs')?.textContent ?? '';
+  expect(recentRunsText).toContain('收盘题材巡检（自建）');
+  expect(recentRunsText).toContain('已完成');
+  expect(recentRunsText).toContain('已中断');
+  expect(recentRunsText).not.toContain('状态未知');
 });

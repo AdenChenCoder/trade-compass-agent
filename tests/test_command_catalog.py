@@ -52,3 +52,18 @@ def test_grouped_memory_command_dispatches_existing_behavior(monkeypatch) -> Non
     cli.main()
 
     assert calls == ["reindex"]
+
+
+def test_rules_enable_and_disable_commands_dispatch(monkeypatch) -> None:
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        cli,
+        "run_rules_set_enabled",
+        lambda entry_id, *, enabled: calls.append((entry_id, enabled)),
+    )
+    monkeypatch.setattr(sys, "argv", ["trade-compass", "rules", "disable", "rule_123"])
+    cli.main()
+    monkeypatch.setattr(sys, "argv", ["trade-compass", "rules", "enable", "rule_123"])
+    cli.main()
+
+    assert calls == [("rule_123", False), ("rule_123", True)]

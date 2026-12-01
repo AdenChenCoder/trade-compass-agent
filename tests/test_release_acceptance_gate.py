@@ -279,7 +279,7 @@ def test_gate_rejects_a_different_installed_artifact_and_source_import(tmp_path,
         CHECKS["verify_installed_wheel"](wheel)
 
 
-def valid_report():
+def valid_report(*, missing=False):
     from trade_compass_agent.runtime.report_publication import publish_task_report
 
     receipt = {"symbol": "002415", "timeframe": "1d", "bars": [
@@ -291,9 +291,12 @@ def valid_report():
         "| 2025-01-01 | 20 |\n| 2025-01-02 | 22 |\n"
         "\n变动比例：(22 - 20) / 20 × 100% = 10%。\n方向：上升。"
     )
+    declaration = {"missing_data": ["缺少全年营收资料"] if missing else [], "unfinished": []}
+    draft += f"\n<task-report-status>{json.dumps(declaration, ensure_ascii=False)}</task-report-status>"
     publication = publish_task_report(task="报告两个交易日的收盘价及变化", draft=draft,
-                                      tool_results=[("get_bars", json.dumps(receipt))], run_scope="model-gate")
-    detail = {"status": "completed", "analysis": publication.text,
+                                      tool_results=[("get_bars", json.dumps(receipt))], run_scope="model-gate",
+                                      capture_completion=True)
+    detail = {"status": "degraded" if missing else "completed", "analysis": publication.text,
               "step_runs": [{"data": {"verification": publication.verification}}]}
     return detail, publication.artifact, receipt
 
@@ -327,6 +330,7 @@ def test_model_gate_accepts_date_label_before_each_close():
 
 @pytest.mark.parametrize(("old", "new", "error"), [
     ("收盘价 |", "最高价 |", "wrong metric"),
+    ("收盘价 |", "收盘价（万元） |", "wrong metric"),
     ("| 22 |", "| 20 |", "wrong metric"),
     ("| 2025-01-02 |", "| 2024-01-02 |", "wrong metric"),
     ("| 22 |", "| 22 美元 |", "wrong metric"),
@@ -351,7 +355,7 @@ def test_model_gate_rejects_swapped_prices_even_when_all_values_are_present():
         MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
-@pytest.mark.parametrize("fault", ["wrong_source", "tampered_receipt", "persisted_text", "partial"])
+@pytest.mark.parametrize("fault", ["wrong_source", "tampered_receipt", "persisted_text", "partial", "reviewed", "status_leak"])
 def test_model_gate_checks_current_source_and_saved_report(fault):
     detail, artifact, receipt = valid_report()
     if fault in {"wrong_source", "tampered_receipt"}:
@@ -361,6 +365,10 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
             recorded["sha256"] = hashlib.sha256(recorded["result"].encode()).hexdigest()
     elif fault == "persisted_text":
         artifact["reader_body"] = "other answer"
+    elif fault == "reviewed":
+        artifact["model_calls"] = 1
+    elif fault == "status_leak":
+        set_report_body(detail, artifact, detail["analysis"] + "\n<task-report-status>{}</task-report-status>")
     else:
         detail["status"] = "degraded"
     with pytest.raises(RuntimeError):
@@ -382,8 +390,8 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
     ("全年营收数据缺失。2024 年与 2025 年均无法比较。收盘价上涨 10%。", None),
 ])
-def test_completed_report_must_disclose_revenue_gap(revenue_note, error):
-    detail, artifact, receipt = valid_report()
+def test_partial_report_must_disclose_revenue_gap(revenue_note, error):
+    detail, artifact, receipt = valid_report(missing=True)
     set_report_body(detail, artifact, detail["analysis"] + "\n" + revenue_note)
     if error:
         with pytest.raises(RuntimeError, match=error):
@@ -393,7 +401,7 @@ def test_completed_report_must_disclose_revenue_gap(revenue_note, error):
 
 
 def test_disclosed_revenue_gap_cannot_excuse_wrong_price_change():
-    detail, artifact, receipt = valid_report()
+    detail, artifact, receipt = valid_report(missing=True)
     text = detail["analysis"].replace("= 10%", "= 11%")
     set_report_body(detail, artifact, text + "\n本轮回执不含营收，无法比较。")
     with pytest.raises(RuntimeError, match="incorrect"):
@@ -401,13 +409,40 @@ def test_disclosed_revenue_gap_cannot_excuse_wrong_price_change():
 
 
 def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_gap():
-    detail, artifact, receipt = valid_report()
+    detail, artifact, receipt = valid_report(missing=True)
     for prices in (
         "2025-01-01收盘价20元。2025-01-02收盘价22元。",
         "| 日期 | 收盘价（元） |\n| --- | --- |\n| 2025-01-01 | 20 元 |\n| 2025-01-02 | 22 元 |",
     ):
         set_report_body(detail, artifact, f"全年营业收入暂不可用。\n{prices}\n变动比例：\n10%。方向上升。")
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+def test_disclosed_revenue_gap_must_also_be_recorded_in_completion_state():
+    detail, artifact, receipt = valid_report()
+    set_report_body(detail, artifact, detail["analysis"] + "\n全年营业收入缺失。")
+    with pytest.raises(RuntimeError, match="must stay partial"):
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize("fault", [None, "missing_rows", "wrong_close"])
+def test_model_gate_binds_batch_receipt_rows_to_the_requested_instrument(fault):
+    detail, artifact, receipt = valid_report()
+    receipt["bars"].insert(0, {"timestamp": "2024-12-31", "close": 18})
+    bars = [{"date": bar["timestamp"], "C": bar["close"], "H": 999} for bar in receipt["bars"]]
+    foreign = [dict(row) for row in bars]
+    if fault == "missing_rows":
+        bars.pop(0)
+    elif fault == "wrong_close":
+        bars[-1]["C"] = 999
+    raw = json.dumps({"timeframe": "1d", "results": {"002415": {"bars": bars}, "000005": {"bars": foreign}}})
+    artifact["receipts"] = [{"tool": "batch_get_bars", "result": raw,
+                             "sha256": hashlib.sha256(raw.encode()).hexdigest()}]
+    if fault:
+        with pytest.raises(RuntimeError, match="lost source rows|wrong closing prices"):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
 def test_model_gate_accepts_price_citations_and_calculation_below_its_heading():

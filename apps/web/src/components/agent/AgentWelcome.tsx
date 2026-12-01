@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { ArrowUpRight, ChartNoAxesCombined, Search, Wallet } from "lucide-react";
+import { ChevronRight, ChartNoAxesCombined, Search, Wallet } from "lucide-react";
 
 const prompts = [
   { label: "看市场", text: "今天大盘资金情况", icon: ChartNoAxesCombined, angle: -38 },
@@ -23,7 +23,7 @@ export function AgentWelcome({ onPrompt, showPrompts = true }: { onPrompt: (prom
       {showPrompts ? <div className="welcome-prompts">
         {prompts.map(({ label, text, icon: Icon, angle }) => (
           <motion.button type="button" key={label} onPointerEnter={() => setDirection(angle)} onFocus={() => setDirection(angle)} whileHover={reduceMotion ? undefined : { y: -4 }} whileTap={reduceMotion ? undefined : { scale: .98 }} onClick={() => onPrompt(text)}>
-            <span className="prompt-symbol"><Icon size={25} strokeWidth={1.5} aria-hidden /></span><span className="prompt-copy"><strong>{label}</strong><small>{text}</small></span><ArrowUpRight size={17} className="prompt-arrow" aria-hidden />
+            <span className="prompt-symbol"><Icon size={25} strokeWidth={1.5} aria-hidden /></span><span className="prompt-copy"><strong>{label}</strong><small>{text}</small></span><ChevronRight size={17} className="prompt-arrow" aria-hidden />
           </motion.button>
         ))}
       </div> : null}

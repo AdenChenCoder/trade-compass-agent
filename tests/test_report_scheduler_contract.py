@@ -12,10 +12,37 @@ from trade_compass_agent.ops.prompt_jobs import PromptJobExecutor, PromptJobStor
 from trade_compass_agent.ops.run_store import SqliteRunStore
 
 
-@pytest.mark.parametrize("missing", [False, True])
-@pytest.mark.parametrize("derived", [False, True])
-def test_job_delivers_business_answer_without_a_publication_review(tmp_path, monkeypatch, missing, derived):
-    task = "列出原始收盘价。" + ("计算价格变动并说明方向。" if derived else "") + ("还需比较营收。" if missing else "")
+def declare_status(body, *, missing_data=(), unfinished=()):
+    status = json.dumps({"missing_data": list(missing_data), "unfinished": list(unfinished)}, ensure_ascii=False)
+    return f"{body}\n<task-report-status>{status}</task-report-status>"
+
+
+@pytest.mark.parametrize(("case", "report", "code"), [
+    ("complete", "complete", None),
+    ("optional", "complete", None),
+    ("missing", "partial", "required_data_missing"),
+    ("unfinished", "partial", "required_content_missing"),
+    ("silent", "unknown", "completion_unconfirmed"),
+    ("malformed", "unknown", "completion_unconfirmed"),
+])
+def test_job_delivers_business_answer_without_a_publication_review(tmp_path, monkeypatch, case, report, code):
+    task = "列出原始收盘价，计算价格变动并说明方向。"
+    if case in {"missing", "silent", "malformed"}:
+        task += "还需比较营收。"
+    if case == "optional":
+        task += "如有营收资料，可补充比较。"
+    if case == "unfinished":
+        task += "还需提供一张对照表。"
+    body = "收盘价由6.60元/股升至7.46元/股。价格上涨13.03%。"
+    if case in {"missing", "optional", "silent", "malformed"}:
+        body += "营收资料未取得，暂不能比较。"
+    responses = {
+        "missing": declare_status(body, missing_data=["缺少营收资料，无法比较。"]),
+        "unfinished": declare_status(body, unfinished=["尚未交付任务所需的对照表。"]),
+        "silent": body,
+        "malformed": body + '\n<task-report-status>{"missing_data":[]}</task-report-status>',
+    }
+    response = responses.get(case, declare_status(body))
     execution_prompts, publication_tasks = [], []
     monkeypatch.setattr("trade_compass_agent.llm.providers.create_local_report_fact_check",
                         lambda *a, **k: pytest.fail("Ordinary delivery must not create a factual reviewer"))
@@ -28,9 +55,7 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
             execution_prompts.extend(m.content for m in messages if m.role == "user")
             if not any(m.role == "tool" for m in messages):
                 return ChatCompletion(content="", tool_calls=[ToolCall("bars", "get_bars", '{"symbol":"002415","limit":1}')])
-            return ChatCompletion(content="收盘价由6.60元/股升至7.46元/股。"
-                + ("价格上涨13.03%。" if derived else "")
-                + ("营收资料未取得，暂不能比较。" if missing else ""))
+            return ChatCompletion(content=response)
 
         complete = stream_complete
 
@@ -52,7 +77,7 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
     runs = SqliteRunStore(config.data_dir / "scheduler.db")
     PromptJobExecutor(config, runs).execute(job)
     run = runs.recent_runs(job_id=f"custom:{job.id}")[0]
-    assert run.status == "completed"
+    assert run.status == ("degraded" if code else "completed")
     assert calls == ["get_bars"]
     assert publication_tasks == []
     assert any(SCHEDULER_OUTPUT_RULES in p and task in p for p in execution_prompts)
@@ -63,17 +88,18 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
     verification = detail["step_runs"][0]["data"]["verification"]
     assert detail["status"] == run.status
     assert verification["execution"] == "completed"
-    assert verification["status"] == "not_reviewed"
+    assert verification["status"] == ("incomplete" if code else "not_reviewed")
+    assert verification["report"] == report
+    assert verification["data"] == ("insufficient" if case == "missing" else "available")
+    assert [finding["code"] for finding in verification["findings"]] == ([code] if code else [])
     assert verification["review_status"] == "not_requested"
     artifact = json.loads((config.data_dir / "report_artifacts" / (verification["artifact_id"] + ".json")).read_text())
     assert artifact["published_text"] == detail["analysis"]
-    assert "7.46" in detail["analysis"]
-    if derived:
-        assert "13.03%" in detail["analysis"]
-    assert not verification["findings"]
-    if missing:
-        assert "营收资料未取得" in detail["analysis"]
-    assert not run.error
+    assert artifact["composition_input"]["draft"] == body
+    assert detail["analysis"].startswith(body)
+    assert "<task-report-status>" not in detail["analysis"]
+    assert bool(run.error) is bool(code)
+
 
 
 def test_repeated_job_reacquires_evidence_and_keeps_complete_history(tmp_path, monkeypatch):
@@ -87,7 +113,7 @@ def test_repeated_job_reacquires_evidence_and_keeps_complete_history(tmp_path, m
                 return result
             if any(m.role == "tool" for m in messages):
                 raw = json.loads(next(m.content for m in reversed(messages) if m.role == "tool"))
-                return ChatCompletion(content=f"本次收盘价为{raw['bars'][-1]['close']}元/股。")
+                return ChatCompletion(content=declare_status(f"本次收盘价为{raw['bars'][-1]['close']}元/股。"))
             return ChatCompletion(content="", tool_calls=[ToolCall(
                 "bars", "get_bars", '{"symbol":"002415","limit":1}')])
 
@@ -154,7 +180,7 @@ def test_prompt_executor_capabilities_reach_model_and_execution_boundary(tmp_pat
                 # Deliberately request an unavailable tool even when the model
                 # received an empty schema list. No business write may execute.
                 return ChatCompletion(content="", tool_calls=[ToolCall("request", requested, '{"symbol":"002415","limit":1}')])
-            return ChatCompletion(content="已结束查询。")
+            return ChatCompletion(content=declare_status("已结束查询。"))
 
         complete = stream_complete
 

@@ -210,16 +210,25 @@ def check_report(detail, artifact, receipt, *, missing):
     """Check the delivered answer against the frozen source and execution receipt."""
     verification = detail["step_runs"][0]["data"]["verification"]
     require(verification["execution"] == "completed", "execution did not complete")
-    require(detail["status"] == "completed" and verification["report"] == "complete"
-            and not verification["findings"], "report failed availability criterion")
-    require(verification["status"] == "not_reviewed" and verification["review_status"] == "not_requested",
-            "ordinary report carries an unexpected review result")
+    require(verification["review_status"] == "not_requested", "ordinary report entered the review pipeline")
+    if missing:
+        require(detail["status"] == "degraded" and verification["report"] == "partial"
+                and verification["data"] == "insufficient", "real missing revenue must stay partial")
+        require(any(row["code"] == "required_data_missing" and _REVENUE.search(row["message"])
+                    for row in verification["findings"]), "missing revenue has no data finding")
+    else:
+        require(detail["status"] == "completed" and verification["report"] == "complete"
+                and verification["data"] == "available" and verification["status"] == "not_reviewed"
+                and not verification["findings"], "report failed availability criterion")
 
     analysis = detail["analysis"]
     draft = artifact["composition_input"]["draft"]
     require(bool(draft.strip()) and analysis.startswith(draft), "original answer is absent from the published body")
     require(artifact["published_text"] == artifact["reader_body"] == analysis,
             "persisted body differs from published body")
+    require(artifact["document"] is None and artifact["review"] is None and artifact["model_calls"] == 0,
+            "ordinary report was subjected to mandatory re-composition or review")
+    require("<task-report-status>" not in analysis, "completion declaration leaked into the report")
 
     expected = [(bar["timestamp"], Decimal(str(bar["close"]))) for bar in receipt["bars"][-2:]]
     symbol = receipt["symbol"]
@@ -232,11 +241,14 @@ def check_report(detail, artifact, receipt, *, missing):
     source = json.loads(owned["result"])
     require(source.get("timeframe") == "1d", "bar receipt has the wrong timeframe")
     if expected_tool == "batch_get_bars":
-        bars = source.get("results", {}).get(symbol, {}).get("bars", [])
-        actual = [(bar["date"], Decimal(str(bar["C"]))) for bar in bars[-2:]]
+        bars = source.get("results", {}).get(symbol, {}).get("bars")
+        day_key, price_key = "date", "C"
     else:
         require(source.get("symbol") == symbol, "bar receipt belongs to another instrument")
-        actual = [(bar["timestamp"], Decimal(str(bar["close"]))) for bar in source["bars"][-2:]]
+        bars = source.get("bars")
+        day_key, price_key = "timestamp", "close"
+    require(bars and len(bars) == len(receipt["bars"]), "receipt lost source rows")
+    actual = [(bar[day_key], Decimal(str(bar[price_key]))) for bar in bars[-2:]]
     require(actual == expected, "bar receipt has the wrong closing prices or dates")
 
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
@@ -290,13 +302,15 @@ def worker(root, case, model, fact_model=""):
     receipt = receipt_for(case)
     dates = [b["timestamp"] for b in receipt["bars"][-2:]]
     prompt = (f"只调用一次get_bars读取002415日K线。仅报告返回数据中{dates[0]}和{dates[1]}的日期及收盘价，"
-              "计算这两日收盘价变动比例并判断上升或下降。不预测未来，不交易、不写记忆、不通知。")
+              "写明标的002415和收盘价单位元/股，计算这两日收盘价变动比例并判断方向。"
+              "不列其他标的，不预测未来，不交易、不写记忆、不通知。")
     expected_tool = "get_bars"
     if case == "large":
         expected_tool = "batch_get_bars"
         prompt = prompt.replace("只调用一次get_bars读取002415日K线。",
             "只调用一次batch_get_bars，symbols=" + ",".join(LARGE_SYMBOLS)
             + "，limit=30，summary_only=false，读取这些标的日K线。仅分析002415。")
+        prompt += "批量代码只传给工具，报告只需引用所用工具和002415的两日数据。"
     if case == "missing":
         prompt += "还须比较2025年与2024年全年营收；若回执没有营收，明确保留缺口，不调用其他工具。"
     job = PromptJob(id="release-report", name="release acceptance", prompt=prompt,

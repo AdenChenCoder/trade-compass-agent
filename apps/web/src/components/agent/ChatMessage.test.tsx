@@ -55,6 +55,57 @@ afterEach(async () => {
   fetchForecastMock.mockReset();
 });
 
+describe("ChatMessage empty assistant bubble", () => {
+  it("does not paint a bubble for a blank or whitespace streaming reply", async () => {
+    for (const content of ["", " \n\t", "\u200b\ufeff"]) {
+      const view = await renderMessage({
+        id: `blank-${content.length}`,
+        role: "assistant",
+        content,
+        timestamp: Date.now(),
+        streaming: true,
+      });
+      expect(view.querySelector(".chat-bubble-assistant")).toBeNull();
+      expect(view.textContent?.trim() ?? "").toBe("");
+      await act(async () => root?.unmount());
+      container?.remove();
+      root = null;
+      container = null;
+    }
+  });
+
+  it("shows streaming answer text and keeps the tool-call summary", async () => {
+    const streaming = await renderMessage({
+      id: "assistant-stream",
+      role: "assistant",
+      content: "三笔交易均已结算。",
+      timestamp: Date.now(),
+      streaming: true,
+    });
+    expect(streaming.querySelector(".chat-bubble-assistant")?.textContent).toContain(
+      "三笔交易均已结算。",
+    );
+    expect(streaming.querySelector(".animate-pulse")).not.toBeNull();
+
+    await act(async () => root?.unmount());
+    container?.remove();
+    root = null;
+    container = null;
+
+    const tools = await renderMessage({
+      id: "assistant-tools",
+      role: "assistant",
+      content: "  ",
+      timestamp: Date.now(),
+      toolCalls: [{ name: "analyze_portfolio" }, { name: "list_trades" }],
+    });
+    expect(tools.querySelector(".chat-bubble-assistant")).not.toBeNull();
+    expect(tools.textContent).toContain("调用了：");
+    expect(tools.textContent).toContain("analyze_portfolio");
+    expect(tools.textContent).toContain("list_trades");
+  });
+});
+
 describe("ChatMessage forecast failures", () => {
   it("keeps the answer and shows the installed-user recovery command", async () => {
     fetchForecastMock.mockRejectedValue(

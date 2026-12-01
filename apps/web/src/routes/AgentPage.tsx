@@ -1,3 +1,4 @@
+import { ComposerTextarea, composerShortcut } from "@/components/ui/ComposerTextarea";
 import { AgentWelcome } from "@/components/agent/AgentWelcome";
 import {
   useCallback,
@@ -60,6 +61,7 @@ import { filterVisibleSections } from "@/lib/sections";
 import {
   createTurnOutcomeRefs,
   hasAssistantPayload,
+  hasVisibleAnswerText,
   markAssistantDelivered,
   markTurnSucceeded,
   parseDonePayload,
@@ -178,7 +180,9 @@ function appendTurnError(
   ]);
 }
 
-function readFileAttachment(file: File): Promise<TurnAttachment> {
+type ComposerAttachment = TurnAttachment & { name: string; size: number };
+
+function readFileAttachment(file: File): Promise<ComposerAttachment> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(reader.error ?? new Error("读取附件失败"));
@@ -186,9 +190,9 @@ function readFileAttachment(file: File): Promise<TurnAttachment> {
     reader.onload = () => {
       if (typeof reader.result !== "string") return reject(new Error("读取附件失败"));
       const binary = file.type.startsWith("image/") || file.type === "application/pdf" || file.name.endsWith(".pdf");
-      resolve(binary
+      resolve({ name: file.name, size: file.size, ...(binary
         ? { type: file.type.startsWith("image/") ? "image" : "pdf", content: reader.result.split(",")[1], mime: file.type || "application/pdf" }
-        : { type: "text", content: reader.result.slice(0, 50000), mime: file.type || undefined });
+        : { type: "text", content: reader.result.slice(0, 50000), mime: file.type || undefined }) });
     };
     if (file.type.startsWith("image/") || file.type === "application/pdf" || file.name.endsWith(".pdf")) reader.readAsDataURL(file);
     else reader.readAsText(file);
@@ -210,7 +214,7 @@ export function AgentPage() {
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [toolTrace, setToolTrace] = useState<ToolTraceEntry[]>([]);
   const [pendingSections, setPendingSections] = useState<TurnSection[]>([]);
-  const [attachments, setAttachments] = useState<TurnAttachment[]>([]);
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [readingAttachments, setReadingAttachments] = useState(false);
   const attachmentReadRef = useRef(false);
   const attachmentGenerationRef = useRef(0);
@@ -483,21 +487,33 @@ export function AgentPage() {
           sseEventReceivedRef.current = true;
           const chunk = typeof d.text === "string" ? d.text : "";
           if (!chunk) return;
+          streamingContentRef.current += chunk;
+          // A blank or whitespace-only delta is not the reply. Painting it
+          // opens an empty assistant bubble and collapses the tool trace.
+          if (!hasVisibleAnswerText(streamingContentRef.current)) return;
           if (!streamingIdRef.current) {
             streamingIdRef.current = nextId();
-            streamingContentRef.current = chunk;
             markAssistantDelivered(turnOutcomeRef.current);
             setStreamingMessage({
               id: streamingIdRef.current,
               role: "assistant",
-              content: chunk,
+              content: streamingContentRef.current,
               timestamp: Date.now(),
               streaming: true,
             });
           } else {
-            streamingContentRef.current += chunk;
+            const content = streamingContentRef.current;
+            const id = streamingIdRef.current;
             setStreamingMessage((prev) =>
-              prev ? { ...prev, content: prev.content + chunk } : prev,
+              prev
+                ? { ...prev, content }
+                : {
+                    id,
+                    role: "assistant",
+                    content,
+                    timestamp: Date.now(),
+                    streaming: true,
+                  },
             );
           }
           scrollToBottom();
@@ -705,7 +721,8 @@ export function AgentPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    let text = input.trim();
+    const originalInput = input.trim();
+    let text = originalInput;
     if (!text || streaming || remoteBusy || attachmentReadRef.current) return;
 
     const skillMatch = text.match(/^\/skill\s+([\w-]+)\s*(.*)/s);
@@ -722,7 +739,7 @@ export function AgentPage() {
       attachments.filter((a) => a.type === "url" && a.url).map((a) => a.url),
     );
     const mergedAttachments = [
-      ...attachments,
+      ...attachments.map(({ name: _name, size: _size, ...attachment }) => attachment),
       ...urlAttachments.filter((a) => a.url && !existingUrls.has(a.url)),
     ];
     const turnAttachments = mergedAttachments.length > 0 ? mergedAttachments : undefined;
@@ -809,7 +826,7 @@ export function AgentPage() {
         setMessages((prev) => stripErrorsAfterLastUser(prev));
         return;
       }
-      setInput(current => current.trim() ? current : text);
+      setInput(current => current.trim() ? current : originalInput);
       setAttachments(current => current.length ? current : attachments);
       setStreaming(false);
       setToolTrace([]);
@@ -831,11 +848,7 @@ export function AgentPage() {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (slashMenuRef.current?.handleKey(e)) return;
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void handleSubmit(e as unknown as FormEvent);
-    }
+    slashMenuRef.current?.handleKey(e);
   };
 
   const handleSkillSelect = useCallback((skillName: string) => {
@@ -1156,19 +1169,13 @@ export function AgentPage() {
                     className="flex items-center gap-1 rounded-md border bg-muted/40 px-2 py-1 text-xs"
                   >
                     <span className="max-w-[200px] truncate">
-                      {att.type === "url"
-                        ? att.url
-                        : att.type === "image"
-                          ? "图片"
-                          : att.mime === "application/pdf"
-                            ? "PDF 文件"
-                            : "文本文件"}
+                      {att.name} · {att.size < 1024 ? `${att.size} B` : att.size < 1024 ** 2 ? `${(att.size / 1024).toFixed(1)} KB` : `${(att.size / 1024 ** 2).toFixed(1)} MB`}
                     </span>
                     <button
                       type="button"
                       className="text-muted-foreground hover:text-foreground"
                       onClick={() => setAttachments((prev) => prev.filter((_, idx) => idx !== i))}
-                      aria-label="移除附件"
+                      aria-label={`移除附件 ${att.name}`}
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -1203,7 +1210,7 @@ export function AgentPage() {
                 <Paperclip className="h-4 w-4" /><span>附件</span>
               </Button>
 
-              <textarea
+              <ComposerTextarea
                 ref={textareaRef}
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
@@ -1220,7 +1227,6 @@ export function AgentPage() {
                 aria-label="消息"
                 placeholder={remoteBusy ? "电脑正在回复另一端发起的消息，你可以先写好下一条…" : "输入问题，可粘贴链接或添加附件…"}
                 disabled={streaming}
-                rows={1}
                 className={cn(
                   "max-h-40 min-h-[2.5rem] flex-1 resize-none bg-transparent px-1 py-2 text-sm",
                   "placeholder:text-muted-foreground focus-visible:outline-none",
@@ -1244,7 +1250,7 @@ export function AgentPage() {
               </Button>
             </div>
           </div>
-          <p className="composer-hint">Enter 发送 · Shift + Enter 换行 · / 选择技能</p>
+          <p className="composer-hint">{attachments.length > 0 && !input.trim() ? "请填写你希望如何分析附件" : composerShortcut} · / 选择技能</p>
         </div>
       </form>
       </div>

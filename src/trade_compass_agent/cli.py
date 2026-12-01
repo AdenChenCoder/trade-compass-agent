@@ -365,7 +365,7 @@ def run_rules_list() -> None:
     config = load_app_config()
     store = RulesStore(config.memory_dir, char_limit=config.rules.char_limit)
     entries = store.list_entries()
-    print(f"RULES.md: {store.chars_used()}/{store.char_limit} chars")
+    print(f"Rules: {store.chars_used()}/{store.char_limit} chars")
     if not entries:
         print("No rules.")
         return
@@ -400,6 +400,18 @@ def run_rules_edit(entry_id: str, text: str) -> None:
         print(result.get("error", "Failed to edit rule"), file=sys.stderr)
         raise SystemExit(1)
     print(f"Updated {entry_id}")
+
+
+def run_rules_set_enabled(entry_id: str, *, enabled: bool) -> None:
+    config = load_app_config()
+    result = RulesStore(config.memory_dir, char_limit=config.rules.char_limit).set_enabled(
+        entry_id, enabled, actor="cli"
+    )
+    if not result.get("ok"):
+        print(result.get("error", "Failed to update rule state"), file=sys.stderr)
+        raise SystemExit(1)
+    label = "Enabled" if enabled else "Disabled"
+    print(f"{label} {entry_id}")
 
 
 def run_rules_remove(entry_id: str) -> None:
@@ -966,12 +978,16 @@ def run_restore(path: str, *, force: bool = False) -> None:
             print(f"  {action}: {archive_path} -> {destination}")
         if len(plan.files) > 20:
             print(f"  ... and {len(plan.files) - 20} more files")
-        print("Run again with --force to create a recovery backup and apply this merge restore.")
+        for archive_path, destination in plan.removals:
+            print(f"  remove superseded rules file: {archive_path} -> {destination}")
+        print("Run again with --force to create a recovery backup and apply this restore.")
         return
     print("Restore complete")
+    for archive_path, destination in plan.removals:
+        print(f"  removed superseded rules file: {archive_path} -> {destination}")
     print(f"  files:    {len(plan.files)}")
     print(f"  rollback: {plan.recovery_backup}")
-    print("Files absent from the selected backup were preserved.")
+    print("Other files absent from the selected backup were preserved.")
 
 
 def run_export(output: str | None = None) -> None:
@@ -1034,12 +1050,16 @@ def run_import(path: str, *, force: bool = False) -> None:
             print(f"  {action}: {archive_path} -> {destination}")
         if len(plan.files) > 20:
             print(f"  ... and {len(plan.files) - 20} more files")
-        print("Run again with --force to back up current state and apply the merge import.")
+        for archive_path, destination in plan.removals:
+            print(f"  remove superseded rules file: {archive_path} -> {destination}")
+        print("Run again with --force to back up current state and apply the import.")
         return
     print("Portable import complete")
+    for archive_path, destination in plan.removals:
+        print(f"  removed superseded rules file: {archive_path} -> {destination}")
     print(f"  files:    {len(plan.files)}")
     print(f"  rollback: {plan.recovery_backup}")
-    print("Existing files absent from the archive and local .env/MCP credentials were preserved.")
+    print("Other files absent from the archive and local .env/MCP credentials were preserved.")
 
 
 def _configure_data_check_parser(parser: argparse.ArgumentParser) -> None:
@@ -1182,7 +1202,7 @@ def main() -> None:
     p_notify_recent.add_argument("--limit", type=int, default=20)
     p_notify_sub.add_parser("test")
 
-    p_rules = sub.add_parser("rules", help="Manage human-owned RULES.md")
+    p_rules = sub.add_parser("rules", help="Manage human-owned investment rules")
     p_rules_sub = p_rules.add_subparsers(dest="rules_command")
     p_rules_sub.add_parser("list")
     p_rules_sub.add_parser("show")
@@ -1191,6 +1211,10 @@ def main() -> None:
     p_rules_edit = p_rules_sub.add_parser("edit")
     p_rules_edit.add_argument("entry_id")
     p_rules_edit.add_argument("text")
+    p_rules_enable = p_rules_sub.add_parser("enable")
+    p_rules_enable.add_argument("entry_id")
+    p_rules_disable = p_rules_sub.add_parser("disable")
+    p_rules_disable.add_argument("entry_id")
     p_rules_remove = p_rules_sub.add_parser("remove")
     p_rules_remove.add_argument("entry_id")
 
@@ -1281,7 +1305,7 @@ def main() -> None:
     p_restore.add_argument(
         "--force",
         action="store_true",
-        help="Apply merge restore after automatically backing up current state",
+        help="Apply restore after automatically backing up current state",
     )
 
     p_export = sub.add_parser("export", help="Create or inspect a private migration archive")
@@ -1304,7 +1328,7 @@ def main() -> None:
     p_import.add_argument(
         "--force",
         action="store_true",
-        help="Apply merge import after automatically backing up current state",
+        help="Apply import after automatically backing up current state",
     )
 
     p_serve = sub.add_parser("serve", help=command_help("serve"))
@@ -1436,6 +1460,10 @@ def main() -> None:
             run_rules_add(args.text)
         elif args.rules_command == "edit":
             run_rules_edit(args.entry_id, args.text)
+        elif args.rules_command == "enable":
+            run_rules_set_enabled(args.entry_id, enabled=True)
+        elif args.rules_command == "disable":
+            run_rules_set_enabled(args.entry_id, enabled=False)
         elif args.rules_command == "remove":
             run_rules_remove(args.entry_id)
         else:

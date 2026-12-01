@@ -157,6 +157,7 @@ class ScheduledAgentSession:
                 )
                 agent.report_date = self.run_date.isoformat()
                 agent.verify_report_grounding = self._verify_report_grounding
+                agent.capture_task_report_completion = self.job_id.startswith("prompt-")
                 agent.initial_portfolio = self.initial_portfolio
                 agent.initial_evidence = self._initial_evidence
                 agent.initial_findings = self._initial_findings

@@ -127,6 +127,30 @@ def test_import_preview_is_read_only_and_force_adapts_target_paths(tmp_path: Pat
     assert stat.S_IMODE(target.config_path.stat().st_mode) == 0o600
 
 
+def test_portable_cli_previews_rule_ledger_replacement_and_reports_removal(tmp_path, monkeypatch, capsys):
+    from trade_compass_agent.cli import run_import
+    from trade_compass_agent.memory.rules_store import RulesStore
+
+    source = _layout(tmp_path, "source")
+    target = _layout(tmp_path, "target")
+    _seed(source)
+    _seed(target, value="target")
+    archive = create_portable_export(layout=source)
+    store = RulesStore(target.memory_dir)
+    assert store.add("导入前新增规则", actor="web")["ok"]
+    ledger = target.memory_dir / "rules.json"
+    assert plan_import(archive.path, layout=target).removals == (("memory/rules.json", ledger),)
+    monkeypatch.setattr("trade_compass_agent.portability.current_recovery_layout", lambda: target)
+
+    run_import(str(archive.path))
+    assert "remove superseded rules file: memory/rules.json" in capsys.readouterr().out
+    assert ledger.is_file() and "导入前新增规则" in store.read_for_prompt()
+    run_import(str(archive.path), force=True)
+    assert "removed superseded rules file: memory/rules.json" in capsys.readouterr().out
+    assert not ledger.exists()
+    assert RulesStore(target.memory_dir).read_for_prompt() == "# source rules"
+
+
 def test_backup_and_portable_formats_cannot_be_confused(tmp_path: Path) -> None:
     layout = _layout(tmp_path, "source")
     _seed(layout)

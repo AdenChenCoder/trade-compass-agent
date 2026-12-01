@@ -511,11 +511,14 @@ class JsonPaperPortfolio(PaperPortfolio):
         *,
         skip_t1: bool = False,
         before_record: Callable[[PaperPortfolio], None] | None = None,
+        before_validate: Callable[[PaperPortfolio], None] | None = None,
     ) -> None:
         from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
         with portfolio_transaction(self.path):
             self.trades = self._load()
+            if before_validate is not None:
+                before_validate(self)
             ok, message = self.validate_trade(trade, skip_t1=skip_t1)
             if not ok:
                 raise ValueError(message)

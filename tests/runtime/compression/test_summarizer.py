@@ -92,6 +92,35 @@ def test_build_summarize_user_message_with_previous_summary():
 
 # ---- Main summarization ----
 
+def test_compaction_keeps_active_state_separate_from_the_summary():
+    state = _make_msg("user", "当前规则快照", name="session_state")
+    messages = [
+        _make_msg("system", "system"),
+        _make_msg("user", "older question"),
+        _make_msg("assistant", "older answer"),
+        _make_msg("user", "旧快照", name="session_state"),
+        _make_msg("user", "another question"),
+        _make_msg("assistant", "another answer"),
+        state,
+        _make_msg("user", "third question"),
+        _make_msg("assistant", "third answer"),
+        _make_msg("user", "latest question"),
+        _make_msg("assistant", "latest answer"),
+    ]
+
+    def summarize(_, prompt):
+        assert "当前规则快照" not in prompt
+        assert "旧快照" not in prompt
+        return "<summary>history</summary>"
+
+    compacted, _, summarized, _ = summarize_middle_turns(
+        messages, llm_call=summarize, protect_recent_count=2, protect_recent_tokens=0,
+    )
+    assert summarized > 0
+    assert [message for message in compacted if message.name == "session_state"] == [state]
+    assert compacted[-2:] == messages[-2:]
+
+
 def test_summarize_success():
     """Happy path: LLM returns a valid summary."""
     msgs = [

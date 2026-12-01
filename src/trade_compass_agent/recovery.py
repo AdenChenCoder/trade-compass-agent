@@ -14,7 +14,7 @@ import sqlite3
 import stat
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable
@@ -77,6 +77,7 @@ class RestorePlan:
     create_count: int
     total_bytes: int
     recovery_backup: Path | None = None
+    removals: tuple[tuple[str, Path], ...] = ()
 
 
 def current_recovery_layout() -> RecoveryLayout:
@@ -176,7 +177,8 @@ def plan_restore(
         _ensure_destination_within_layout(destination, archive_path, layout)
         planned.append((archive_path, destination))
         overwrite_count += int(destination.exists())
-    resolved_destinations = [str(destination.resolve()) for _, destination in planned]
+    removals = _planned_rules_removals({path for path, _ in planned}, layout)
+    resolved_destinations = [destination.resolve() for _, destination in (*planned, *removals)]
     if len(resolved_destinations) != len(set(resolved_destinations)):
         raise BackupValidationError("Backup maps multiple payloads to one destination")
     return RestorePlan(
@@ -185,6 +187,7 @@ def plan_restore(
         overwrite_count=overwrite_count,
         create_count=len(planned) - overwrite_count,
         total_bytes=sum(int(entry["size"]) for entry in manifest["files"]),
+        removals=removals,
     )
 
 
@@ -196,8 +199,8 @@ def restore_backup(
 ) -> RestorePlan:
     """Preview by default; with force, back up current state then restore files.
 
-    Restore is intentionally merge-only: files absent from the backup are never
-    deleted.  This prevents an older archive from silently erasing newer state.
+    Files outside the archive are preserved except for the listed, superseded
+    representations of the same rules ledger.
     """
     layout = layout or current_recovery_layout()
     plan = plan_restore(path, layout=layout)
@@ -221,15 +224,10 @@ def restore_backup(
                 _atomic_replace_from(staged, destination)
                 if archive_path.startswith(("config/", "env/", "mcp/")):
                     os.chmod(destination, stat.S_IRUSR | stat.S_IWUSR)
+            for _, destination in plan.removals:
+                destination.unlink(missing_ok=True)
 
-    return RestorePlan(
-        archive=plan.archive,
-        files=plan.files,
-        overwrite_count=plan.overwrite_count,
-        create_count=plan.create_count,
-        total_bytes=plan.total_bytes,
-        recovery_backup=recovery.path,
-    )
+    return replace(plan, recovery_backup=recovery.path)
 
 
 def _source_files(layout: RecoveryLayout) -> list[tuple[str, Path]]:
@@ -483,6 +481,30 @@ def _atomic_replace_from(source: Path, destination: Path) -> None:
         os.replace(temp_path, destination)
     finally:
         temp_path.unlink(missing_ok=True)
+
+
+def _planned_rules_removals(
+    restored_paths: set[str], layout: RecoveryLayout,
+) -> tuple[tuple[str, Path], ...]:
+    """List rule files superseded by the archived representation."""
+    structured = "memory/rules.json"
+    legacy = {"memory/RULES.md", "memory/.rules_meta.json"}
+    if structured not in restored_paths and legacy & restored_paths:
+        superseded = {structured} | (legacy - restored_paths)
+    elif structured in restored_paths and not legacy & restored_paths:
+        superseded = legacy
+    else:
+        return ()
+
+    removals = []
+    for archive_path in sorted(superseded):
+        destination = _restore_destination(archive_path, layout)
+        _ensure_destination_within_layout(destination, archive_path, layout)
+        if destination.is_file():
+            removals.append((archive_path, destination))
+        elif destination.exists():
+            raise RecoveryError(f"Rules destination is not a regular file: {destination}")
+    return tuple(removals)
 
 
 def _backup_destination(output: Path | None, backup_dir: Path) -> Path:

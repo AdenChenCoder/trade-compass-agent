@@ -1,8 +1,10 @@
+import { getPnlClassName, positivePrefix } from "@/lib/market-presentation";
+import { accountKindLabel } from "@/lib/account-labels";
 import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { PageHeading } from "@/components/layout/PageHeading";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Database, FileText, TrendingUp, TrendingDown, Clock, Target, Search, Sparkles } from "lucide-react";
+import { Brain, Database, FileText, TrendingUp, TrendingDown, Clock, Target, Search, Sparkles } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -105,6 +107,17 @@ function MemoryEntries({ target }: { target: "memory" | "user" }) {
     (memoryStatus === "all" || entry.status === memoryStatus) &&
     (!filter || entry.text.toLowerCase().includes(filter.toLowerCase())));
   const stateLabels = { active: "有效", candidate: "候选", archived: "历史", all: "全部" };
+  const sourceLabels: Record<string, string> = {
+    agent: "Agent 记录",
+    user: "用户记录",
+    user_pin: "用户固定",
+    curator: "记忆整理",
+    promotion: "经验提炼",
+    reflection: "交易复盘",
+    dream: "后台归纳",
+    dreaming: "后台归纳",
+    legacy: "历史迁移",
+  };
   const reasons: Record<string, string> = {
     admitted: "已采纳", legacy_admitted: "此前已采纳", awaiting_evidence: "等待更多证据", unverified_provenance: "来源待核实",
     capacity_review_required: "等待容量整理与价值比较", legacy_archived: "此前已停用",
@@ -146,7 +159,7 @@ function MemoryEntries({ target }: { target: "memory" | "user" }) {
               <div className="min-w-0 flex-1 space-y-1">
                 <p className="leading-relaxed">{entry.text}</p>
                 <p className="text-xs text-muted-foreground">
-                  {entry.pinned ? "用户固定 · " : ""}{entry.source} · v{entry.version}
+                  {entry.pinned && (sourceLabels[entry.source] ?? entry.source) !== "用户固定" ? "用户固定 · " : ""}{sourceLabels[entry.source] ?? entry.source} · v{entry.version}
                   {changeLabel(entry) ? ` · ${changeLabel(entry)}` : entry.reason ? ` · ${reasons[entry.reason] ?? entry.reason}` : ""}
                   {entry.status !== "archived" && entry.needs_review ? " · 待复评" : ""}
                 </p>
@@ -161,16 +174,16 @@ function MemoryEntries({ target }: { target: "memory" | "user" }) {
                 <div className="flex items-center gap-2">
                   <span
                     className={cn(
-                      "rounded px-1.5 py-0.5 text-[10px] font-medium tabular-nums",
+                      "rounded px-1.5 py-0.5 text-[11px] font-medium tabular-nums",
                       entry.confidence > 0.7
                         ? "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-400"
                         : "bg-orange-50 text-orange-700 dark:bg-orange-950 dark:text-orange-400",
                     )}
-                    title={`置信度: ${entry.confidence.toFixed(3)}`}
+                    title={`置信度：${entry.confidence.toFixed(3)}`}
                   >
                     置信度 {Math.round(entry.confidence * 100)}%
                   </span>
-                  <span className="text-[10px] text-muted-foreground" title="访问次数">
+                  <span className="text-[11px] text-muted-foreground" title="访问次数">
                     访问 {entry.access_count} 次
                   </span>
                 </div>
@@ -223,9 +236,9 @@ function StatsCards({ stats }: { stats: DecisionStats }) {
         <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">均盈亏</p>
         <p className={cn(
           "mt-1 text-2xl font-bold tabular-nums",
-          (stats.avg_pnl ?? 0) >= 0 ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400",
+          getPnlClassName(stats.avg_pnl),
         )}>
-          {stats.avg_pnl != null ? `${stats.avg_pnl > 0 ? "+" : ""}${stats.avg_pnl}%` : "—"}
+          {stats.avg_pnl != null ? `${positivePrefix(stats.avg_pnl)}${stats.avg_pnl}%` : "—"}
         </p>
       </div>
     </div>
@@ -280,18 +293,15 @@ function DecisionList() {
   return (
     <div className="space-y-4">
       <StatsCards stats={data.stats} />
+      {[curateMutation.error, reflectMutation.error].map((error, index) => error ? <p key={index} className="text-sm text-destructive" role="alert">复盘失败：{error.message}</p> : null)}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5">
           {Object.entries(statusLabels).map(([key, label]) => (
-            <Badge
-              key={key}
-              variant={statusFilter === key ? "default" : "outline"}
-              className="cursor-pointer text-xs"
-              onClick={() => setStatusFilter(key)}
-            >
-              {label}
-            </Badge>
+            <Button key={key} size="sm" variant={statusFilter === key ? "default" : "outline"}
+              aria-pressed={statusFilter === key} onClick={() => setStatusFilter(key)}>
+              {label} {key === "all" ? data.decisions.length : data.decisions.filter(d => d.status === key).length}
+            </Button>
           ))}
         </div>
         {awaitingCount > 0 && (
@@ -303,7 +313,7 @@ function DecisionList() {
             onClick={() => curateMutation.mutate()}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            {curateMutation.isPending ? "复盘中..." : `一键复盘 (${awaitingCount})`}
+            {curateMutation.isPending ? "复盘中…" : `一键复盘 (${awaitingCount})`}
           </Button>
         )}
       </div>
@@ -314,30 +324,30 @@ function DecisionList() {
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 {d.side === "buy" ? (
-                  <div className="flex h-6 w-6 items-center justify-center rounded-full bg-red-50 dark:bg-red-950">
-                    <TrendingUp className="h-3.5 w-3.5 text-red-500" />
+                  <div className="flex h-6 w-6 items-center justify-center rounded-full bg-muted trade-buy">
+                    <TrendingUp className="h-3.5 w-3.5 " aria-label="买入" />
                   </div>
                 ) : (
-                  <div className="flex h-6 w-6 items-center justify-center rounded-full bg-green-50 dark:bg-green-950">
-                    <TrendingDown className="h-3.5 w-3.5 text-green-500" />
+                  <div className="flex h-6 w-6 items-center justify-center rounded-full bg-muted trade-sell">
+                    <TrendingDown className="h-3.5 w-3.5 " aria-label="卖出" />
                   </div>
                 )}
                 <span className="font-mono text-sm font-semibold">{d.symbol}</span>
                 <NewBadge createdAt={d.decided_at} />
                 <span className="text-xs text-muted-foreground">
-                  {d.quantity}股 @¥{d.price}
+                  {d.quantity} 股 · ¥{d.price}
                 </span>
               </div>
               <div className="flex items-center gap-2">
                 {d.outcome_pnl_pct != null && (
                   <span className={cn(
                     "text-sm font-semibold tabular-nums",
-                    d.outcome_pnl_pct >= 0 ? "text-green-600 dark:text-green-400" : "text-red-600 dark:text-red-400",
+                    getPnlClassName(d.outcome_pnl_pct),
                   )}>
-                    {d.outcome_pnl_pct > 0 ? "+" : ""}{d.outcome_pnl_pct}%
+                    {positivePrefix(d.outcome_pnl_pct)}{d.outcome_pnl_pct}%
                   </span>
                 )}
-                <Badge variant="secondary" className={cn("text-[10px]", statusColor[d.status] || "")}>
+                <Badge variant="secondary" className={cn("text-[11px]", statusColor[d.status] || "")}>
                   {statusLabels[d.status] ?? d.status}
                 </Badge>
                 {d.status === "resolved" && (
@@ -351,7 +361,7 @@ function DecisionList() {
                       reflectMutation.mutate({ id: d.id });
                     }}
                   >
-                    {reflectingId === d.id ? "生成中..." : "复盘"}
+                    {reflectingId === d.id ? "生成中…" : "复盘"}
                   </Button>
                 )}
               </div>
@@ -370,19 +380,19 @@ function DecisionList() {
             )}
             {d.reconciliation_status === "unmatched" && (
               <p className="mt-1.5 rounded bg-orange-50 px-2 py-1 text-xs text-orange-700 dark:bg-orange-950 dark:text-orange-300">
-                待核对：未找到可追溯的成交记录，不将未知结果显示为 0%。
+                待核对：暂未匹配到对应的成交记录，实际盈亏待确认。
               </p>
             )}
             {d.reflection && (
               <p className="mt-1.5 rounded bg-blue-50 px-2 py-1 text-xs leading-relaxed text-blue-700 dark:bg-blue-950 dark:text-blue-300">
-                复盘: {d.reflection}
+                复盘：{d.reflection}
               </p>
             )}
 
             <div className="mt-2 flex items-center gap-3 text-[11px] text-muted-foreground">
               <span>{d.decided_at?.slice(0, 10)}</span>
               {d.holding_days != null && <span>持有 {d.holding_days} 天</span>}
-              <span className="rounded bg-muted px-1.5 py-0.5">{d.account}</span>
+              <span className="rounded bg-muted px-1.5 py-0.5">{accountKindLabel(d.account)}</span>
             </div>
           </div>
         ))}
@@ -463,7 +473,7 @@ export function MemoryPage() {
   return (
     <div className="workspace-page memory-page">
       <div className="page-container">
-        <PageHeading title="记忆系统" icon={Database} />
+        <PageHeading title="记忆" icon={Brain} />
 
         <Tabs defaultValue="knowledge">
           <TabsList className="module-tabs">
@@ -514,7 +524,7 @@ export function MemoryPage() {
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">决策与复盘</CardTitle>
                 <CardDescription>
-                  交易决策全生命周期追踪: 待结算 → 待复盘 → 已复盘
+                  交易决策全生命周期追踪：待结算 → 待复盘 → 已复盘
                 </CardDescription>
               </CardHeader>
               <CardContent>
