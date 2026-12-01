@@ -55,15 +55,45 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
         return StepOutput(message=reason, data={"skipped": True, "reason": reason})
     step_id = f"execution-{ctx.run_id or uuid4().hex}"
     from trade_compass_agent.ops.run_content import read_morning_plan
+    from trade_compass_agent.runtime.tools.short_stock_review import prepare_short_stock_review
 
     morning_plan = read_morning_plan(ctx.config.data_dir, ctx.date.isoformat())
+    now = _market_now()
+    candidate_prompt = ""
+    review = None
+    if now.date() == ctx.date:
+        review = await asyncio.to_thread(prepare_short_stock_review, ctx.config, morning_plan, now=_market_now)
+        ctx.short_stock_review = review
+        ctx.report_evidence.extend(review.evidence)
+        rows = [
+            {
+                "标的": row["symbol"],
+                "入选线索": "盘中资金榜" if row["source"] == "intraday_flow" else "晨间筛选",
+                "行情": row.get("live_quote"),
+                "历史日线": row.get("daily_bars"),
+                "证据缺口": row.get("gaps", []),
+            }
+            for row in review.candidates.values()
+        ]
+        candidate_prompt = (
+            "\n以下为本轮短线股票账户的新建仓评估名单。榜单只提供发现线索，未给出行情时点。"
+            "上一交易日日线用于判断历史结构，交易前须另行核验实时价。"
+            "逐只评估证据充足的股票。未下单时用候选评估记录工具提交判断和理由；"
+            "区分入场条件不满足与证据不足。已有下单回执时直接使用该回执。"
+            "名单之外的持仓继续按原流程管理；未轮到的晨间候选保持待复核。"
+            "报告用中文写候选来源、判断和依据，并保留真实数据缺口。"
+            "候选记录工具名称、参数和状态码只供调用，报告正文无需展示。\n"
+            + json.dumps(rows, ensure_ascii=False) + "\n"
+        )
+
     prompt = (
-        f"当前上海时间 {_market_now().isoformat(timespec='seconds')}。执行本轮盘中自主模拟交易。\n"
+        f"当前上海时间 {now.isoformat(timespec='seconds')}。执行本轮盘中自主模拟交易。\n"
         "先 load_skill(name=autonomous-paper-trading)，按该流程查看当前账户、"
         "读取今日晨间计划与近期执行记录、刷新市场热点和行情，判断买入、卖出或持有。\n"
         "这是已授权的执行任务：形成当前可执行的买卖决策后直接 place_paper_trade，"
         "不要只发信号或等待用户确认；无需为产生交易而强行下单。"
         "收尾报告必须区分已成交（含 trade_id）、拒单及处理结果、未交易原因。"
+        f"{candidate_prompt}"
         "\n以下为按任务日期读取的晨间计划原始记录，保留缺口和降级状态。"
         "它是前序研究依据，不是下单指令或当前行情；须按现行规则用本轮回执核验。"
         "缺失、失败或不可读时明确说明，历史搜索结果不得冒充今日计划。"
@@ -71,6 +101,8 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
         + json.dumps(morning_plan, ensure_ascii=False)
     )
     output = await run_agent_step(ctx, prompt, JOB_ID, step_id=step_id)
+    if review is not None:
+        output.data["short_stock_review"] = review.snapshot()
     output.message = output.data["analysis"]
     output.data["session_id"] = f"scheduler-{JOB_ID}-{step_id}-{ctx.date.isoformat()}"
     return output
@@ -394,22 +426,24 @@ async def run_l5_screener(ctx: StepContext) -> StepOutput:
     screening = ctx.upstream.get("screening", StepOutput.empty())
     candidates = screening.data.get("candidates", [])
     if not candidates:
+        error = screening.data.get("error")
+        summary = _summarize_l5_signals([], [])
+        if error:
+            summary.update(status="upstream_unavailable", reason=error)
         return StepOutput(
-            message="无候选，跳过 L5",
-            data={
-                "signals_emitted": 0,
-                "signals": [],
-                "summary": _summarize_l5_signals([], []),
-            },
+            message="筛选数据不可用，跳过 L5" if error else "无候选，跳过 L5",
+            data={"signals_emitted": 0, "signals": [], "summary": summary},
         )
 
     symbols = [c["symbol"] for c in candidates[:10]]
 
     try:
         from trade_compass_agent.evaluation.signal_tracker import SignalTracker
+        from trade_compass_agent.llm.providers import check_execution_active
         from trade_compass_agent.runtime.market_stack import MarketStack
         from trade_compass_agent.runtime.specialists.run import run_specialist
         from trade_compass_agent.runtime.specialists.signal_parsing import parse_screener_signals
+        from trade_compass_agent.runtime.tool_receipts import capture_receipts
 
         stack = MarketStack.from_config(ctx.config)
         task = (
@@ -417,24 +451,45 @@ async def run_l5_screener(ctx: StepContext) -> StepOutput:
             "请依次分析以下候选股票，使用工具获取数据后给出结构化评级：\n"
             + ", ".join(symbols)
         )
-        report = await asyncio.to_thread(
-            run_specialist,
-            stack,
-            "screener",
-            task,
-            config=ctx.config,
+        with capture_receipts() as receipts:
+            report = await asyncio.to_thread(run_specialist, stack, "screener", task, config=ctx.config)
+        report = report if isinstance(report, str) else ""
+        try:
+            result = json.loads(report)
+        except (ValueError, TypeError):
+            result = None
+        failure = (
+            str(result.get("incomplete_reason") or result.get("error") or "")
+            if isinstance(result, dict) else ""
         )
-        signals = parse_screener_signals(report, symbols)
-        if not signals:
-            return StepOutput(
-                message="L5 审判未产出信号",
-                data={
-                    "signals_emitted": 0,
-                    "signals": [],
-                    "summary": _summarize_l5_signals([], candidates[:10]),
-                    "report_excerpt": _truncate_text(report, 1600),
-                },
+        signals = [] if failure else parse_screener_signals(report, symbols)
+        from collections import Counter
+
+        counts = Counter(signal.symbol for signal in signals)
+        signals = [signal for signal in signals if counts[signal.symbol] == 1]
+        summary = _summarize_l5_signals(signals, candidates[:10])
+        reason = failure or (
+            "L5 返回空响应" if not report.strip() else
+            "L5 未返回可解析的候选评级" if not signals else
+            "L5 仅完成部分候选评级" if summary["uncovered_candidates"] else ""
+        )
+        if reason:
+            summary["reason"] = _truncate_text(reason, 280)
+            summary["cause"] = (
+                "specialist_incomplete" if failure else
+                "empty_response" if not report.strip() else
+                "unparsed_ratings" if not signals else "missing_ratings"
             )
+        summary["tool_receipt_count"] = len(receipts)
+        result_data = {
+            "signals_emitted": len(signals),
+            "signals": [_signal_payload(signal, candidates) for signal in signals],
+            "summary": summary,
+            "report_excerpt": _truncate_text(report, 1600),
+            **({"degraded": True, "warnings": [summary["reason"]]} if reason else {}),
+        }
+        if not signals:
+            return StepOutput(message="L5 候选复核未完成", data=result_data)
 
         from trade_compass_agent.runtime.tools.signals import _record_audit
 
@@ -443,20 +498,13 @@ async def run_l5_screener(ctx: StepContext) -> StepOutput:
         signals_path.parent.mkdir(parents=True, exist_ok=True)
 
         for signal in signals:
+            check_execution_active()
             with signals_path.open("a", encoding="utf-8") as f:
                 f.write(signal.model_dump_json() + "\n")
             _record_audit(ctx.config.data_dir, signal)
             tracker.track_signal(signal.model_dump(mode="json"))
 
-        return StepOutput(
-            message=f"L5 审判产出 {len(signals)} 条信号",
-            data={
-                "signals_emitted": len(signals),
-                "signals": [_signal_payload(signal, candidates) for signal in signals],
-                "summary": _summarize_l5_signals(signals, candidates[:10]),
-                "report_excerpt": _truncate_text(report, 1600),
-            },
-        )
+        return StepOutput(message=f"L5 审判产出 {len(signals)} 条信号", data=result_data)
     except Exception as exc:
         logger.warning("L5 screener failed: %s", exc)
         raise
@@ -496,7 +544,7 @@ def _summarize_l5_signals(signals, candidates: list[dict]) -> dict:
     candidate_symbols = [str(item.get("symbol")) for item in candidates if isinstance(item, dict) and item.get("symbol")]
     missing = [symbol for symbol in candidate_symbols if symbol not in covered]
     return {
-        "status": "ok" if signals else "no_signal",
+        "status": ("partial" if signals else "incomplete") if missing else ("ok" if signals else "no_candidates"),
         "total": len(signals),
         "by_rating": by_rating,
         "top_signals": top_signals[:10],
@@ -633,13 +681,23 @@ async def agent_morning_plan(ctx: StepContext) -> StepOutput:
         f"{json.dumps(decision_context, ensure_ascii=False, indent=2)}\n\n"
         "请输出：1) 今日核心结论 2) 持仓操作建议 3) 新建仓/观察候选 4) 风险提示 5) 数据缺口。"
     )
-    return await run_agent_step(
+    output = await run_agent_step(
         ctx,
         prompt,
         "morning_plan",
         step_id="agent_plan",
         tool_whitelist=_MORNING_PLAN_TOOL_WHITELIST,
     )
+    output.data["short_stock_candidates"] = {
+        "screening_status": (
+            "unavailable" if screening.data.get("error") else
+            "partial" if screening.data.get("warnings") else
+            "available" if screening.data.get("coverage") is not None else "unknown"
+        ),
+        "candidates": decision_context["candidate_snapshot"],
+        "l5": decision_context["l5_summary"],
+    }
+    return output
 
 
 _MORNING_PLAN_TOOL_WHITELIST = {
@@ -1091,18 +1149,27 @@ async def agent_eod_reflection(ctx: StepContext) -> StepOutput:
     signals = ctx.upstream.get("signal_tracking", StepOutput.empty())
     artifacts = ctx.upstream.get("research_artifacts", StepOutput.empty())
 
+    from trade_compass_agent.ops.run_content import read_short_stock_reviews
+    from trade_compass_agent.runtime.tools.short_stock_review import daily_stock_review_text
+
+    candidate_reviews = read_short_stock_reviews(ctx.config.data_dir, ctx.date)
+    ctx.report_appendix = daily_stock_review_text(candidate_reviews)
     prompt = (
         f"今日盘后反思 {ctx.date.isoformat()}。对比信号预测与实际表现：\n\n"
         f"{_reflection_section(ctx)}"
         f"{_review_execution_section(ctx, days=1)}"
+        "短线候选覆盖由当日逐轮记录汇总。没有对应报价和后续走势证据时，"
+        "零成交、观望或缺少判断都不能证明避开亏损，也不能据此推导板块退潮。\n\n"
         f"## 今日 P&L\n{json.dumps(pnl.data, ensure_ascii=False, indent=2)}\n\n"
         f"## 信号追踪\n活跃信号 {signals.data.get('active_count', 0)} 条，已更新 {signals.data.get('updated', 0)} 条\n\n"
         f"## 研究资产追踪\n{json.dumps(artifacts.data, ensure_ascii=False, indent=2)}\n\n"
         "先用 analyze_portfolio 或 search_decisions 核对带时间的实际成交流水；历史买入日期不能改写为今日。"
         "请分析：1) 哪些决策做对了？为什么？ 2) 哪些决策有问题？如何改进？ 3) 需要调整的交易规则？"
     )
-    return await run_agent_step(ctx, prompt, "eod_review", step_id=f"agent_eod_reflection-{ctx.run_id or uuid4().hex}",
-                                tool_whitelist=_REVIEW_TOOL_WHITELIST)
+    output = await run_agent_step(ctx, prompt, "eod_review", step_id=f"agent_eod_reflection-{ctx.run_id or uuid4().hex}",
+                                  tool_whitelist=_REVIEW_TOOL_WHITELIST)
+    output.data["short_stock_daily_review"] = candidate_reviews
+    return output
 
 
 # ═══════════════════════════════════════════════════════════════════════════

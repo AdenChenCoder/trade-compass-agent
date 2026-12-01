@@ -5,7 +5,13 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from trade_compass_agent.llm.providers import ChatClient, ChatMessage, check_execution_active, llm_tool_choice
+from trade_compass_agent.llm.providers import (
+    ChatClient,
+    ChatMessage,
+    check_execution_active,
+    llm_response_contract,
+    llm_tool_choice,
+)
 from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
@@ -21,6 +27,7 @@ def run_react_loop(
     execute_tool: Callable[[str, dict[str, Any]], str],
     max_rounds: int = 6,
     on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
+    final_schema: dict[str, Any] | None = None,
 ) -> str:
     from trade_compass_agent.llm.native import NativeAgentClient
 
@@ -66,8 +73,22 @@ def run_react_loop(
     for _round in range(max_rounds):
         try:
             is_last = (_round == max_rounds - 1)
-            with llm_tool_choice("none" if is_last else None):
-                completion = client.complete(messages, tools=tool_schemas)
+            if final_schema is not None and is_last:
+                receipts = [{"tool": msg.name, "result": msg.content} for msg in messages if msg.role == "tool"]
+                final_request = ChatMessage(
+                    role="user",
+                    content="取证阶段已结束。使用下方回执，直接按约定 JSON 返回完整结果。"
+                    "逐只覆盖候选；无法判断时给出带证据缺口的观望评级。\n"
+                    + json.dumps(receipts, ensure_ascii=False),
+                )
+                # The final call has no tool definitions. Send prior tool
+                # returns as plain evidence so templates cannot resume a tool round.
+                final_messages = [msg for msg in messages if msg.role in {"system", "user"}]
+                with llm_response_contract(max_tokens=8192, precise=True):
+                    completion = client.complete([*final_messages, final_request])
+            else:
+                with llm_tool_choice("none" if is_last else None):
+                    completion = client.complete(messages, tools=tool_schemas)
         except TurnInterruptedError:
             raise
         except Exception as exc:
@@ -106,7 +127,20 @@ def run_react_loop(
             continue
 
         text = (completion.content or "").strip()
-        if text:
+        if final_schema is not None and completion.incomplete_reason:
+            return json.dumps({"incomplete_reason": completion.incomplete_reason}, ensure_ascii=False)
+        if final_schema is not None and is_last and text and not completion.tool_calls:
+            from trade_compass_agent.runtime.schema_validator import validate_schema
+
+            try:
+                validate_schema(json.loads(text), final_schema)
+            except ValueError as exc:
+                return json.dumps({"incomplete_reason": f"候选复核最终评级不符合输出约定：{exc}"},
+                                  ensure_ascii=False)
+            return text
+        if text and not (final_schema is not None and is_last):
             return text
 
+    if final_schema is not None:
+        return json.dumps({"incomplete_reason": "候选复核达到轮次上限，未形成最终评级"}, ensure_ascii=False)
     return "已达到嵌套工具轮次上限，请根据已获取数据给出简要结论。"

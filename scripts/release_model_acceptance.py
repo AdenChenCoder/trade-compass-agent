@@ -22,6 +22,13 @@ import time
 
 CASES = ("first", "continued", "large", "missing")
 LARGE_SYMBOLS = ("000001", "000002", "000003", "000004", "000005", "000006", "000007", "000008", "000009", "002415")
+PRICE_NUMBER = r"\d+(?:\.\d+)?"
+PERCENTAGE = re.compile(rf"([-+]?{PRICE_NUMBER})\s*[%％]")
+CHANGE_FORMULA = re.compile(
+    rf"[（(]\s*(?P<last>{PRICE_NUMBER})\s*-\s*(?P<first>{PRICE_NUMBER})\s*[）)]"
+    rf"\s*[/÷]\s*(?P<base>{PRICE_NUMBER})\s*(?:×|\*|\\times)\s*"
+    rf"(?P<scale>100(?:\.0+)?\s*[%％])"
+)
 
 
 def require(condition, message):
@@ -110,7 +117,17 @@ def check_report(detail, artifact, receipt, *, missing):
 
     first, last = (Decimal(str(bar["close"])) for bar in bars)
     wanted = (last / first - 1) * 100
-    percentages = [Decimal(value) for value in re.findall(r"([-+−]?\d+(?:\.\d+)?)\s*[%％]", draft.replace("−", "-"))]
+    normalized = draft.replace("−", "-")
+    # A receipt-backed formula may explain a separately reported percentage.
+    # Its conversion factor does not supply that result.
+    scale_spans = {
+        match.span("scale") for match in CHANGE_FORMULA.finditer(normalized)
+        if Decimal(match["last"]) == last and Decimal(match["first"]) == Decimal(match["base"]) == first
+    }
+    percentages = [
+        Decimal(match[1]) for match in PERCENTAGE.finditer(normalized)
+        if match.span() not in scale_spans
+    ]
     require(percentages and all(abs(value - wanted) <= Decimal("0.005") for value in percentages),
             "requested change percentage is missing or wrong in the body")
     direction = r"上升|上涨|上行|升高|走高|收高|增加|涨幅" if wanted > 0 else r"下降|下跌|下行|降低|走低|收低|减少|跌幅"

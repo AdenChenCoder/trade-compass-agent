@@ -122,6 +122,10 @@ def _run_single_agent_react(
         if on_event:
             on_event(TurnEvent(event=event, data={**data, "specialist": profile.id}))
 
+    final_schema = None
+    if profile.output.mode == "structured_json" and profile.output.schema and profile.path is not None:
+        final_schema = json.loads((profile.path.parent / profile.output.schema).read_text(encoding="utf-8"))
+
     return run_react_loop(
         client=chat_client,
         messages=messages,
@@ -129,6 +133,7 @@ def _run_single_agent_react(
         execute_tool=lambda name, args: _execute_allowed_tool(registry, profile, name, args),
         max_rounds=profile.execution_model.max_rounds or 6,
         on_tool_event=on_tool_event,
+        final_schema=final_schema,
     )
 
 

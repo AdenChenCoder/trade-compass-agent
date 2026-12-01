@@ -10,12 +10,9 @@
 
 ## 工具使用策略
 
-1. 对每个 symbol 调用 `get_bars` 获取日线或分钟 K 线。
-2. 调用 `compute_ma`、`compute_rsi`、`compute_macd`、`compute_bollinger`、`compute_volume_ratio` 获取技术指标。
-3. 调用 `get_fundamentals` 检查估值、ROE、市值等基本面约束。
-4. 调用 `get_market_pulse` 判断市场环境和板块共振。
-5. 调用 `search_stock_news` 检查最近催化、负面事件或异常消息。
-6. 只有当公司背景不足时，才使用 `web_search` 补充上下文。
+1. 首轮用一次 `batch_get_bars` 按候选列表获取日线摘要，保留每个标的的日期、来源和缺口。
+2. 对需要进一步判断的标的补取 K 线、技术指标、基本面或新闻。先覆盖名单，再补影响评级的证据。
+3. 每个候选都要给出结果；数据不足时返回带缺口说明的 hold。不要把未完成的工具计划写成最终回答。
 
 ## 输出格式
 

@@ -490,11 +490,13 @@ def _dismissed_gaps(review, gaps, verified_ids):
 
 
 TASK_REPORT_STATUS_INSTRUCTION = (
-    "\n\n【定时报告完成状态】最终回复先写正常报告，再在最后单独一行附上状态："
-    '<task-report-status>{"missing_data":[],"unfinished":[]}</task-report-status>。'
-    "只列任务明确要求但仍未完成的项目：缺少必要证据写入 missing_data，其他未交付项目写入 unfinished。"
-    "每个项目用一句简短的中文说明；可选内容未取得不计入。无未完成项时必须提交空列表。"
-    "此行用来记录完成度，正文仍须写明结论、关键依据和确实存在的缺口。"
+    "\n\n【定时报告完成状态】先写可独立阅读的报告。对照本轮任务明确要求的每项交付内容，"
+    "正文用标题、表头或文字交代数字对应的对象、指标和单位。读者应能从正文理解这些数字。"
+    "写完后按最终正文逐项核对，先补齐已有依据的漏项，正文无需展示核对过程。"
+    "最后单独一行写 <task-report-status>...</task-report-status>，标签内为 JSON 对象，只含 missing_data 和 unfinished 两个数组。"
+    "如果缺少必要资料，即使正文已经说明缺口，也必须将对应项目写入 missing_data。"
+    "资料可用但正文仍未交付的必需项目写入 unfinished。可选内容未取得不计入。"
+    "每项用一句简短的中文说明；每个数组只有在没有对应项目时才为空。"
 )
 _TASK_STATUS_OPEN = "<task-report-status>"
 _TASK_STATUS_CLOSE = "</task-report-status>"

@@ -345,6 +345,29 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
         MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
+@pytest.mark.parametrize(("change", "accepted"), [
+    ("价格上升 +10.00%。\n计算：(22.00 - 20.00) / 20.00 × 100% = 10.00%", True),
+    ("价格上升，计算如下：(22 − 20) ÷ 20 * 100％ ≈ +10％", True),
+    ("价格上升 +10％（22.00 - 20.00）÷ 20.00 × 100%", True),
+    ("价格上升 +10%（计算方式：(22.00 - 20.00) / 20.00 × 100%）", True),
+    ("价格上升10%。\n计算：(22 - 20) / 20 × 100%", True),
+    ("价格上升100%。\n计算：(22 - 20) / 20 × 100% = 10%", False),
+    ("价格上升10%。\n计算：(22 - 20) / 20 × 100% = 11%", False),
+    ("价格上升10%。\n计算：(22 - 20) / 21 × 100% = 10%", False),
+    ("价格上升11%（22.00 - 20.00）÷ 20.00 × 100%", False),
+    ("价格上升10%（22.00 - 20.00）÷ 21.00 × 100%", False),
+    ("价格上升。\n计算：(22 - 20) / 20 × 100%", False),
+])
+def test_scheduled_change_check_distinguishes_the_conversion_factor_from_results(change, accepted):
+    detail, artifact, receipt = valid_report()
+    update_body(detail, artifact, detail["analysis"].replace("价格上升10%。", change))
+    if accepted:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        with pytest.raises(RuntimeError, match="wrong in the body"):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
 def test_scheduled_acceptance_reads_batch_compact_rows_for_the_requested_instrument():
     detail, artifact, receipt = valid_report()
     bars = [{"date": bar["timestamp"], "C": bar["close"], "H": 999} for bar in receipt["bars"]]

@@ -1067,6 +1067,7 @@ class ToolRegistry:
         self._last_trade_id: str | None = None
         self.trade_execution_guard = None
         self.planning_reference_date = None
+        self.short_stock_review = None
 
     def set_trade_context(self, message: str, *, attachments: str = "", previous_reply: str = "") -> None:
         self._trade_user_message = message if self._memory_actor == "agent" else ""
@@ -1098,6 +1099,8 @@ class ToolRegistry:
                 )
             payload["user_authorization"] = self._trade_authorization
             reconciled = json.dumps(payload, ensure_ascii=False)
+        if self.short_stock_review is not None:
+            self.short_stock_review.record_order({}, reconciled)
         return record_receipt("place_paper_trade", reconciled)
 
     def _is_autonomous_trade(self, args: dict, *, importing: bool = False) -> bool:
@@ -1130,6 +1133,10 @@ class ToolRegistry:
     def schemas(self) -> list[dict[str, Any]]:
         schemas = [_refresh_dynamic_schema(schema) for schema in BASE_TOOL_SCHEMAS]
         schemas.extend(SCHEDULER_TOOL_SCHEMAS)
+        if self.short_stock_review is not None and self.short_stock_review.candidates:
+            from trade_compass_agent.runtime.tools.short_stock_review import SCHEMA
+
+            schemas.append(SCHEMA)
         if self._memory_store or self._skill_store:
             schemas.extend(SELF_IMPROVE_SCHEMAS)
         if self._mcp is not None:
@@ -1147,7 +1154,10 @@ class ToolRegistry:
 
     def execute(self, name: str, arguments: str | dict | None) -> str:
         from trade_compass_agent.runtime.tool_receipts import record_receipt
-        return record_receipt(name, self._execute_with_errors(name, arguments))
+        result = self._execute_with_errors(name, arguments)
+        if name == "place_paper_trade" and self.short_stock_review is not None:
+            self.short_stock_review.record_order(arguments, result)
+        return record_receipt(name, result)
 
     def _execute_with_errors(self, name: str, arguments: str | dict | None) -> str:
         from trade_compass_agent.portfolio.trading_policy import TradeRejected
@@ -1205,6 +1215,12 @@ class ToolRegistry:
 
         if name in {"save_strategy_research", "run_strategy_backtest", "get_strategy_research"}:
             return tool_strategy_research(self.stack, name, args)
+
+        if name == "record_short_stock_review":
+            if self.short_stock_review is None or name in self._exclude_tools:
+                return json.dumps({"error": "本轮未开放短线候选评估记录"}, ensure_ascii=False)
+            self.trade_execution_guard()
+            return json.dumps(self.short_stock_review.record(args), ensure_ascii=False)
 
         if name == "get_bars":
             return tool_get_bars(
