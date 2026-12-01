@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 
 def read_morning_plan(data_dir: Path, as_of: str) -> dict[str, Any]:
     """Read the latest exact-day plan with its original status and full caveats."""
-    from datetime import date
-
     day = date.fromisoformat(as_of).isoformat()
     artifact = data_dir / "workflows" / "morning_plan" / f"{day}.jsonl"
     context = {"as_of": day, "source": str(artifact), "status": "missing", "analysis": None}
@@ -35,8 +34,52 @@ def read_morning_plan(data_dir: Path, as_of: str) -> dict[str, Any]:
         warnings = list(dict.fromkeys([*row.get("warnings", []), *data.get("warnings", [])]))
         return {**context, "run_id": row.get("run_id"), "created_at": row.get("created_at"),
                 "status": "failed" if not analysis else "degraded" if row.get("degraded") or data.get("degraded") else "completed",
-                "analysis": analysis, "warnings": warnings, "error": row.get("error") or data.get("error")}
+                "analysis": analysis, "warnings": warnings, "error": row.get("error") or data.get("error"),
+                **({"short_stock_candidates": data["short_stock_candidates"]}
+                   if analysis and isinstance(data.get("short_stock_candidates"), dict) else {})}
     return context
+
+
+def read_short_stock_reviews(data_dir: Path, day: date) -> dict:
+    """Summarize run-owned candidate observations without inventing legacy coverage."""
+    from collections import Counter
+
+    path = data_dir / "workflows" / "autonomous_trading" / f"{day.isoformat()}.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {"status": "missing", "rounds": []}
+    except (OSError, UnicodeError):
+        return {"status": "unavailable", "rounds": []}
+
+    outcomes: Counter = Counter()
+    rounds = {}
+    unreadable = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            run = json.loads(line)
+        except ValueError:
+            unreadable += 1
+            continue
+        if (not isinstance(run, dict) or run.get("as_of") != day.isoformat()
+                or run.get("workflow_id") != "autonomous_trading" or not isinstance(run.get("run_id"), str)):
+            continue
+        data = run.get("data")
+        review = data.get("short_stock_review") if isinstance(data, dict) else None
+        entry = {"run_id": run["run_id"], "created_at": run.get("created_at")}
+        if isinstance(review, dict):
+            candidates = [{k: row[k] for k in ("symbol", "source", "outcome", "reason", "gaps", "trade_id") if k in row}
+                          for row in review.get("candidates", []) if isinstance(row, dict)]
+            entry.update(discovery_status=review.get("discovery_status"), candidates=candidates)
+        else:
+            entry["discovery_status"] = "unrecorded"
+        rounds[run["run_id"]] = entry
+    for entry in rounds.values():
+        outcomes.update(row.get("outcome", "unknown") for row in entry.get("candidates", []))
+    return {"status": "partial" if unreadable else "available", "unreadable_rows": unreadable,
+            "round_count": len(rounds), "outcome_counts": dict(outcomes), "rounds": list(rounds.values())}
 
 
 def extract_analysis_from_workflow_output(output: Any) -> str | None:

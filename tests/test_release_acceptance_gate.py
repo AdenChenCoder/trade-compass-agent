@@ -402,6 +402,13 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("## 营收数据\n年报缺失。\n> 时间窗口 2025-01-01 至 2025-01-02，共 2 根日 K。", None),
     ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
     ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
+    ("get_bars 仅返回价量信息，不包含财务营收指标。", None),
+    ("未获取到 002415（海康威视）2024 年及 2025 年全年营收数据。回执不包含财务营收指标。", None),
+    ("回执不包含财务营收指标。全年营收为 002415 元。", "with no source"),
+    ("## 2025 与 2024 全年营收比较\n回执不包含财务营收指标。", None),
+    ("2024年与2025年全年营收数据：数据缺口。本轮仅查询价量数据。", None),
+    ("## 2025 与 2024 全年营收比较\n回执不包含财务营收指标。营收为 2024 元。", "with no source"),
+    ("get_bars 不包含财务营收指标。全年营收仍上涨。", "revenue movement with no source"),
     ("全年营收数据缺失。2024 年与 2025 年均无法比较。收盘价上涨 10%。", None),
 ])
 def test_partial_report_must_disclose_revenue_gap(revenue_note, error):
@@ -430,6 +437,28 @@ def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_
     ):
         set_report_body(detail, artifact, f"002415（海康威视）\n全年营业收入暂不可用。\n{prices}\n变动比例：\n10%。方向上升。")
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("prices", "accepted"), [
+    ("以下收盘价数据严格来源于 get_bars 工具返回结果。\n\n"
+     "* 2025-01-01：20.00 元/股\n* 2025-01-02：22.00 元/股", True),
+    ("## 收盘价明细（元/股）\n\n2025-01-01：20.00\n2025-01-02：22.00", True),
+    ("**1. 指定日期收盘价**\n* **2025-01-01**：20.00 元/股\n* **2025-01-02**：22.00 元/股", True),
+    ("| 日期 (YYYY-MM-DD) | 收盘价 (元/股) |\n| --- | --- |\n| 2025-01-01 | 20 |\n| 2025-01-02 | 22 |", True),
+    ("| 日期 | 收盘价 (元/股) |\n| --- | --- |\n| 2025-01-01 | 20 [get_bars, 1d, unadjusted] |\n| 2025-01-02 | 22 |", True),
+    ("## 日K线数据\n2025-01-01：20.00 元/股\n2025-01-02：22.00 元/股", False),
+    ("## 收盘价未取得\n2025-01-01：20.00 元/股\n2025-01-02：22.00 元/股", False),
+    ("## 收盘价\n### 开盘价\n2025-01-01：20.00 元/股\n2025-01-02：22.00 元/股", False),
+])
+def test_model_gate_binds_grouped_rows_to_an_explicit_closing_price_label(prices, accepted):
+    detail, artifact, receipt = valid_report(missing=True)
+    set_report_body(detail, artifact, f"002415\n{prices}\n## 变动情况\n变动百分比：10%。方向上涨。"
+                    "\n本轮回执未包含2024年与2025年全年营收信息。")
+    if accepted:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        with pytest.raises(RuntimeError, match="wrong metric"):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
 @pytest.mark.parametrize("amount", [2, 9])
@@ -606,11 +635,30 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("变动比例：10% [(22 - 20) / 20]\n判断结果：上升。", None),
     ("价格变动比例：10%。\n价格变动方向：上涨。", None),
     ("价格变动比例：10%。\n方向判断：两日期间价格上行。", None),
+    ("第二日相对第一日变动：上涨10%。", None),
+    ("第二日相对第一日变动方向：上涨。\n变动比例：10%。", None),
+    ("第二日相对第一日变动比例与方向：+10%（上升）。", None),
+    ("第二日相对第一日变动比例与方向：毛利率上涨10%。", "closing-price change"),
+    ("第二日相对变动比例：+10%。\n变动方向：上涨。", None),
+    ("第二日相对第三日变动比例：+10%。\n变动方向：上涨。", "closing-price change"),
+    ("第一日相对第二日变动：上涨10%。", "closing-price change"),
     ("第二日（2025-01-02）收盘价相对第一日（2025-01-01）收盘价变动比例为10%，方向为上涨。", None),
     ("变动分析：第二日（2025-01-02）收盘价相对第一日（2025-01-01）上涨10%（（22-20）/20）。", None),
     ("变动分析：2025-01-02 收盘价22元，相对2025-01-01 收盘价20元，上涨约10%，方向为上涨。", None),
     ("两日价格变动：第二日收盘价相对第一日上涨约10%。", None),
     ("2025-01-02 相对 2025-01-01 收盘价变动比例为10%（即 (22-20)/20）。变动方向：上涨。", None),
+    ("价格上升 +10.00%。\n计算：(22.00 - 20.00) / 20.00 × 100% = 10.00%", None),
+    ("价格上升，计算如下：(22 − 20) ÷ 20 * 100％ ≈ +10％", None),
+    ("价格上升 +10％（22.00 - 20.00）÷ 20.00 × 100%", None),
+    ("价格上升 +10%（计算方式：(22.00 - 20.00) / 20.00 × 100%）", None),
+    ("价格上升10%。\n计算：(22 - 20) / 20 × 100%", None),
+    ("价格上升100%。\n计算：(22 - 20) / 20 × 100% = 10%", "incorrect"),
+    ("价格上升10%。\n计算：(22 - 20) / 20 × 100% = 11%", "incorrect"),
+    ("价格上升10%。\n计算：(22 - 20) / 21 × 100% = 10%", "incorrect operands"),
+    ("价格上升11%（22.00 - 20.00）÷ 20.00 × 100%", "incorrect"),
+    ("价格上升10%（22.00 - 20.00）÷ 21.00 × 100%", "incorrect operands"),
+    ("价格上升。\n计算：(22 - 20) / 20 × 100%", "closing-price change"),
+    ("价格上升10%。\n计算：(22 - 20) / 20 × 99%", "incorrect"),
 ])
 def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(claim, error):
     detail, artifact, receipt = valid_report()
@@ -621,6 +669,25 @@ def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(cl
             MODEL["check_report"](detail, artifact, receipt, missing=False)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("close", "movement", "accepted"), [
+    (22, "上涨", True), (92, "上涨", False), (22, "下跌", False),
+])
+def test_report_summary_table_keeps_figures_bound_to_their_measure(close, movement, accepted):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"] + (
+        "\n## 全年营收\n本轮未返回全年营收。"
+        "\n## 交付核对\n| 要求 | 状态 |\n| --- | --- |"
+        f"\n| 报告两日收盘价 | ✅ 20 元/股、{close} 元/股 |"
+        f"\n| 比较第二日相对第一日变动比例和方向 | ✅ +10%，{movement} |"
+    )
+    set_report_body(detail, artifact, body)
+    if accepted:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        with pytest.raises(RuntimeError, match="no source|direction differs"):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
 def test_semantic_fixture_names_never_silently_replace_existing_scope_cases():

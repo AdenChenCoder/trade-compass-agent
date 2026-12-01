@@ -288,6 +288,7 @@ class AgentLoop:
     initial_evidence: list[tuple[str, str]] = field(default_factory=list)
     initial_findings: list[dict] = field(default_factory=list)
     report_run_id: str = ""
+    report_appendix: str = ""
     _tools: ToolRegistry = field(init=False)
     _event_seq: int = field(init=False, default=0)
     _nudge: ReviewNudgeTracker = field(init=False)
@@ -1117,6 +1118,11 @@ class AgentLoop:
                 _check_cancelled()
                 check_execution_active()
 
+            stock_review = getattr(self._tools, "short_stock_review", None)
+            if stock_review is not None:
+                from trade_compass_agent.runtime.tools.short_stock_review import short_stock_report_text
+
+                final_text = short_stock_report_text(final_text)
             publication = publish_task_report(
                 task=message if report_task is None else report_task,
                 draft=final_text, tool_results=[*self.initial_evidence, *tool_calls_log],
@@ -1126,11 +1132,15 @@ class AgentLoop:
                 reference_timezone=self.config.scheduler.timezone,
                 capture_completion=self.capture_task_report_completion,
             )
-            final_text = publication.text + _build_provenance_footer(tool_calls_log)
+            final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)
             verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
                             if self.initial_portfolio is not None else [])
             data_tool_calls = tool_calls_log
+            if stock_review is not None:
+                from trade_compass_agent.runtime.tools.short_stock_review import TOOL
+
+                data_tool_calls = [(name, receipt) for name, receipt in tool_calls_log if name != TOOL]
             aux_scopes = (
                 frozenset({"trade-log", "market-notes"})
                 if self.memory_actor == "scheduler" and not session.session_id.startswith("scheduler-prompt-")
@@ -1142,16 +1152,25 @@ class AgentLoop:
                 auxiliary_memory_scopes=aux_scopes,
             )
             data_warnings = list(quality.warnings)
+            stock_findings = []
+            if stock_review is not None:
+                stock_section, stock_findings = stock_review.report_section()
+                final_text += stock_section
             if publication is not None:
                 from trade_compass_agent.runtime.report_contract import Finding, incomplete, verification_result
                 findings = [*verification["findings"], *self.initial_findings]
                 findings.extend(quality.findings)
+                findings.extend(asdict(finding) for finding in stock_findings)
                 if incomplete_reason:
                     findings.append(asdict(Finding("execution", "execution_incomplete", incomplete_reason)))
                 verification = verification_result(
-                    findings, report=verification["report"], review_status=verification["review_status"],
-                    execution="incomplete" if incomplete_reason else verification["execution"],
-                    data="insufficient" if quality.degraded or verification["data"] != "available" else "available",
+                    findings,
+                    report="partial" if any(f.category == "report" for f in stock_findings) else verification["report"],
+                    review_status=verification["review_status"],
+                    execution="incomplete" if incomplete_reason or any(f.category == "execution" for f in stock_findings)
+                    else verification["execution"],
+                    data="insufficient" if quality.degraded or verification["data"] != "available"
+                    or any(f.category == "data" for f in stock_findings) else "available",
                 )
                 quality.degraded |= incomplete(verification)
                 publication.verification = verification
@@ -1595,7 +1614,11 @@ def _build_provenance_footer(tool_calls_log: list[tuple[str, str]]) -> str:
     tools_used = []
     providers = set()
     latest_ts = None
+    from trade_compass_agent.runtime.tools.short_stock_review import TOOL as STOCK_REVIEW_TOOL
+
     for tool_name, result in tool_calls_log:
+        if tool_name == STOCK_REVIEW_TOOL:
+            continue
         if tool_name not in tools_used:
             tools_used.append(tool_name)
         try:

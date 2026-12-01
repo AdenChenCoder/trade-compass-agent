@@ -1059,7 +1059,13 @@ def _render_typed_value(template: Any, inputs: dict[str, Any], outputs: dict[str
         path = template.removeprefix("{steps.").removesuffix("}")
         step_id, _, nested = path.partition(".output.")
         if step_id in outputs and nested:
-            return _resolve_path(outputs[step_id].output, nested)
+            value = outputs[step_id].output
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    return ""
+            return _resolve_path(value, nested)
         return ""
     rendered = _render_value(template, inputs, outputs)
     if isinstance(template, str) and template.startswith("{") and template.endswith("}"):

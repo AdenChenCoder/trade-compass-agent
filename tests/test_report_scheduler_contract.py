@@ -22,6 +22,7 @@ def declare_status(body, *, missing_data=(), unfinished=()):
     ("optional", "complete", None),
     ("missing", "partial", "required_data_missing"),
     ("unfinished", "partial", "required_content_missing"),
+    ("unlabeled_metric", "partial", "required_content_missing"),
     ("silent", "unknown", "completion_unconfirmed"),
     ("malformed", "unknown", "completion_unconfirmed"),
 ])
@@ -34,11 +35,14 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
     if case == "unfinished":
         task += "还需提供一张对照表。"
     body = "收盘价由6.60元/股升至7.46元/股。价格上涨13.03%。"
+    if case == "unlabeled_metric":
+        body = "价格由6.60元/股升至7.46元/股。价格上涨13.03%。"
     if case in {"missing", "optional", "silent", "malformed"}:
         body += "营收资料未取得，暂不能比较。"
     responses = {
         "missing": declare_status(body, missing_data=["缺少营收资料，无法比较。"]),
         "unfinished": declare_status(body, unfinished=["尚未交付任务所需的对照表。"]),
+        "unlabeled_metric": declare_status(body, unfinished=["正文未标明两笔价格是收盘价。"]),
         "silent": body,
         "malformed": body + '\n<task-report-status>{"missing_data":[]}</task-report-status>',
     }
@@ -81,6 +85,9 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
     assert calls == ["get_bars"]
     assert publication_tasks == []
     assert any(SCHEDULER_OUTPUT_RULES in p and task in p for p in execution_prompts)
+    required_guidance = ("数字对应的对象、指标和单位", "按最终正文逐项核对",
+                         "即使正文已经说明缺口，也必须将对应项目写入 missing_data")
+    assert all(all(rule in p for rule in required_guidance) for p in execution_prompts if task in p)
 
     monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
     from trade_compass_agent.web.app import create_app
@@ -111,6 +118,8 @@ def test_repeated_job_reacquires_evidence_and_keeps_complete_history(tmp_path, m
             result = report_reply(messages, metrics={"close"})
             if result:
                 return result
+            current_request = next(m.content for m in reversed(messages) if m.role == "user")
+            assert "按最终正文逐项核对" in current_request
             if any(m.role == "tool" for m in messages):
                 raw = json.loads(next(m.content for m in reversed(messages) if m.role == "tool"))
                 return ChatCompletion(content=declare_status(f"本次收盘价为{raw['bars'][-1]['close']}元/股。"))
@@ -153,6 +162,7 @@ def test_repeated_job_reacquires_evidence_and_keeps_complete_history(tmp_path, m
         sid = detail["step_runs"][0]["data"]["session_id"]
         session_ids.append(sid)
         messages = api.get(f"/api/agent/sessions/{sid}").json()["messages"]
+        assert all("按最终正文逐项核对" not in m["content"] for m in messages)
         assert messages[:len(previous)] == previous
         assert len(messages) > len(previous)
         previous = messages

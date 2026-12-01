@@ -9,6 +9,7 @@ execution_model:
 capabilities:
   tools:
     - get_bars
+    - batch_get_bars
     - get_fundamentals
     - get_market_pulse
     - compute_ma
@@ -27,8 +28,8 @@ output:
   schema: schemas/report.schema.json
   required_sections:
     - signals
-    - risks
-    - rationale
+    - warnings
+    - metadata
 risk_policy:
   may_recommend_trade: false
   produces_broker_order: false

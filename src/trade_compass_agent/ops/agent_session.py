@@ -11,9 +11,13 @@ import logging
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from trade_compass_agent.config import AppConfig
 from trade_compass_agent.ops.job_definition import StepContext, StepExecutionError, StepOutput
+
+if TYPE_CHECKING:
+    from trade_compass_agent.runtime.tools.short_stock_review import ShortStockReview
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +76,8 @@ class ScheduledAgentSession:
         initial_portfolio: dict | None = None,
         initial_evidence: list[tuple[str, str]] | None = None,
         initial_findings: list[dict] | None = None,
+        short_stock_review: ShortStockReview | None = None,
+        report_appendix: str = "",
     ) -> None:
         self.config = replace(
             config,
@@ -94,6 +100,8 @@ class ScheduledAgentSession:
         self.verification: dict = {}
         self._initial_evidence = list(initial_evidence or [])
         self._initial_findings = list(initial_findings or [])
+        self.short_stock_review = short_stock_review
+        self.report_appendix = report_appendix
         self._verify_report_grounding = job_id in {"close", "eod_review", "postmarket", "weekly"} or (
             job_id == "premarket" and str(step_id or "").startswith("agent_briefing")
         )
@@ -166,11 +174,14 @@ class ScheduledAgentSession:
                 agent.initial_evidence = self._initial_evidence
                 agent.initial_findings = self._initial_findings
                 agent.report_run_id = self.run_id
+                agent.report_appendix = self.report_appendix
                 if self.job_id == "morning_plan" and self.step_id == "agent_plan":
                     from trade_compass_agent.portfolio.planning import premarket_reference_date
                     reference_date = premarket_reference_date(self.run_date)
                     agent.planning_reference_date = reference_date.isoformat() if reference_date else None
                     agent._tools.planning_reference_date = reference_date
+                if self.short_stock_review is not None:
+                    agent._tools.short_stock_review = self.short_stock_review
                 excluded = set(SCHEDULER_EXCLUDED_TOOLS)
                 if self._tool_whitelist is not None:
                     all_tools = {
@@ -252,6 +263,8 @@ async def run_agent_step(
                            if job_id == "morning_plan" and step_id == "agent_plan" else None),
         initial_evidence=[*ctx.report_evidence, *evidence],
         initial_findings=[*ctx.report_findings, *(asdict(f) for f in findings)],
+        **({"short_stock_review": ctx.short_stock_review} if ctx.short_stock_review is not None else {}),
+        **({"report_appendix": ctx.report_appendix} if ctx.report_appendix else {}),
     )
     timeout = ctx.step_timeout_seconds or 1800
     try:

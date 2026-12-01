@@ -32,7 +32,7 @@ def _parse_json_signals(report: str, candidates: list[str]) -> list[TradingSigna
         if not isinstance(item, dict):
             continue
         symbol = str(item.get("symbol") or "").strip()
-        if symbol not in candidates:
+        if symbol not in candidates or not _looks_like_rating(str(item.get("rating") or item.get("Rating") or "")):
             continue
         signals.append(_signal_from_mapping(symbol, item))
     return signals
@@ -77,10 +77,12 @@ def _parse_markdown_sections(report: str, candidates: list[str]) -> list[Trading
             r"\*\*Reasoning\*\*:\s*(.+?)(?:\n\*\*|\Z)",
             dotall=True,
         )
+        if not _looks_like_rating(rating):
+            continue
         signals.append(_signal_from_mapping(
             symbol,
             {
-                "rating": rating or parse_signal_rating(body).value,
+                "rating": rating,
                 "confidence": confidence_str,
                 "entry_price": entry_str,
                 "stop_loss": stop_str,
@@ -107,6 +109,8 @@ def _parse_markdown_table(report: str, candidates: list[str]) -> list[TradingSig
         if symbol not in candidates:
             continue
         rating = next((cell for cell in cells[1:] if _looks_like_rating(cell)), "")
+        if not rating:
+            continue
         confidence = next((cell for cell in cells[1:] if re.search(r"\b(?:0?\.\d+|1(?:\.0+)?)\b", cell)), "")
         reasoning = cells[-1] if cells[-1] else "（AI 表格摘要见上文）"
         signals.append(_signal_from_mapping(
@@ -162,8 +166,8 @@ def _optional_float(value: Any) -> float | None:
         return None
 
 
-def _looks_like_rating(value: str) -> bool:
-    text = value.lower().strip()
+def _looks_like_rating(value: str | None) -> bool:
+    text = (value or "").lower().strip()
     return text in {item.value for item in SignalRating}
 
 
