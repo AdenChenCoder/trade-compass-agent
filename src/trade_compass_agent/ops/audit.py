@@ -1,11 +1,32 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from trade_compass_agent.append_log import append_log_record, read_append_log
 from trade_compass_agent.domain import AuditEvent, Recommendation, Signal
+from trade_compass_agent.domain.signals import signal_time
+
+logger = logging.getLogger(__name__)
+
+
+def select_signal_audit_events(events: list[AuditEvent], *, limit: int = 200) -> list[AuditEvent]:
+    """Return the latest distinct signals in event-time order."""
+    seen_ids: set[str] = set()
+    selected: list[AuditEvent] = []
+    for event in events:
+        if event.event_type not in {"recommendation", "trading_signal"}:
+            continue
+        signal_id = str(event.payload.get("signal_id") or "")
+        if signal_id:
+            if signal_id in seen_ids:
+                continue
+            seen_ids.add(signal_id)
+        selected.append(event)
+    return sorted(selected, key=lambda event: signal_time(event.timestamp))[-limit:] if limit > 0 else []
 
 
 class AuditLog:
@@ -63,11 +84,11 @@ class AuditLog:
 
 
 class JsonAuditLog(AuditLog):
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, skip_invalid: bool = False) -> None:
         super().__init__()
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.events = self._load()
+        self.events = self._load(skip_invalid=skip_invalid)
 
     def record(
         self,
@@ -78,12 +99,13 @@ class JsonAuditLog(AuditLog):
         timestamp: datetime | None = None,
     ) -> AuditEvent:
         event = super().record(event_type, summary, payload, timestamp=timestamp)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(self._serialize(event) + "\n")
+        append_log_record(self.path, self._serialize(event))
         return event
 
-    def recent(self, limit: int = 50) -> list[AuditEvent]:
-        return list(reversed(self.events[-limit:]))
+    def recent(self, limit: int = 50, *, event_type: str | None = None) -> list[AuditEvent]:
+        events = [event for event in self.events if event_type is None or event.event_type == event_type]
+        ordered = sorted(events, key=lambda event: signal_time(event.timestamp))
+        return list(reversed(ordered[-limit:])) if limit > 0 else []
 
     def get(self, event_id: str) -> AuditEvent | None:
         for event in self.events:
@@ -92,44 +114,31 @@ class JsonAuditLog(AuditLog):
         return None
 
     def recommendations(self, limit: int = 50) -> list[AuditEvent]:
-        events = [event for event in self.events if event.event_type == "recommendation"]
-        return list(reversed(events[-limit:]))
+        return self.recent(limit, event_type="recommendation")
 
     def trading_signals(self, limit: int = 50) -> list[AuditEvent]:
-        events = [event for event in self.events if event.event_type == "trading_signal"]
-        return list(reversed(events[-limit:]))
+        return self.recent(limit, event_type="trading_signal")
 
     def signal_events(self, limit: int = 50) -> list[AuditEvent]:
-        seen_ids: set[str] = set()
-        events: list[AuditEvent] = []
-        for event in self.events:
-            if event.event_type not in {"recommendation", "trading_signal"}:
-                continue
-            sig_id = str(event.payload.get("signal_id") or "")
-            if sig_id:
-                if sig_id in seen_ids:
-                    continue
-                seen_ids.add(sig_id)
-            events.append(event)
-        return list(reversed(events[-limit:]))
+        return list(reversed(select_signal_audit_events(self.events, limit=limit)))
 
-    def _load(self) -> list[AuditEvent]:
-        if not self.path.exists():
-            return []
+    def _load(self, *, skip_invalid: bool) -> list[AuditEvent]:
         events: list[AuditEvent] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            raw = json.loads(line)
-            events.append(
-                AuditEvent(
+        for raw in read_append_log(self.path, skip_invalid=skip_invalid):
+            try:
+                event = AuditEvent(
                     id=str(raw["id"]),
                     timestamp=datetime.fromisoformat(raw["timestamp"]),
                     event_type=str(raw["event_type"]),
                     summary=str(raw["summary"]),
                     payload=dict(raw.get("payload", {})),
                 )
-            )
+            except (KeyError, TypeError, ValueError):
+                if not skip_invalid:
+                    raise
+                logger.warning("Invalid audit event retained in %s", self.path.name)
+            else:
+                events.append(event)
         return events
 
     @staticmethod

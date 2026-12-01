@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [Unreleased]
+
+- Show the latest knowledge assessment, its reason and earlier reviews inline.
+  Keep internal observation identifiers and log references out of the workbench.
+
 ## [0.5.18] - 2026-12-01
 
 - Keep investment-rule identities and disabled states through edits, upgrades,

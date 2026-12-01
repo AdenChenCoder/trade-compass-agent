@@ -10,9 +10,10 @@ from datetime import datetime
 from decimal import Decimal
 import os
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 import tempfile
 
+from trade_compass_agent.concurrency import atomic_write
 from trade_compass_agent.config import TradingCostConfig
 from trade_compass_agent.data.network import run_with_timeout
 from trade_compass_agent.domain import AccountKind, PaperTrade, PortfolioPosition
@@ -120,6 +121,7 @@ class PaperPortfolio:
                     price_source="last_trade",
                     price_is_fresh=False,
                     opened_at=min(lot.timestamp for lot in open_lots),
+                    entry_trade_ids=tuple(lot.trade_id for lot in open_lots if lot.trade_id),
                 )
             )
         return result
@@ -447,6 +449,7 @@ class PaperPortfolio:
                     price_source=price_source,
                     price_is_fresh=price_is_fresh,
                     opened_at=min(lot.timestamp for lot in open_lots),
+                    entry_trade_ids=tuple(lot.trade_id for lot in open_lots if lot.trade_id),
                 )
             )
         return result
@@ -472,6 +475,48 @@ class JsonPaperPortfolio(PaperPortfolio):
         super().__init__(costs=costs)
         self.trades = self._load()
 
+    @property
+    def signal_metadata_path(self) -> Path:
+        return self.path.with_suffix(".signal_metadata.json")
+
+    def _load_signal_metadata(self) -> dict | None:
+        try:
+            metadata = json.loads(self.signal_metadata_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.warning("Signal recovery metadata unavailable (%s)", type(exc).__name__)
+            return None
+        if not isinstance(metadata, dict):
+            logger.warning("Signal recovery metadata unavailable (expected a JSON object)")
+            return None
+        return metadata
+
+    def remember_signal_metadata(self, trades: Iterable[PaperTrade]) -> None:
+        """Store recovery metadata under the ledger lock before committing a linked fill.
+
+        Older versions rewrite the ledger without these fields. Staged metadata
+        is usable only when the ledger contains the same trade and signal IDs.
+        """
+        updates = {
+            trade.trade_id: {
+                "signal_id": trade.signal_id,
+                "signal_attribution": trade.signal_attribution,
+                "execution_signal": trade.execution_signal,
+            }
+            for trade in trades
+            if trade.signal_id and (trade.signal_attribution or trade.execution_signal)
+        }
+        if not updates:
+            return
+        saved = self._load_signal_metadata()
+        if saved is None:
+            # Keep the unreadable file intact for recovery. Current writes carry these fields in the ledger.
+            return
+        if any(saved.get(trade_id) != metadata for trade_id, metadata in updates.items()):
+            saved.update(updates)
+            atomic_write(self.signal_metadata_path, json.dumps(saved, ensure_ascii=False) + "\n")
+
     def record(
         self,
         trade: PaperTrade,
@@ -491,9 +536,10 @@ class JsonPaperPortfolio(PaperPortfolio):
                 raise ValueError(message)
             if before_record is not None:
                 before_record(self)
+            self.remember_signal_metadata([trade])
             super().record(trade)
             with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(_trade_payload(trade), ensure_ascii=False) + "\n")
+                f.write(json.dumps(_trade_payload(trade, for_ledger=True), ensure_ascii=False) + "\n")
 
     def persist_trade_metadata(self, decision_ids_by_trade: dict[str, str]) -> bool:
         """Atomically persist IDs for legacy rows without changing trade semantics."""
@@ -526,7 +572,7 @@ class JsonPaperPortfolio(PaperPortfolio):
                 for trade in trades
             ]
             content = "\n".join(
-                json.dumps(_trade_payload(trade), ensure_ascii=False) for trade in enriched
+                json.dumps(_trade_payload(trade, for_ledger=True), ensure_ascii=False) for trade in enriched
             ) + "\n"
             fd, tmp = tempfile.mkstemp(dir=self.path.parent, suffix=".tmp")
             fd_open = True
@@ -547,12 +593,34 @@ class JsonPaperPortfolio(PaperPortfolio):
     def _load(self) -> list[PaperTrade]:
         if not self.path.exists():
             return []
+        signal_metadata = None
         trades: list[PaperTrade] = []
         for line_number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
             if not line.strip():
                 continue
             raw = json.loads(line)
             trade_id = str(raw.get("trade_id") or _legacy_trade_id(raw, line_number))
+            signal_attribution = raw.get("signal_attribution")
+            execution_signal = raw.get("execution_signal")
+            if raw.get("signal_id") and (not signal_attribution or not execution_signal):
+                if signal_metadata is None:
+                    signal_metadata = self._load_signal_metadata() or {}
+                saved = signal_metadata.get(trade_id)
+                if isinstance(saved, dict) and saved.get("signal_id") == raw["signal_id"]:
+                    attribution = saved.get("signal_attribution")
+                    snapshot = saved.get("execution_signal")
+                    if not signal_attribution and isinstance(attribution, str):
+                        signal_attribution = attribution
+                    if not execution_signal and isinstance(snapshot, dict):
+                        from trade_compass_agent.domain.signals import TradingSignal
+
+                        try:
+                            recovered = TradingSignal.model_validate(snapshot)
+                        except ValueError:
+                            logger.warning("Invalid execution signal in recovery metadata (line %s)", line_number)
+                        else:
+                            if recovered.signal_id == raw["signal_id"] and recovered.symbol == raw["symbol"]:
+                                execution_signal = snapshot
             trades.append(
                 PaperTrade(
                     symbol=str(raw["symbol"]),
@@ -569,6 +637,8 @@ class JsonPaperPortfolio(PaperPortfolio):
                     strategy_version=raw.get("strategy_version"),
                     research_run_id=raw.get("research_run_id"),
                     source_skills=tuple(raw.get("source_skills") or []),
+                    signal_attribution=signal_attribution,
+                    execution_signal=execution_signal,
                     price_source=str(raw.get("price_source") or "legacy_import"),
                     price_as_of=(
                         datetime.fromisoformat(raw["price_as_of"])
@@ -599,7 +669,7 @@ def _legacy_trade_id(raw: dict, line_number: int) -> str:
     return f"legacy-{digest}"
 
 
-def _trade_payload(trade: PaperTrade) -> dict:
+def _trade_payload(trade: PaperTrade, *, for_ledger: bool = False) -> dict:
     return {
         "trade_id": trade.trade_id,
         "decision_id": trade.decision_id,
@@ -623,4 +693,6 @@ def _trade_payload(trade: PaperTrade) -> dict:
         "is_st": trade.is_st,
         "is_t0": trade.is_t0,
         "price_limit_pct": trade.price_limit_pct,
+        **({"signal_attribution": trade.signal_attribution} if for_ledger and trade.signal_attribution else {}),
+        **({"execution_signal": trade.execution_signal} if for_ledger and trade.execution_signal else {}),
     }

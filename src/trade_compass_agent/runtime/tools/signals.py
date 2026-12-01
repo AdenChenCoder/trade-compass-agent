@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from trade_compass_agent.domain.signals import SignalRating, TradingSignal
+from trade_compass_agent.evaluation.signal_store import append_signal
 from trade_compass_agent.evaluation.signal_tracker import SignalTracker
 from trade_compass_agent.ops.audit import JsonAuditLog
 from trade_compass_agent.runtime.market_stack import MarketStack
@@ -86,12 +87,12 @@ def tool_emit_signal(stack: MarketStack, **kwargs: object) -> str:
         source_specialist=source_specialist,
         source_tools=source_tools,
         source_skills=source_skills,
-        timestamp=_market_now().isoformat(timespec="seconds"),
+        timestamp=_market_now().isoformat(),
     )
 
     from trade_compass_agent.evaluation.signal_execution import validate_research_reference
     validate_research_reference(stack.config.data_dir, signal.model_dump())
-    _persist_signal(stack.config.data_dir, signal)
+    append_signal(stack.config.data_dir, signal)
     _record_audit(stack.config.data_dir, signal)
     _track_signal(stack.config.data_dir, signal)
 
@@ -112,15 +113,7 @@ def tool_emit_signal(stack: MarketStack, **kwargs: object) -> str:
     )
 
 
-def _persist_signal(data_dir: Path, signal: TradingSignal) -> None:
-    """Append signal to signals.jsonl."""
-    signals_path = data_dir / "signals.jsonl"
-    signals_path.parent.mkdir(parents=True, exist_ok=True)
-    with signals_path.open("a", encoding="utf-8") as f:
-        f.write(signal.model_dump_json() + "\n")
-
-
-def _record_audit(data_dir: Path, signal: TradingSignal) -> None:
+def _record_audit(data_dir: Path, signal: TradingSignal, *, audit: JsonAuditLog | None = None) -> None:
     """Mirror signal to the audit log."""
     from trade_compass_agent.runtime.tools.portfolio import _market_now
 
@@ -134,7 +127,7 @@ def _record_audit(data_dir: Path, signal: TradingSignal) -> None:
             audit_ts = None
     if audit_ts is not None and audit_ts.tzinfo is not None:
         audit_ts = audit_ts.astimezone(ZoneInfo("Asia/Shanghai")).replace(tzinfo=None)
-    audit = JsonAuditLog(data_dir / "audit.jsonl")
+    audit = audit if audit is not None else JsonAuditLog(data_dir / "audit.jsonl")
     audit.record(
         event_type="trading_signal",
         summary=f"{signal.symbol} {signal.rating.value} (conf={signal.confidence:.0%})",

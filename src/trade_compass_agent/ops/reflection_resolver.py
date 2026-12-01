@@ -9,7 +9,7 @@ import math
 from typing import Any
 
 from trade_compass_agent.config import AppConfig
-from trade_compass_agent.ops.reflection import JobReflection, PendingReflection
+from trade_compass_agent.ops.reflection import DeferredReflection, JobReflection, PendingReflection
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +89,7 @@ def resolve_pending_with_market(
     config: AppConfig,
     *,
     as_of: date | None = None,
-) -> tuple[dict[str, Any], str] | None:
+) -> tuple[dict[str, Any], str] | DeferredReflection | None:
     """Compare stored position snapshots against current portfolio.
 
     Returns None to keep pending when run_date is today or later (need elapsed time).
@@ -109,18 +109,21 @@ def resolve_pending_with_market(
         suffix = "（当日空仓）" if _has_recorded_empty_positions(predictions) else "（无持仓快照）"
         return {}, f"[{pending.job_id} {pending.run_date}] {pending.summary}{suffix}"
 
-    eligible_snapshots: list[dict[str, Any]] = []
-    for snap in positions:
-        symbol = snap.get("symbol")
-        if not symbol or snap.get("price_is_fresh") is False:
-            continue
-        baseline = snap.get("pnl_pct", 0)
-        if not isinstance(baseline, (int, float)) or isinstance(baseline, bool) or not math.isfinite(baseline):
-            continue
-        eligible_snapshots.append(snap)
+    eligible_snapshots: list[tuple[str, dict[str, Any]]] = []
+    unresolved: list[dict[str, Any]] = []
+    for idx, snap in enumerate(positions):
+        baseline = snap.get("pnl_pct")
+        if (
+            not snap.get("symbol") or snap.get("price_is_fresh") is False
+            or not isinstance(baseline, (int, float)) or isinstance(baseline, bool)
+            or not math.isfinite(baseline)
+        ):
+            unresolved.append({"symbol": snap.get("symbol"), "account": snap.get("account"), "reason": "missing_baseline"})
+        else:
+            eligible_snapshots.append((str(idx), snap))
 
     if not eligible_snapshots:
-        return {}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（盘前无实时估值基线）"
+        return {"unresolved_positions": unresolved}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（盘前无实时估值基线）"
 
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.runtime.market_stack import MarketStack
@@ -134,11 +137,18 @@ def resolve_pending_with_market(
 
     comparisons: list[str] = []
     actuals: dict[str, Any] = {"positions": [], "alerts": extract_alerts(predictions)}
-    deferred_for_fresh_quote = False
+    observations = dict(pending.deferred.get("observations", {}))
+    entry_trade_ids = dict(pending.deferred.get("entry_trade_ids", {}))
 
-    for snap in eligible_snapshots:
+    for key, snap in eligible_snapshots:
+        if key in observations:
+            verified = observations[key]
+            actuals["positions"].append(verified["position"])
+            if verified["comparison"]:
+                comparisons.append(verified["comparison"])
+            continue
         symbol = snap["symbol"]
-        predicted_pnl = float(snap.get("pnl_pct", 0))
+        predicted_pnl = float(snap["pnl_pct"])
         acct_filter = snap.get("account")
         matches = [
             p for p in current_positions
@@ -146,43 +156,53 @@ def resolve_pending_with_market(
             and (not acct_filter or _position_account(p) == acct_filter)
         ]
         if len(matches) > 1:
+            unresolved.append({"symbol": symbol, "account": acct_filter, "reason": "ambiguous_account"})
             continue
         held = matches[0] if matches else None
+        current_ids = set(getattr(held, "entry_trade_ids", ()))
+        original_ids = set(snap.get("entry_trade_ids") or entry_trade_ids.get(key, []))
+        if held is not None and original_ids and current_ids:
+            if original_ids.isdisjoint(current_ids):
+                held = None  # The old lot IDs are gone even though the symbol is held again.
+            elif original_ids != current_ids:
+                unresolved.append({"symbol": symbol, "account": _position_account(held), "reason": "position_changed"})
+                continue
+        if current_ids and not original_ids:
+            entry_trade_ids[key] = sorted(current_ids)
         if held is None:
-            actuals["positions"].append({
+            entry = {
                 "symbol": symbol,
+                **({"account": acct_filter} if acct_filter else {}),
                 "predicted_pnl_pct": round(predicted_pnl, 2),
                 "status": "closed",
-            })
-            comparisons.append(f"{symbol} 预测{predicted_pnl:+.1f}%→已平仓")
+            }
+            comparison = f"{symbol} 预测{predicted_pnl:+.1f}%→已平仓"
+        elif getattr(held, "price_is_fresh", True) is False:
+            unresolved.append({"symbol": symbol, "account": _position_account(held), "reason": "stale_quote"})
             continue
-
-        if getattr(held, "price_is_fresh", True) is False:
-            deferred_for_fresh_quote = True
-            continue
-        actual_pnl = (
-            (held.last_price / held.avg_cost - 1) * 100
-            if held.avg_cost > 0
-            else 0.0
-        )
-        delta = actual_pnl - predicted_pnl
-        entry = {
-            "symbol": symbol,
-            "predicted_pnl_pct": round(predicted_pnl, 2),
-            "actual_pnl_pct": round(actual_pnl, 2),
-            "delta_pnl_pct": round(delta, 2),
-        }
-        acct_name = _position_account(held)
-        if acct_name:
-            entry["account"] = acct_name
+        else:
+            actual_pnl = (held.last_price / held.avg_cost - 1) * 100 if held.avg_cost > 0 else 0.0
+            delta = actual_pnl - predicted_pnl
+            entry = {
+                "symbol": symbol,
+                "predicted_pnl_pct": round(predicted_pnl, 2),
+                "actual_pnl_pct": round(actual_pnl, 2),
+                "delta_pnl_pct": round(delta, 2),
+            }
+            if acct_name := _position_account(held):
+                entry["account"] = acct_name
+            comparison = f"{symbol} {predicted_pnl:+.1f}%→{actual_pnl:+.1f}% ({delta:+.1f}%)" if abs(delta) >= 2 else ""
+        entry["observed_on"] = today.isoformat()
+        observations[key] = {"position": entry, "comparison": comparison}
         actuals["positions"].append(entry)
-        if abs(delta) >= 2.0:
-            comparisons.append(f"{symbol} {predicted_pnl:+.1f}%→{actual_pnl:+.1f}% ({delta:+.1f}%)")
+        if comparison:
+            comparisons.append(comparison)
 
-    if not actuals["positions"]:
-        if deferred_for_fresh_quote and (today - run_date).days <= 5:
-            return None
-        return {}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（现价未刷新，已归档）"
+    if (today - run_date).days <= 5 and any(row["reason"] == "stale_quote" for row in unresolved):
+        return DeferredReflection("stale_quote", observations, entry_trade_ids)
+
+    if unresolved:
+        actuals["unresolved_positions"] = unresolved
 
     if comparisons:
         shown = comparisons[:6]
@@ -190,7 +210,11 @@ def resolve_pending_with_market(
         if len(comparisons) > 6:
             lesson += f" 等{len(comparisons)}只"
     else:
-        lesson = f"[{pending.job_id} {pending.run_date}] {pending.summary}（持仓变动<2%）"
+        lesson = f"[{pending.job_id} {pending.run_date}] {pending.summary}"
+        if actuals["positions"]:
+            lesson += "（已核实持仓变动<2%）" if unresolved else "（持仓变动<2%）"
+    if unresolved:
+        lesson += f"（已核实 {len(actuals['positions'])}/{len(positions)} 只持仓，{len(unresolved)} 只未核实）"
 
     return actuals, lesson
 
@@ -198,7 +222,7 @@ def resolve_pending_with_market(
 def make_market_resolve_fn(config: AppConfig, *, as_of: date | None = None):
     """Return a resolve_fn bound to config for JobReflection.resolve_pending."""
 
-    def _resolve(pending: PendingReflection) -> tuple[dict[str, Any], str] | None:
+    def _resolve(pending: PendingReflection) -> tuple[dict[str, Any], str] | DeferredReflection | None:
         return resolve_pending_with_market(pending, config, as_of=as_of)
 
     return _resolve
