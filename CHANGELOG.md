@@ -14,6 +14,7 @@ This project follows [Semantic Versioning](https://semver.org/) and records user
   and improve workbench status labels, chart loading and recovery states.
 - Let mobile PWA users reopen a deferred update, with a new prompt when another
   version becomes available. Preserve the active conversation and draft on update.
+- Update React Router and the mobile build dependencies to patched versions.
 
 ## [0.5.17] - 2026-11-30
 
