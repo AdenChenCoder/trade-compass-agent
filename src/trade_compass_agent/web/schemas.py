@@ -361,6 +361,13 @@ class MemorySuccessorPayload(BaseModel):
     status: str
 
 
+class MemoryReviewPayload(BaseModel):
+    reviewed_at: str
+    version: int
+    outcome: Literal["adopted", "retained", "capacity_pending", "retired", "merged", "unrecorded"]
+    reason: str
+
+
 class MemoryEntryPayload(BaseModel):
     index: int
     entry_id: str = ""
@@ -371,6 +378,7 @@ class MemoryEntryPayload(BaseModel):
     needs_review: bool = False
     change_kind: str = ""
     review_method: str = ""
+    reviews: list[MemoryReviewPayload] = Field(default_factory=list)
     successors: list[MemorySuccessorPayload] = Field(default_factory=list)
     lineage_status: str = "complete"
     text: str

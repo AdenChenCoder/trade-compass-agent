@@ -236,6 +236,12 @@ export interface MemoryEntry {
   needs_review: boolean;
   change_kind?: "" | "deduplicated" | "merged" | "replaced";
   review_method?: "" | "ai";
+  reviews?: {
+    reviewed_at: string;
+    version: number;
+    outcome: "adopted" | "retained" | "capacity_pending" | "retired" | "merged" | "unrecorded";
+    reason: string;
+  }[];
   successors?: { entry_id: string; version: number; text: string; status: string }[];
   lineage_status?: "complete" | "unavailable" | "ambiguous" | "cycle";
   text: string;
