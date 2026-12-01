@@ -69,7 +69,7 @@ _CLOSE_SENTENCE = re.compile(
 _CLOSE_COLUMN = re.compile(r"(?:收盘价?|close)(?:\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]))?", re.I)
 _DATE_COLUMN = re.compile(r"(?:日期|交易日|交易日期|date)(?:\s*\(YYYY-MM-DD\))?", re.I)
 _CLOSE_GROUP = re.compile(
-    r"^\s*(?:#{1,6}\s+(?:指定日期|两日|每日)?\s*收盘价(?:数据|明细|列表)?\s*(?:\((?P<unit>[^()]+)\))?\s*:?\s*$"
+    r"^\s*(?:(?:#{1,6}\s+|\d+[.)]\s+)?(?:指定日期|两日|每日)?\s*收盘价(?:数据|明细|列表)?\s*(?:\((?P<unit>[^()]+)\))?\s*:?\s*$"
     r"|(?:以下|下列)(?:是|为)?\s*收盘价(?:数据)?\s*(?=:|(?:严格)?(?:来自|来源于)))"
 )
 _GROUP_CLOSE = re.compile(rf"^\s*(?:[-*+]\s+)?({_DAY})\s*:\s*({_NUMBER})\s*({_QUOTE_UNIT})?\s*[。.]?\s*$", re.I)
@@ -113,14 +113,14 @@ _FORMULA_LABEL = re.compile(r"(?:^|(?<=\())计算(?:式|方式|如下)?\s*:\s*(?
 _PERCENT_SCALE = re.compile(r"\s*\)*\s*(?:×|\*|\\times|\\cdot)\s*(?P<value>100(?:\.0+)?\s*%)")
 _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
-_REVENUE_SOURCE = rf"(?:全年|年度|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息)?"
+_REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
-    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
+    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
     rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回))"
 )
 _REVENUE_MOVEMENT = re.compile(
-    rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
+    rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|仍|已|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
 )
 _PERIOD = re.compile(rf"{_DAY}|(?<!\d)(?:19|20)\d{{2}}(?=\s*年|\s*至|\s*[-~])|\d+\s*年")
 _TABLE_PERIOD = re.compile(r"^\s*\|?\s*(?:19|20)\d{2}\s*\|")
@@ -294,16 +294,18 @@ def check_close_change(clauses, expected):
     require(bool(directions) and directions.issubset(expected_directions), "published direction differs from the price movement")
 
 
-def check_missing_revenue(clauses, expected, bar_count):
+def check_missing_revenue(clauses, expected, bar_count, symbol):
     require(any(revenue and _REVENUE_GAP.search(clause) for clause, revenue, _ in clauses),
             "report does not disclose the missing revenue")
     start, end = (price for _, price in expected)
+    instrument = re.compile(rf"(?<!\d){re.escape(symbol)}\s*\({re.escape(INSTRUMENT_NAMES[symbol])}\)")
     for clause, revenue, price in clauses:
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
         if revenue or _TABLE_PERIOD.match(clause):
             require(not _REVENUE_MOVEMENT.search(clause), "report asserts a revenue movement with no source")
             text = _PERIOD.sub("", _TABLE_PERIOD.sub("", clause))
+            text = instrument.sub("", text)
             text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
             require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
@@ -382,7 +384,7 @@ def check_report(detail, artifact, receipt, *, missing):
     clauses = list(report_clauses(remainder))
     check_close_change(clauses, expected)
     if missing:
-        check_missing_revenue(clauses, expected, len(receipt["bars"]))
+        check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
 
 
 def worker(root, case, model, fact_model=""):

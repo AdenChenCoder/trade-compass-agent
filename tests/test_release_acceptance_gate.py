@@ -397,6 +397,10 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("## 营收数据\n年报缺失。\n> 时间窗口 2025-01-01 至 2025-01-02，共 2 根日 K。", None),
     ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
     ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
+    ("get_bars 仅返回价量信息，不包含财务营收指标。", None),
+    ("未获取到 002415（海康威视）2024 年及 2025 年全年营收数据。回执不包含财务营收指标。", None),
+    ("回执不包含财务营收指标。全年营收为 002415 元。", "with no source"),
+    ("get_bars 不包含财务营收指标。全年营收仍上涨。", "revenue movement with no source"),
     ("全年营收数据缺失。2024 年与 2025 年均无法比较。收盘价上涨 10%。", None),
 ])
 def test_partial_report_must_disclose_revenue_gap(revenue_note, error):
@@ -431,6 +435,7 @@ def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_
     ("以下收盘价数据严格来源于 get_bars 工具返回结果。\n\n"
      "* 2025-01-01：20.00 元/股\n* 2025-01-02：22.00 元/股", True),
     ("## 收盘价明细（元/股）\n\n2025-01-01：20.00\n2025-01-02：22.00", True),
+    ("**1. 指定日期收盘价**\n* **2025-01-01**：20.00 元/股\n* **2025-01-02**：22.00 元/股", True),
     ("| 日期 (YYYY-MM-DD) | 收盘价 (元/股) |\n| --- | --- |\n| 2025-01-01 | 20 |\n| 2025-01-02 | 22 |", True),
     ("## 日K线数据\n2025-01-01：20.00 元/股\n2025-01-02：22.00 元/股", False),
     ("## 收盘价未取得\n2025-01-01：20.00 元/股\n2025-01-02：22.00 元/股", False),
