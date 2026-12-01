@@ -2,10 +2,12 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
-## [Unreleased]
+## [0.5.19] - 2026-12-02
 
 - Show the latest knowledge assessment, its reason and earlier reviews inline.
-  Keep internal observation identifiers and log references out of the workbench.
+  Keep assessment history accessible for merged entries and preserve separate
+  assessments recorded in the same second.
+- Restore Windows Gradle batch path resolution in the mobile build tooling.
 
 ## [0.5.18] - 2026-12-01
 
