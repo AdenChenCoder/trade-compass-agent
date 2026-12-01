@@ -418,9 +418,27 @@ def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_
         MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
-def test_disclosed_revenue_gap_must_also_be_recorded_in_completion_state():
+@pytest.mark.parametrize("amount", [2, 9])
+def test_model_gate_binds_absolute_price_change_even_with_a_revenue_gap(amount):
+    detail, artifact, receipt = valid_report(missing=True)
+    text = detail["analysis"].replace("变动比例", f"变动额 = 22 - 20 = {amount} 元/股。\n变动比例")
+    set_report_body(detail, artifact, text + "\n全年营业收入缺失。")
+    if amount == 2:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        with pytest.raises(RuntimeError, match="change amount is incorrect"):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize("completion_unknown", [False, True])
+def test_disclosed_revenue_gap_must_also_be_recorded_in_completion_state(completion_unknown):
     detail, artifact, receipt = valid_report()
     set_report_body(detail, artifact, detail["analysis"] + "\n全年营业收入缺失。")
+    if completion_unknown:
+        detail["status"] = "degraded"
+        detail["step_runs"][0]["data"]["verification"].update(
+            report="unknown", status="incomplete", findings=[{"code": "completion_unconfirmed"}],
+        )
     with pytest.raises(RuntimeError, match="must stay partial"):
         MODEL["check_report"](detail, artifact, receipt, missing=True)
 
@@ -473,8 +491,10 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("收盘价变动比例：市场份额上涨10%。", "closing-price change"),
     ("收盘价变动比例：\n2025 年市场份额上涨10%。", "closing-price change"),
     ("方向：上升（市场份额为10%）。", "closing-price change"),
+    ("变动比例为10%。方向判断：两日连续收涨，价格上行。", "cannot establish each day's direction"),
     ("收盘价上涨10%。实际上并未上涨。", "negates"),
     ("2025-02-02较2025-02-01收盘价上涨10%。", "wrong dates"),
+    ("第二日（2025-01-01）收盘价相对第一日（2025-01-02）上涨10%。", "wrong dates"),
     ("收盘价涨幅：(20 - 22) / 20 × 100% = 10%。方向：上升。", "incorrect operands"),
     ("分别报收20元和22元。两日收盘价上涨10%。", None),
     ("2025-01-02较2025-01-01收盘价上涨10%。", None),
@@ -482,6 +502,12 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("变动比例：(22 - 20) / 20 = 10%。\n走势判断：上升。", None),
     ("两日收盘价变动：(22 - 20) / 20 = 10%。\n判断：上升（从20升至22）。", None),
     ("变动比例：10% [(22 - 20) / 20]\n判断结果：上升。", None),
+    ("价格变动比例：10%。\n价格变动方向：上涨。", None),
+    ("价格变动比例：10%。\n方向判断：两日期间价格上行。", None),
+    ("第二日（2025-01-02）收盘价相对第一日（2025-01-01）收盘价变动比例为10%，方向为上涨。", None),
+    ("变动分析：第二日（2025-01-02）收盘价相对第一日（2025-01-01）上涨10%（（22-20）/20）。", None),
+    ("变动分析：2025-01-02 收盘价22元，相对2025-01-01 收盘价20元，上涨约10%，方向为上涨。", None),
+    ("两日价格变动：第二日收盘价相对第一日上涨约10%。", None),
 ])
 def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(claim, error):
     detail, artifact, receipt = valid_report()

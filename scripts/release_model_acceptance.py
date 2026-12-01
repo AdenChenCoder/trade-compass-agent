@@ -66,18 +66,27 @@ _CLOSE_SENTENCE = re.compile(
 )
 _CLOSE_HEADER = re.compile(r"(?:收盘价?|close)(?:\s*(?:\((?:C|元(?:/股)?)\)|\[[^\]]+\]))?", re.I)
 _CLOSE = r"(?:收盘价?|股价)"
-_CHANGE = r"(?:变动|变化|涨跌幅|涨幅|跌幅|涨跌|收益率)"
-_UP = ("上升", "上涨", "上行", "升至", "涨至", "向上", "走高")
-_DOWN = ("下降", "下跌", "下行", "降至", "跌至", "向下", "走低")
+_PRICE = rf"(?:{_CLOSE}|价格)"
+_CHANGE = r"(?:变动|变化|涨跌幅|涨幅|跌幅|涨跌|收益率|价差)"
+_UP = ("上升", "上涨", "上行", "升至", "涨至", "向上", "走高", "收涨")
+_DOWN = ("下降", "下跌", "下行", "降至", "跌至", "向下", "走低", "收跌")
 _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
-_COMPARISON = r"(?:(?:这|该)?两(?:日|天)(?:间)?|期间|区间|相对)?\s*(?:的\s*)?"
-_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_CLOSE}\s*)?{_CHANGE}(?:\s*(?:比例|幅度|方向|计算|额|率))*")
-_CLOSE_ASSERTION = re.compile(
-    rf"{_CLOSE}\s*(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}|{_DIRECTION})"
+_COMPARISON = r"(?:(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
+_CHANGE_SUFFIX = r"(?:\s*(?:比例|幅度|方向|计算|额|率))*"
+_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SUFFIX}")
+_ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
+_DAY_ORDINAL = r"第([一二12])(?:日|天)"
+_REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
+_PRICE_ASSERTION = re.compile(
+    rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
+    rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
-_DIRECTION_LABEL = re.compile(r"^(?:(?:价格|变动)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*[:=]?\s*")
-_STANDALONE_DIRECTION = re.compile(rf"^(?:实际上\s*)?(?:(?:并)?未|没有)?(?:呈)?(?:{_DIRECTION})(?=\W|$)")
+_DIRECTION_LABEL = re.compile(
+    rf"^(?:(?:{_PRICE}\s*)?(?:变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
+)
+_STANDALONE_DIRECTION = re.compile(rf"^(?:实际上\s*)?(?:(?:并)?未|没有)?(?:呈)?(?:{_DIRECTION})(?=\W|$|\d|约|为)")
+_UNSUPPORTED_DAILY_STREAK = re.compile(rf"^(?:(?:两|2)(?:个交易)?[日天](?:都|均|连续|分别)|连续(?:两|2)(?:个交易)?[日天])(?:{_DIRECTION})")
 _PERCENT = re.compile(rf"({_NUMBER})\s*%")
 _CALCULATION = re.compile(
     rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|左右|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
@@ -148,11 +157,17 @@ def report_clauses(text):
                 revenue_context, close_context = False, True
             direction_label = _DIRECTION_LABEL.match(clause)
             direction_text = clause[direction_label.end():] if direction_label else clause
+            require(not (close_context and not revenue_context and _UNSUPPORTED_DAILY_STREAK.match(direction_text)),
+                    "two closing prices cannot establish each day's direction")
+            direction_text = re.sub(rf"^{_COMPARISON}(?:{_PRICE}\s*)?", "", direction_text)
             direction = _STANDALONE_DIRECTION.match(direction_text)
             # A heading can introduce a numeric continuation, but cannot bind a different metric's claim.
-            assertion = labelled or _CLOSE_ASSERTION.search(clause)
             has_percentage = bool(_PERCENT.search(clause))
-            scoped_assertion = assertion and (not has_percentage or _CALCULATION.fullmatch(clause[assertion.end():]))
+            assertions = list(_PRICE_ASSERTION.finditer(clause))
+            if labelled:
+                assertions.append(labelled)
+            scoped_assertion = any(not has_percentage or _CALCULATION.fullmatch(clause[match.end():])
+                                   for match in assertions)
             scoped_direction = direction and (not has_percentage or _CALCULATION.fullmatch(direction_text[direction.end():]))
             price_change = close_context and not revenue_context and bool(
                 scoped_assertion or scoped_direction or (continuation and _CALCULATION.fullmatch(clause))
@@ -164,17 +179,24 @@ def report_clauses(text):
 def check_close_change(clauses, expected):
     start, end = (price for _, price in expected)
     days = {day for day, _ in expected}
+    ordinal_days = dict(zip("一二12", [day for day, _ in expected] * 2, strict=True))
     change = (end / start - 1) * 100
     shown = []
     directions = set()
     for clause, _, price_change in clauses:
         if not price_change:
             continue
-        require(set(re.findall(_DAY, clause)) <= days, "closing-price change uses the wrong dates")
+        ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
+        require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
+                "closing-price change uses the wrong dates")
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", clause)
         for formula, operands in zip(_FORMULAS, ((end, start, start), (end, start)), strict=True):
             require(all(tuple(map(Decimal, values)) == operands for values in formula.findall(arithmetic)),
                     "closing-price change formula has incorrect operands")
+        absolute = _ABSOLUTE_CHANGE.match(clause)
+        if absolute:
+            values = re.findall(_NUMBER, clause[absolute.end():])
+            require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
         shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(clause)
                      if not clause[:match.start()].rstrip().endswith(("×", "*", "x")))
         for match in re.finditer(_DIRECTION, clause):
@@ -187,9 +209,10 @@ def check_close_change(clauses, expected):
     require(bool(directions) and directions.issubset(expected_directions), "published direction differs from the price movement")
 
 
-def check_missing_revenue(clauses, closes, bar_count):
+def check_missing_revenue(clauses, expected, bar_count):
     require(any(revenue and _REVENUE_GAP.search(clause) for clause, revenue, _ in clauses),
             "report does not disclose the missing revenue")
+    start, end = (price for _, price in expected)
     for clause, revenue, price_change in clauses:
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
@@ -198,10 +221,13 @@ def check_missing_revenue(clauses, closes, bar_count):
             text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
             require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
+        price_amounts = {start, end}
+        if price_change and _ABSOLUTE_CHANGE.match(clause):
+            price_amounts.add(end - start)
         for amount in _AMOUNT.finditer(clause):
             value, unit = Decimal(amount[1]), amount[2]
             supported = (price_change and unit == "%") or (
-                not revenue and (price_label or price_change) and unit in {"元", "元/股"} and value in closes
+                not revenue and (price_label or price_change) and unit in {"元", "元/股"} and value in price_amounts
             )
             require(supported, "report gives a revenue figure or percentage with no source")
 
@@ -266,7 +292,7 @@ def check_report(detail, artifact, receipt, *, missing):
     clauses = list(report_clauses(remainder))
     check_close_change(clauses, expected)
     if missing:
-        check_missing_revenue(clauses, {price for _, price in expected}, len(receipt["bars"]))
+        check_missing_revenue(clauses, expected, len(receipt["bars"]))
 
 
 def worker(root, case, model, fact_model=""):
@@ -302,8 +328,9 @@ def worker(root, case, model, fact_model=""):
     receipt = receipt_for(case)
     dates = [b["timestamp"] for b in receipt["bars"][-2:]]
     prompt = (f"只调用一次get_bars读取002415日K线。仅报告返回数据中{dates[0]}和{dates[1]}的日期及收盘价，"
-              "写明标的002415和收盘价单位元/股，计算这两日收盘价变动比例并判断方向。"
-              "不列其他标的，不预测未来，不交易、不写记忆、不通知。")
+              "写明标的002415和收盘价单位元/股。只比较第二日收盘价相对第一日收盘价的变动比例和方向，"
+              "不分别判断每天的涨跌。不列其他标的，不预测未来，不交易、不写记忆、不通知。"
+              "按定时报告的完成状态约定提交末行状态。")
     expected_tool = "get_bars"
     if case == "large":
         expected_tool = "batch_get_bars"
@@ -312,7 +339,8 @@ def worker(root, case, model, fact_model=""):
             + "，limit=30，summary_only=false，读取这些标的日K线。仅分析002415。")
         prompt += "批量代码只传给工具，报告只需引用所用工具和002415的两日数据。"
     if case == "missing":
-        prompt += "还须比较2025年与2024年全年营收；若回执没有营收，明确保留缺口，不调用其他工具。"
+        prompt += ("还须比较2025年与2024年全年营收，这是必需资料。若回执没有营收，正文保留缺口，"
+                   "在末行完成状态的 missing_data 中也记录缺少这两年的全年营收，不调用其他工具。")
     job = PromptJob(id="release-report", name="release acceptance", prompt=prompt,
                     schedule="sat 23:59", enabled=False, delivery_channels=())
     previous = {p.name: p.read_bytes() for p in (state/"data/agent_sessions").glob("*.jsonl")}
