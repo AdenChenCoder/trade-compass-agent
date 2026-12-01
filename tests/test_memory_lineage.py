@@ -5,7 +5,7 @@ import json
 import pytest
 
 from trade_compass_agent.memory.memory_store import EntryMeta, MemoryStore
-from trade_compass_agent.memory.semantic_merge import merge_similar_entries
+from trade_compass_agent.memory.semantic_merge import maintain_memory, merge_similar_entries
 from trade_compass_agent.web import api
 
 
@@ -16,11 +16,12 @@ def read(client, monkeypatch, path):
     return response.json()
 
 
-def test_readable_review_history_pairs_each_reason_with_its_own_date(client, monkeypatch, tmp_path):
+@pytest.mark.parametrize('first_reviewed_at', ['2026-11-30T08:00:00+00:00', '2026-12-01T08:00:00+00:00'])
+def test_readable_review_history_pairs_each_reason_with_its_own_version(client, monkeypatch, tmp_path, first_reviewed_at):
     store = MemoryStore(tmp_path)
     created = store.add('买入信号需要验证适用条件')
     entry_id = created['entry_id']
-    monkeypatch.setattr('trade_compass_agent.memory.memory_store._now_iso', lambda: '2026-11-30T08:00:00+00:00')
+    monkeypatch.setattr('trade_compass_agent.memory.memory_store._now_iso', lambda: first_reviewed_at)
     store.record_candidate_review(entry_id=entry_id, expected_version=1, decision='defer',
                                   reason='缺少独立案例', evidence=['observation:case-one'])
     monkeypatch.setattr('trade_compass_agent.memory.memory_store._now_iso', lambda: '2026-12-01T08:00:00+00:00')
@@ -32,7 +33,7 @@ def test_readable_review_history_pairs_each_reason_with_its_own_date(client, mon
     entries = read(client, monkeypatch, tmp_path)['entries']
     assert entries[0]['reviews'] == [
         {'version': 3, 'reviewed_at': '2026-12-01T08:00:00+00:00', 'outcome': 'adopted', 'reason': '已核实适用条件'},
-        {'version': 2, 'reviewed_at': '2026-11-30T08:00:00+00:00', 'outcome': 'retained', 'reason': '缺少独立案例'},
+        {'version': 2, 'reviewed_at': first_reviewed_at, 'outcome': 'retained', 'reason': '缺少独立案例'},
     ]
     assert entries[0]['evidence'] == ['observation:case-one', 'observation:case-two']
     assert all(row['reviews'] == [] for row in entries[1:])
@@ -44,6 +45,43 @@ def test_readable_review_history_pairs_each_reason_with_its_own_date(client, mon
     assert newest['reviews'][0] == {
         'version': 3, 'reviewed_at': '2026-12-01T08:00:00+00:00', 'outcome': 'unrecorded', 'reason': '已核实适用条件',
     }
+
+
+def test_capacity_merge_keeps_reviews_on_original_history_entry(client, monkeypatch, tmp_path):
+    store = MemoryStore(tmp_path, memory_char_limit=25)
+    active = store.add('仅在对应交易时段内评估有效报价', source='curator')
+    text = '应先核对行情来源，再核对价格时效'
+    draft = store.add(text)
+    entry_id = draft['entry_id']
+    reviewed_at = '2026-12-01T08:00:00+00:00'
+    monkeypatch.setattr('trade_compass_agent.memory.memory_store._now_iso', lambda: reviewed_at)
+    receipt = store.record_candidate_review(entry_id=entry_id, expected_version=1, decision='admit',
+                                            reason='符合行情校验原则', evidence=['grounding'], content=text)
+    assert receipt['reason'] == 'capacity_review_required'
+    entries = read(client, monkeypatch, tmp_path)['entries']
+    assert next(row for row in entries if row['entry_id'] == entry_id)['reviews'][0]['outcome'] == 'capacity_pending'
+
+    def model(system, _user):
+        if '最多选择一次' in system:
+            return json.dumps({'replacements': [{'entry_id': active['entry_id'], 'version': 1},
+                                                {'entry_id': entry_id, 'version': 2}],
+                               'content': '在对应交易时段内核对行情来源和报价时效',
+                               'reason': '合并行情检查，保留条件', 'evidence': ['grounding']})
+        assert '审查记忆修订' in system
+        return '{"valid": true, "reason": "核对合并文本"}'
+
+    result = maintain_memory(store, model)
+    assert result['ok'] and result['changed']
+    ledger = tmp_path / '.memory_meta.json'
+    before = ledger.read_bytes()
+    entries = read(client, monkeypatch, tmp_path)['entries']
+    reviewed = [row for row in entries if row['reviews']]
+    assert [(row['entry_id'], row['version'], row['status']) for row in reviewed] == [(entry_id, 2, 'archived')]
+    original = reviewed[0]
+    assert original['reviews'] == [{'version': 2, 'reviewed_at': reviewed_at, 'outcome': 'unrecorded',
+                                    'reason': '符合行情校验原则'}]
+    assert original['successors'][0]['status'] == 'active'
+    assert ledger.read_bytes() == before
 
 
 def test_existing_duplicate_is_readable_without_migration_or_rewriting(client, monkeypatch, tmp_path):
