@@ -7,8 +7,10 @@ overrides:
   postcss-selector-parser: 6.1.5
   # xcode only uses uuid.v4(); v11 retains its CommonJS API and fixes GHSA-w5hq-g745-h8pq.
   "xcode>uuid": 11.1.1
-  # Keep rimraf's glob API while fixing GHSA-3g3m-2fjr-6pw4 and GHSA-g3hv-75wg-m249.
-  "rimraf>glob": 14.0.2
+  # Keep rimraf's glob API and use the patched release for GHSA-qxr8-q827-836c.
+  "rimraf>glob": 14.0.6
+  # Upgrade the Capacitor CLI subprocess dependency for GHSA-ghv9-86vm-4v8m.
+  "@ionic/utils-subprocess>cross-spawn": 7.1.0
 allowBuilds:
   esbuild: true
   sharp: true

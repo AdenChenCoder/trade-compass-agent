@@ -2,6 +2,20 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [0.5.18] - 2026-12-01
+
+- Keep investment-rule identities and disabled states through edits, upgrades,
+  Agent session continuation and concurrent changes. Show rule files that will
+  be replaced during restore or import, and save a recovery backup before applying.
+- Recover daily jobs within the scheduler's grace period after a brief interruption.
+  Custom scheduled reports retain the original answer and show whether required
+  content remains incomplete even when execution finishes.
+- Clarify manual paper-trade quantities, preserve drafts across account changes,
+  and improve workbench status labels, chart loading and recovery states.
+- Let mobile PWA users reopen a deferred update, with a new prompt when another
+  version becomes available. Preserve the active conversation and draft on update.
+- Update React Router and the mobile build dependencies to patched versions.
+
 ## [0.5.17] - 2026-11-30
 
 - Whitespace-only stream deltas no longer paint a blank assistant bubble or
