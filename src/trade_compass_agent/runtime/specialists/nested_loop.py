@@ -9,6 +9,8 @@ from trade_compass_agent.llm.providers import (
     ChatClient,
     ChatMessage,
     check_execution_active,
+    is_lmstudio_qwen,
+    llm_maintenance_mode,
     llm_response_contract,
     llm_tool_choice,
 )
@@ -16,7 +18,7 @@ from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
 )
-from trade_compass_agent.runtime.exceptions import TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, TurnInterruptedError
 
 
 def run_react_loop(
@@ -83,9 +85,17 @@ def run_react_loop(
                 )
                 # The final call has no tool definitions. Send prior tool
                 # returns as plain evidence so templates cannot resume a tool round.
-                final_messages = [msg for msg in messages if msg.role in {"system", "user"}]
-                with llm_response_contract(max_tokens=8192, precise=True):
-                    completion = client.complete([*final_messages, final_request])
+                final_messages = [msg for msg in messages if msg.role in {"system", "user"}] + [final_request]
+                with llm_response_contract(max_tokens=8192, response_schema=final_schema, precise=True):
+                    try:
+                        completion = client.complete(final_messages)
+                    except LLMIncompleteResponseError:
+                        if not is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", "")):
+                            raise
+                        check_execution_active()
+                        # The structured recovery can only use the receipts already collected.
+                        with llm_maintenance_mode(max_tokens=8192, response_schema=final_schema):
+                            completion = client.complete(final_messages)
             else:
                 with llm_tool_choice("none" if is_last else None):
                     completion = client.complete(messages, tools=tool_schemas)

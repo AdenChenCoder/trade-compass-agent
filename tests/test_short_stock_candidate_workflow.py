@@ -235,31 +235,54 @@ def test_previous_session_and_sample_data_cannot_be_reused_as_fresh(config):
     assert read_short_stock_reviews(config.data_dir, day)["rounds"][0]["discovery_status"] == "unrecorded"
 
 
-def test_l5_finish_has_no_tool_entry_and_retains_original_receipts():
-    from trade_compass_agent.llm.providers import ChatCompletion, ChatMessage, ToolCall, _precise_response
+@pytest.mark.parametrize(("needs_recovery", "recovery_empty"), [(False, False), (True, False), (True, True)])
+def test_l5_finish_has_no_tool_entry_and_retains_original_receipts(needs_recovery, recovery_empty):
+    from trade_compass_agent.llm.providers import (
+        ChatCompletion, ChatMessage, ToolCall, _maintenance_mode, _precise_response, _response_schema,
+    )
+    from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError
     from trade_compass_agent.runtime.specialists.nested_loop import run_react_loop
 
     schema = {"type": "object"}
     calls = []
 
     class Client:
+        name = "lmstudio"
+        model = "qwen3.6-35b-a3b"
+
         def complete(self, messages, *, tools=None):
-            calls.append(tools)
+            calls.append((tools, _maintenance_mode.get()))
             if tools:
                 return ChatCompletion(content="", tool_calls=[ToolCall("bars", "batch_get_bars", "{}")])
             assert _precise_response.get()
+            assert _response_schema.get() == schema
             assert all(msg.role != "tool" for msg in messages)
             raw = json.loads(messages[-1].content.split("\n", 1)[1])
             assert raw == [{"tool": "batch_get_bars", "result": '{"source":"frozen"}'}]
+            if needs_recovery and not _maintenance_mode.get():
+                raise LLMIncompleteResponseError("模型达到输出上限，仅产生思考，未返回最终答案")
+            if recovery_empty:
+                raise LLMIncompleteResponseError("模型未返回最终答案或工具调用")
             return ChatCompletion(content='{"signals":[]}')
 
     tools = [{"type": "function", "function": {"name": "batch_get_bars"}}]
+    lookups = []
+
+    def execute(name, _args):
+        lookups.append(name)
+        return '{"source":"frozen"}'
+
     result = run_react_loop(client=Client(), messages=[ChatMessage(role="user", content="复核候选")],
-                            tool_schemas=tools, execute_tool=lambda *_: '{"source":"frozen"}',
+                            tool_schemas=tools, execute_tool=execute,
                             max_rounds=2, final_schema=schema)
-    assert calls == [tools, None]
-    assert json.loads(result) == {"signals": []}
-    assert not _precise_response.get()
+    assert calls == [(tools, False), (None, False)] + ([(None, True)] if needs_recovery else [])
+    assert lookups == ["batch_get_bars"]
+    if recovery_empty:
+        assert "error" in json.loads(result)
+    else:
+        assert json.loads(result) == {"signals": []}
+    assert not _precise_response.get() and not _maintenance_mode.get()
+    assert _response_schema.get() is None
 
 
 @pytest.mark.parametrize(("age", "outcome"), [(0, "executed"), (5, "rejected")])
