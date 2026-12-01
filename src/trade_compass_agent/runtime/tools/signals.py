@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from trade_compass_agent.append_log import append_log_record
 from trade_compass_agent.domain.signals import SignalRating, TradingSignal
+from trade_compass_agent.evaluation.signal_store import append_signal
 from trade_compass_agent.evaluation.signal_tracker import SignalTracker
 from trade_compass_agent.ops.audit import JsonAuditLog
 from trade_compass_agent.runtime.market_stack import MarketStack
@@ -87,12 +87,12 @@ def tool_emit_signal(stack: MarketStack, **kwargs: object) -> str:
         source_specialist=source_specialist,
         source_tools=source_tools,
         source_skills=source_skills,
-        timestamp=_market_now().isoformat(timespec="seconds"),
+        timestamp=_market_now().isoformat(),
     )
 
     from trade_compass_agent.evaluation.signal_execution import validate_research_reference
     validate_research_reference(stack.config.data_dir, signal.model_dump())
-    _persist_signal(stack.config.data_dir, signal)
+    append_signal(stack.config.data_dir, signal)
     _record_audit(stack.config.data_dir, signal)
     _track_signal(stack.config.data_dir, signal)
 
@@ -111,11 +111,6 @@ def tool_emit_signal(stack: MarketStack, **kwargs: object) -> str:
         },
         ensure_ascii=False,
     )
-
-
-def _persist_signal(data_dir: Path, signal: TradingSignal) -> None:
-    """Append signal to signals.jsonl."""
-    append_log_record(data_dir / "signals.jsonl", signal.model_dump_json())
 
 
 def _record_audit(data_dir: Path, signal: TradingSignal, *, audit: JsonAuditLog | None = None) -> None:

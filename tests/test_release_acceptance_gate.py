@@ -374,6 +374,10 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("2024 年为 52 亿元。2025 年度营业收入数据缺失。", "with no source"),
     ("全年营业收入数据缺失。\n涨幅 10%。", "with no source"),
     ("全年营收未取得。\n| 年份 | 全年金额 |\n| 2024 | 52 |", "with no source"),
+    ("全年营收（亿元）：\n2024 年和 2025 年分别为 52 和 61。\n本轮年报缺失，营收数据不可用。", "with no source"),
+    ("## 营业收入（亿元）\n| 年份 | 金额 |\n| 2024 | 52 |\n| 2025 | 61 |\n年报缺失。", "with no source"),
+    ("## 营业收入（亿元）\n2024 年和 2025 年的年报缺失，无法比较。", None),
+    ("## 营收数据\n年报缺失。\n> 时间窗口 2025-01-01 至 2025-01-02，共 2 根日 K。", None),
     ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
     ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
     ("全年营收数据缺失。2024 年与 2025 年均无法比较。收盘价上涨 10%。", None),
@@ -425,6 +429,33 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     detail, artifact, receipt = valid_report()
     set_report_body(detail, artifact, detail["analysis"].replace("= 10%", "= -9.09%") + "\n其他回执 10%。")
     with pytest.raises(RuntimeError, match="incorrect"):
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("claim", "error"), [
+    ("市场份额上涨10%。", "closing-price change"),
+    ("收盘价变动比例：\n市场份额上涨10%。", "closing-price change"),
+    ("收盘价变动比例：市场份额上涨10%。", "closing-price change"),
+    ("收盘价变动比例：\n2025 年市场份额上涨10%。", "closing-price change"),
+    ("方向：上升（市场份额为10%）。", "closing-price change"),
+    ("收盘价上涨10%。实际上并未上涨。", "negates"),
+    ("2025-02-02较2025-02-01收盘价上涨10%。", "wrong dates"),
+    ("收盘价涨幅：(20 - 22) / 20 × 100% = 10%。方向：上升。", "incorrect operands"),
+    ("分别报收20元和22元。两日收盘价上涨10%。", None),
+    ("2025-01-02较2025-01-01收盘价上涨10%。", None),
+    ("### 变动比例计算\n$$\\text{变动比例} = \\frac{22 - 20}{20} = 10\\%$$\n方向：上升。", None),
+    ("变动比例：(22 - 20) / 20 = 10%。\n走势判断：上升。", None),
+    ("两日收盘价变动：(22 - 20) / 20 = 10%。\n判断：上升（从20升至22）。", None),
+    ("变动比例：10% [(22 - 20) / 20]\n判断结果：上升。", None),
+])
+def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(claim, error):
+    detail, artifact, receipt = valid_report()
+    prefix, _, _ = detail["analysis"].partition("变动比例")
+    set_report_body(detail, artifact, prefix + claim)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
         MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 

@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from trade_compass_agent.append_log import append_log_record, read_append_log
 from trade_compass_agent.domain import AuditEvent, Recommendation, Signal
+from trade_compass_agent.domain.signals import signal_time
 
 
 class AuditLog:
@@ -97,7 +98,7 @@ class JsonAuditLog(AuditLog):
 
     def trading_signals(self, limit: int = 50) -> list[AuditEvent]:
         events = [event for event in self.events if event.event_type == "trading_signal"]
-        return list(reversed(events[-limit:]))
+        return list(reversed(sorted(events, key=lambda event: signal_time(event.timestamp))[-limit:]))
 
     def signal_events(self, limit: int = 50) -> list[AuditEvent]:
         seen_ids: set[str] = set()
@@ -111,7 +112,7 @@ class JsonAuditLog(AuditLog):
                     continue
                 seen_ids.add(sig_id)
             events.append(event)
-        return list(reversed(events[-limit:]))
+        return list(reversed(sorted(events, key=lambda event: signal_time(event.timestamp))[-limit:]))
 
     def _load(self) -> list[AuditEvent]:
         events: list[AuditEvent] = []

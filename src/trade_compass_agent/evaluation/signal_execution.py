@@ -2,9 +2,10 @@
 
 from pathlib import Path
 
-from trade_compass_agent.append_log import read_append_log, repair_append_log_tail
+from trade_compass_agent.append_log import repair_append_log_tail
 from trade_compass_agent.concurrency import file_transaction
 from trade_compass_agent.evaluation.research import ResearchStore
+from trade_compass_agent.evaluation.signal_store import append_signal, load_signals
 from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
 
@@ -31,7 +32,7 @@ def resolve_signal_reference(data_dir: Path, signal_id: str | None, symbol: str,
     if not signal_id:
         return {}
     records = [
-        record for record in read_append_log(data_dir / "signals.jsonl")
+        record for record in load_signals(data_dir)
         if record.get("signal_id") == signal_id
     ]
     if len(records) != 1:
@@ -113,9 +114,9 @@ def _recover_execution_signals(data_dir, trades, tracker) -> None:
 
     from trade_compass_agent.domain.signals import TradingSignal
     from trade_compass_agent.ops.audit import JsonAuditLog
-    from trade_compass_agent.runtime.tools.signals import _persist_signal, _record_audit
+    from trade_compass_agent.runtime.tools.signals import _record_audit
 
-    signal_ids = {row.get("signal_id") for row in read_append_log(data_dir / "signals.jsonl")}
+    signal_ids = {row.get("signal_id") for row in load_signals(data_dir)}
     audit = JsonAuditLog(data_dir / "audit.jsonl")
     audited = {event.payload.get("signal_id") for event in audit.events if event.event_type == "trading_signal"}
     tracked = {record.signal_id for record in tracker._load_all()}
@@ -123,7 +124,7 @@ def _recover_execution_signals(data_dir, trades, tracker) -> None:
         signal = TradingSignal.model_validate(snapshot)
         signal_id = signal.signal_id
         if signal_id not in signal_ids:
-            _persist_signal(data_dir, signal)
+            append_signal(data_dir, signal)
             signal_ids.add(signal_id)
         if signal_id not in audited:
             _record_audit(data_dir, signal, audit=audit)

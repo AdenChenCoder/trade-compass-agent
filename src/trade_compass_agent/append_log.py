@@ -40,13 +40,26 @@ def repair_append_log_tail(path: Path) -> None:
             log.write(b"\n")
 
 
-def read_append_log(path: Path) -> list[dict]:
+def read_append_log(path: Path, *, skip_invalid: bool = False) -> list[dict]:
     with file_transaction(path.with_suffix(".append.lock")):
         repair_append_log_tail(path)
         if not path.exists():
             return []
-        with path.open(encoding="utf-8") as log:
-            return [json.loads(line) for line in log if line.strip()]
+        records = []
+        with path.open("rb") as log:
+            for line in log:
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                    if not isinstance(record, dict):
+                        raise ValueError("JSONL record must be an object")
+                except ValueError:
+                    if not skip_invalid:
+                        raise
+                else:
+                    records.append(record)
+        return records
 
 
 def append_log_record(path: Path, serialized: str) -> None:

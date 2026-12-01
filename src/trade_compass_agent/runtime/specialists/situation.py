@@ -15,6 +15,7 @@ import json
 import logging
 from typing import Any
 
+from trade_compass_agent.evaluation.signal_store import recent_signals
 from trade_compass_agent.runtime.market_stack import MarketStack
 from trade_compass_agent.runtime.tools.market import tool_get_market_pulse
 from trade_compass_agent.runtime.tools.portfolio import tool_analyze_portfolio
@@ -101,15 +102,4 @@ def _format_recent_signals(signals: list[dict[str, Any]]) -> str:
 
 
 def _load_recent_signals(stack: MarketStack) -> list[dict[str, Any]]:
-    """Load recent signals from signals.jsonl."""
-    path = stack.config.data_dir / "signals.jsonl"
-    if not path.exists():
-        return []
-    signals: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines()[-10:]:
-        if line.strip():
-            try:
-                signals.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return signals
+    return recent_signals(stack.config.data_dir)[-10:]

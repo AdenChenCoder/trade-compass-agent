@@ -8,7 +8,7 @@ Defines the structured signal contract shared by screening and evaluation:
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 from uuid import uuid4
@@ -16,6 +16,23 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 from trade_compass_agent.domain.models import AccountKind
+
+_MARKET_ZONE = ZoneInfo("Asia/Shanghai")
+_UNDATED = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def signal_time(value: str | datetime | None) -> datetime:
+    """Compare ISO timestamps on one clock, including legacy Shanghai local times."""
+    try:
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=_MARKET_ZONE)
+            return value.astimezone(timezone.utc)
+    except (OverflowError, ValueError):
+        pass
+    return _UNDATED
 
 
 class SignalRating(str, Enum):
@@ -89,7 +106,7 @@ class TradingSignal(BaseModel):
         description="Skills that influenced this signal (for performance attribution).",
     )
     timestamp: str = Field(
-        default_factory=lambda: datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds"),
+        default_factory=lambda: datetime.now(_MARKET_ZONE).isoformat(),
         description="ISO timestamp of signal creation.",
     )
 

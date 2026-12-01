@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from trade_compass_agent.evaluation.signal_store import append_signal, latest_signals_by_symbol
 from trade_compass_agent.ops.agent_session import run_agent_step
 from trade_compass_agent.ops.job_definition import StepContext, StepOutput
 from trade_compass_agent.runtime.tools.artifact_tracking import update_artifact_tracking
@@ -439,12 +440,9 @@ async def run_l5_screener(ctx: StepContext) -> StepOutput:
         from trade_compass_agent.runtime.tools.signals import _record_audit
 
         tracker = SignalTracker(ctx.config.data_dir)
-        signals_path = ctx.config.data_dir / "signals.jsonl"
-        signals_path.parent.mkdir(parents=True, exist_ok=True)
 
         for signal in signals:
-            with signals_path.open("a", encoding="utf-8") as f:
-                f.write(signal.model_dump_json() + "\n")
+            append_signal(ctx.config.data_dir, signal)
             _record_audit(ctx.config.data_dir, signal)
             tracker.track_signal(signal.model_dump(mode="json"))
 
@@ -1769,18 +1767,7 @@ def _reflection_section(ctx: StepContext) -> str:
 
 
 def _load_signal_map(config) -> dict:
-    path = config.data_dir / "signals.jsonl"
-    if not path.exists():
-        return {}
-    result = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            try:
-                sig = json.loads(line)
-                result[sig["symbol"]] = sig
-            except (json.JSONDecodeError, KeyError):
-                continue
-    return result
+    return latest_signals_by_symbol(config.data_dir)
 
 
 def _exit_alerts_for_position(position, signal_map: dict) -> list[str]:

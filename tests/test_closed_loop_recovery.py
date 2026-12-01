@@ -654,6 +654,83 @@ def test_audit_recovery_preserves_complete_records_and_leaves_interior_corruptio
     assert not (tmp_path / "recovery").exists()
 
 
+def test_l5_after_interrupted_buy_preserves_newer_stop_through_postmarket_recovery(tmp_path, monkeypatch):
+    from datetime import timezone
+
+    from trade_compass_agent.domain import signals as signal_domain
+    from trade_compass_agent.runtime.specialists.situation import _load_recent_signals
+
+    now = datetime(2026, 11, 26, 13, 36, 0, 100_000)
+
+    class ScreenerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # Shanghai 13:36:00.200 is later than the naive Shanghai buy despite its lower UTC hour.
+            instant = cls(2026, 11, 26, 5, 36, 0, 200_000, tzinfo=timezone.utc)
+            return instant if tz else instant.replace(tzinfo=None)
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    monkeypatch.setattr(portfolio_tools, "_market_now", lambda: now)
+    AccountStore(config.data_dir / "accounts.json").update("short_stock", capital=50_000)
+    AutonomousTradingStore(config.data_dir).set_enabled(True)
+    stack = SimpleNamespace(config=config, provider=SimpleNamespace(get_bars=lambda *a, **k: [
+        Bar(symbol="002042", timestamp=now, open=10, high=10, low=10, close=10, volume=50_000),
+    ]))
+    registry = ToolRegistry(stack, memory_actor="scheduler")
+    registry.execute("load_skill", {"name": "autonomous-paper-trading"})
+    fragment = b'{"reasoning":"\xe4'
+    open_file = Path.open
+
+    def tear_signal(path, mode="r", *args, **kwargs):
+        if path.name == "signals.jsonl" and mode == "a":
+            with open_file(path, "ab") as stream:
+                stream.write(fragment)
+            raise OSError("interrupted after partial signal append")
+        return open_file(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "open", tear_signal)
+        receipt = json.loads(registry.execute("place_paper_trade", {
+            "symbol": "002042", "side": "buy", "quantity": 200, "reason": "买入",
+        }))
+    assert receipt["status"] == "executed"
+
+    monkeypatch.setattr("trade_compass_agent.runtime.specialists.run.run_specialist", lambda *a, **k: json.dumps(
+        {"signals": [{"symbol": "002042", "rating": "hold", "confidence": 0.7, "stop_loss": 9.8}]},
+    ))
+    with monkeypatch.context() as mp:
+        mp.setattr(signal_domain, "datetime", ScreenerClock)
+        screener = asyncio.run(builtin_operations.run_l5_screener(StepContext(
+            config=config, date=now.date(), upstream={
+                "screening": StepOutput(message="筛选", data={"candidates": [{"symbol": "002042"}]}),
+            },
+        )))
+    assert screener.data["signals_emitted"] == 1
+    new_signal = screener.data["signals"][0]["signal_id"]
+    (backup,) = (config.data_dir / "recovery").glob("signals.jsonl.partial-*")
+    assert backup.read_bytes() == fragment
+
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    portfolio.record(PaperTrade(symbol="002042", account=AccountKind.SHORT_STOCK, side="sell", quantity=100,
+                                price=9.7, timestamp=now + timedelta(days=1), reason="部分平仓", trade_id="price-update"))
+    monkeypatch.setattr(builtin_operations, "_load_portfolio_mtm", lambda _: (portfolio, portfolio.positions()))
+    exits = StepContext(config=config, date=now.date(), upstream={"mark_to_market": StepOutput(
+        message="估值", data={"positions": [{"symbol": "002042", "quantity": 100, "market_value": 970}]},
+    )})
+    for _ in range(2):
+        tool = json.loads(portfolio_tools.tool_check_exit_signals(stack))
+        job = asyncio.run(builtin_operations.check_exit_signals(exits))
+        assert tool["positions_with_alerts"] == len(job.data["alerts"]) == 1
+        assert "9.8" in tool["alerts"][0]["exit_reasons"][0] and "9.8" in job.data["alerts"][0]
+        assert asyncio.run(builtin_operations.update_signal_tracker(exits)).data["active_count"] == 1
+
+    events = JsonAuditLog(config.data_dir / "audit.jsonl").trading_signals(limit=1)
+    assert events[0].payload["signal_id"] == new_signal
+    assert [item["signal_id"] for item in _load_recent_signals(stack)] == [receipt["signal_id"], new_signal]
+    (tracked,) = SignalTracker(config.data_dir).get_active()
+    assert tracked.entry_trade_ids == [receipt["trade_id"]] and tracked.resolved_quantity == 100
+
+
 def test_historical_reconcile_after_expiry_and_interrupted_apply(tmp_path, monkeypatch, capsys):
     from trade_compass_agent import cli
 
