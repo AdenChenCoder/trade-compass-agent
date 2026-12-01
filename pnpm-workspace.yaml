@@ -7,7 +7,7 @@ overrides:
   postcss-selector-parser: 6.1.5
   # xcode only uses uuid.v4(); v11 retains its CommonJS API and fixes GHSA-w5hq-g745-h8pq.
   "xcode>uuid": 11.1.1
-  # Keep rimraf on the patched glob 14 line, including the fix for GHSA-qxr8-q827-836c.
+  # Keep rimraf's glob API and use the patched release for GHSA-qxr8-q827-836c.
   "rimraf>glob": 14.0.6
   # In addition to GHSA-ghv9-86vm-4v8m, 7.1.2 restores PATH-resolved Gradle batch paths on Windows.
   "@ionic/utils-subprocess>cross-spawn": 7.1.2
