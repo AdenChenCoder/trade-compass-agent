@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import time
 import threading
@@ -36,6 +36,76 @@ def mocked_loaded_window(monkeypatch):
 def _sse(*choices):
     return "".join("data: " + json.dumps({"id": "test", "model": "qwen3.5-35b-a3b", "choices": [choice]})
                    + "\n\n" for choice in choices) + "data: [DONE]\n\n"
+
+
+@pytest.mark.parametrize(("plan", "expected"), [
+    ({"call": {"name": "get_bars", "arguments_json": '{"symbol":"002415","timeframe":"1d"}'}}, "get_bars"),
+    ({"call": None}, None),
+    ({"call": {"name": "place_paper_trade", "arguments_json": '{"symbol":"002415"}'}}, None),
+    ({"call": {"name": "get_bars", "arguments_json": '{"timeframe":"1d"}'}}, None),
+    ({"call": {"name": "get_bars", "arguments_json": '{"symbol":"002415","unrecognized":5}'}}, None),
+])
+def test_scheduled_report_planner_only_proposes_approved_reads(plan, expected):
+    from trade_compass_agent.llm.providers import ChatCompletion, _maintenance_mode, _response_output_limit
+    from trade_compass_agent.runtime.loop import _plan_report_read
+    from trade_compass_agent.runtime.tools.registry import BASE_TOOL_SCHEMAS
+
+    def complete(messages, *, tools, is_cancelled):
+        assert tools is None and _maintenance_mode.get() and _response_output_limit.get() == 768
+        names = {row["name"] for row in json.loads(messages[1].content)["available_reads"]}
+        assert names == {"get_bars"}
+        return ChatCompletion(content=json.dumps(plan))
+
+    schemas = [item for item in BASE_TOOL_SCHEMAS
+               if item["function"]["name"] in {"get_bars", "place_paper_trade"}]
+    result = _plan_report_read(SimpleNamespace(stream_complete=complete), "查002415收盘价", schemas, None)
+    assert (result.tool_calls[0].name if result else None) == expected
+    assert _plan_report_read(
+        SimpleNamespace(), "查002415收盘价", schemas, None, existing_reads={"get_bars"},
+    ) is None
+    assert not _maintenance_mode.get()
+
+
+@pytest.mark.parametrize("journal", [False, True])
+def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, monkeypatch, journal):
+    from trade_compass_agent.llm.providers import ChatCompletion, _maintenance_mode
+    from trade_compass_agent.ops.agent_session import ScheduledAgentSession
+    from trade_compass_agent.runtime import loop
+    from trade_compass_agent.runtime.session import SessionStore
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
+    calls = []
+    receipt = json.dumps({"symbol": "002415", "bars": [{"timestamp": "2026-11-26", "close": 10}]})
+    tool = "analyze_portfolio" if journal else "get_bars"
+
+    def complete(messages, **kwargs):
+        calls.append(_maintenance_mode.get())
+        if not journal and len(calls) == 1:
+            assert not kwargs.get("tools")
+            return ChatCompletion(content='{"call":{"name":"get_bars","arguments_json":"{\\"symbol\\":\\"002415\\"}"}}')
+        assert messages[-1].role == "tool" and messages[-1].content == receipt
+        return ChatCompletion(content="行情已查询。",
+                              reasoning_content="private final reasoning")
+
+    def execute(_, name, args):
+        assert name == tool and json.loads(args) == ({} if journal else {"symbol": "002415"})
+        return receipt
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
+        name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *a, **kw: None)
+    monkeypatch.setattr(ToolRegistry, "execute", execute)
+    step = ScheduledAgentSession(config, job_id="postmarket" if journal else "prompt-test",
+                                 step_id="agent_daily_journal-test" if journal else None,
+                                 tool_whitelist={tool}, initial_evidence=[("task_run_ledger", "{}")])
+    assert "行情已查询" in step.run("查询002415的收盘价")
+    history = SessionStore(config.data_dir / "agent_sessions").load(step.session_id)
+    assert [row.content for row in history.messages if row.role == "tool"] == [receipt]
+    assert calls == ([False] if journal else [True, False])
 
 
 @pytest.mark.parametrize("model", ["qwen3.5-35b-a3b", "qwen3.6-35b-a3b", "qwen3.8-27b"])

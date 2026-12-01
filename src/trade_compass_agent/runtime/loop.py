@@ -14,7 +14,8 @@ from trade_compass_agent.runtime.activity_events import (
     build_tool_start_payload,
 )
 from trade_compass_agent.llm.providers import (
-    ChatMessage, LLMExecutionCancelled, create_chat_client, is_lmstudio_qwen, llm_tool_choice,
+    ChatCompletion, ChatMessage, LLMExecutionCancelled, ToolCall, create_chat_client,
+    check_execution_active, is_lmstudio_qwen, llm_maintenance_mode, llm_request_deadline, llm_tool_choice,
 )
 from trade_compass_agent.llm.usage import llm_usage_context
 from trade_compass_agent.runtime.bootstrap import build_stable_system_prompt
@@ -53,6 +54,58 @@ _PARALLEL_TOOL_TIMEOUT_SECONDS = 15.0
 _BATCH_TOOL_TIMEOUT_SECONDS = 60.0
 _SEARCH_TOOL_TIMEOUT_SECONDS = 40.0
 TOOL_ROUND_LIMIT_MESSAGE = "已达到分析轮次上限，基于已获取数据总结如下：请查看上方工具输出。"
+
+_REPORT_READ_TOOLS = {"get_bars", "batch_get_bars", "analyze_portfolio"}
+
+
+def _plan_report_read(client, task, tool_schemas, is_cancelled, *, existing_reads=()) -> ChatCompletion | None:
+    """Route one explicit read without asking the model to draft before it has evidence."""
+    if any(marker in task for marker in ("<|im_start|>", "<|im_end|>")):
+        return None
+    reads = {}
+    for schema in tool_schemas:
+        function = schema.get("function", {})
+        if function.get("name") in _REPORT_READ_TOOLS and function["name"] not in existing_reads:
+            reads[function["name"]] = function
+    if not reads:
+        return None
+    schema = {
+        "type": "object", "additionalProperties": False, "required": ["call"],
+        "properties": {"call": {"anyOf": [{"type": "null"}, {
+            "type": "object", "additionalProperties": False, "required": ["name", "arguments_json"],
+            "properties": {"name": {"type": "string", "enum": list(reads)}, "arguments_json": {"type": "string"}},
+        }]}},
+    }
+    messages = [
+        ChatMessage(role="system", content=(
+            "只选择下一步唯一明确的只读取证调用，不写报告，不提前分析结果。"
+            "如果任务明确只使用给定依据、需要先推理才能选择，或无法确定必需参数，返回 {\"call\":null}。"
+            "若用户要求下单、写入或执行其他变更，使用原流程，返回 {\"call\":null}。"
+            "若任务明确指定工具、参数或数据窗口，逐项遵守，arguments_json 是工具参数的 JSON 对象字符串。"
+            "多个代码须按工具参数约定传入，勿遗漏。"
+        )),
+        ChatMessage(role="user", content=json.dumps(
+            {"task": task, "available_reads": list(reads.values())}, ensure_ascii=False,
+        )),
+    ]
+    try:
+        with llm_request_deadline(time.monotonic() + 30), llm_maintenance_mode(max_tokens=768, response_schema=schema):
+            result = client.stream_complete(messages, tools=None, is_cancelled=is_cancelled)
+        call = json.loads(result.content or "")["call"]
+        if call is None or call["name"] not in reads:
+            return None
+        arguments = json.loads(call["arguments_json"])
+        parameters = reads[call["name"]].get("parameters", {})
+        if (not isinstance(arguments, dict) or not set(parameters.get("required", ())) <= arguments.keys()
+                or not arguments.keys() <= parameters.get("properties", {}).keys()):
+            return None
+        return ChatCompletion(content=None, tool_calls=[
+            ToolCall(id=uuid4().hex, name=call["name"], arguments=json.dumps(arguments, ensure_ascii=False)),
+        ])
+    except (KeyError, ValueError, TypeError, AgentTurnError, TimeoutError, LLMExecutionCancelled):
+        # A malformed plan never reaches the registry. The ordinary agent can still choose its next step.
+        check_execution_active()
+        return None
 
 _DSML_BLOCK_RE = re.compile(
     r"<[｜|]{2}DSML[｜|]{2}tool_calls>.*?</[｜|]{2}DSML[｜|]{2}tool_calls>",
@@ -230,6 +283,8 @@ class AgentLoop:
     initial_portfolio: dict | None = None
     verify_report_grounding: bool = False
     capture_task_report_completion: bool = False
+    plan_scheduled_report_reads: bool = False
+    prefetch_journal_portfolio: bool = False
     initial_evidence: list[tuple[str, str]] = field(default_factory=list)
     initial_findings: list[dict] = field(default_factory=list)
     report_run_id: str = ""
@@ -874,13 +929,32 @@ class AgentLoop:
                         self._emit("delta", {"text": chunk})
 
                 try:
-                    with llm_tool_choice("none" if is_last_round else None):
-                        completion = client.stream_complete(
-                            messages,
-                            tools=tool_schemas,
-                            on_delta=_on_delta,
-                            is_cancelled=is_cancelled,
-                        )
+                    completion = None
+                    if (_round == 0 and not is_last_round and not attachments
+                            and (self.prefetch_journal_portfolio or self.plan_scheduled_report_reads)
+                            and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))):
+                        existing_reads = {name for name, _ in self.initial_evidence}
+                        if (self.prefetch_journal_portfolio and "analyze_portfolio" not in existing_reads
+                                and any(schema.get("function", {}).get("name") == "analyze_portfolio"
+                                        for schema in self._tools.schemas)):
+                            # The daily journal has a known, authorized input. Send its real receipt through the usual tool flow.
+                            completion = ChatCompletion(content=None, tool_calls=[
+                                ToolCall(id=uuid4().hex, name="analyze_portfolio", arguments="{}"),
+                            ])
+                        elif self.plan_scheduled_report_reads:
+                            completion = _plan_report_read(
+                                client, report_task or message, self._tools.schemas, is_cancelled,
+                                existing_reads=existing_reads,
+                            )
+                    if completion is None:
+                        _check_cancelled()
+                        with llm_tool_choice("none" if is_last_round else None):
+                            completion = client.stream_complete(
+                                messages,
+                                tools=tool_schemas,
+                                on_delta=_on_delta,
+                                is_cancelled=is_cancelled,
+                            )
                 except LLMIncompleteResponseError:
                     final_text = ""
                     break

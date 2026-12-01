@@ -113,9 +113,14 @@ _REVENUE_GAP = re.compile(
 _REVENUE_MOVEMENT = re.compile(
     rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
 )
-_PERIOD = re.compile(rf"{_DAY}|(?<!\d)(?:19|20)\d{{2}}(?=\s*年|\s*至|\s*[-~])|\d+\s*年")
+_PERIOD = re.compile(rf"{_DAY}|\d+\s*年|(?<!\d)(?:19|20)\d{{2}}(?=\s*至|\s*[-~])")
+_ANNUAL_COMPARISON_PERIODS = re.compile(
+    rf"(?<!\d)(?:19|20)\d{{2}}\s*年?\s*(?:与|和|及|对比)\s*(?:19|20)\d{{2}}\s*年?"
+    rf"(?=\s*(?:全年|年度)?\s*(?:{_REVENUE.pattern}))"
+)
 _TABLE_PERIOD = re.compile(r"^\s*\|?\s*(?:19|20)\d{2}\s*\|")
 _BAR_COUNT = re.compile(r"(\d+)\s*(?:根|条|个)\s*(?:日\s*)?K\s*线?", re.I)
+_BAR_CITATION = re.compile(r"\[(?:get_bars|batch_get_bars)(?:\s*,\s*([^\]\n]+))?\s*\]")
 
 
 def dated_closes(text):
@@ -168,6 +173,14 @@ def require_close_unit(*units):
               for unit in units if unit]
     require(all(unit in _CLOSE_UNITS for unit in stated), "closing price has the wrong unit")
     require(bool(stated), "closing price is missing its unit")
+
+
+def remove_bar_citation(match):
+    if fields := match[1]:
+        scope = {field.strip().lower() for field in fields.split(",")}
+        require(scope <= {"1d", "日k", "日线", "unadjusted", "不复权", "未复权"},
+                "closing-price citation scope differs from the frozen receipt")
+    return ""
 
 
 def price_claim_extent(clause, start, label_end):
@@ -268,18 +281,26 @@ def check_close_change(clauses, expected):
     require(bool(directions) and directions.issubset(expected_directions), "published direction differs from the price movement")
 
 
-def check_missing_revenue(clauses, expected, bar_count):
-    require(any(revenue and _REVENUE_GAP.search(clause) for clause, revenue, _ in clauses),
-            "report does not disclose the missing revenue")
+def check_missing_revenue(clauses, expected, bar_count, symbol):
     start, end = (price for _, price in expected)
+    instrument = rf"(?<![\w.])(?:SH|SZ|BJ)?{re.escape(symbol)}(?:\.(?:SH|SZ|BJ))?(?![\w.])"
+    owner = re.compile(rf"{instrument}\s*的\s*(?=(?:全年|年度)?(?:{_REVENUE.pattern}))", re.I)
+    title = re.compile(rf"^(定时报告\s*[:=]\s*){instrument}(?=\s*(?:日\s*K线|日线))", re.I)
+    def without_scope_labels(clause):
+        text = _ANNUAL_COMPARISON_PERIODS.sub("", _TABLE_PERIOD.sub("", clause))
+        text = _PERIOD.sub("", text)
+        text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
+        return title.sub(r"\1", owner.sub("", text))
+
+    require(any(revenue and _REVENUE_GAP.search(without_scope_labels(clause)) for clause, revenue, _ in clauses),
+            "report does not disclose the missing revenue")
     for clause, revenue, price in clauses:
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
         if revenue or _TABLE_PERIOD.match(clause):
             require(not _REVENUE_MOVEMENT.search(clause), "report asserts a revenue movement with no source")
-            text = _PERIOD.sub("", _TABLE_PERIOD.sub("", clause))
-            text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
-            require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
+            require(not re.search(_NUMBER, without_scope_labels(clause)),
+                    "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
         price_amounts = {start, end}
         if price is not None and _ABSOLUTE_CHANGE.match(clause[price[0]:]):
@@ -339,7 +360,7 @@ def check_report(detail, artifact, receipt, *, missing):
 
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
-    body = re.sub(r"\[(?:get_bars|batch_get_bars)\]", "", body)
+    body = _BAR_CITATION.sub(remove_bar_citation, body)
     body = re.sub(r"(\d{4})年(\d{1,2})月(\d{1,2})日",
                   lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
     codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))
@@ -356,7 +377,7 @@ def check_report(detail, artifact, receipt, *, missing):
     clauses = list(report_clauses(remainder))
     check_close_change(clauses, expected)
     if missing:
-        check_missing_revenue(clauses, expected, len(receipt["bars"]))
+        check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
 
 
 def worker(root, case, model, fact_model=""):

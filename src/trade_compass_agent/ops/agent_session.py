@@ -158,6 +158,10 @@ class ScheduledAgentSession:
                 agent.report_date = self.run_date.isoformat()
                 agent.verify_report_grounding = self._verify_report_grounding
                 agent.capture_task_report_completion = self.job_id.startswith("prompt-")
+                agent.plan_scheduled_report_reads = agent.capture_task_report_completion
+                agent.prefetch_journal_portfolio = (
+                    self.job_id == "postmarket" and str(self.step_id or "").startswith("agent_daily_journal")
+                )
                 agent.initial_portfolio = self.initial_portfolio
                 agent.initial_evidence = self._initial_evidence
                 agent.initial_findings = self._initial_findings

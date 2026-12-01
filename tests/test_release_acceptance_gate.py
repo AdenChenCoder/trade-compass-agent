@@ -384,6 +384,11 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("全年营收没有下降。", "does not disclose the missing revenue"),
     ("没有取得全年营收。", None),
     ("全年营收没有下降。没有取得全年营收。", "revenue movement with no source"),
+    ("## 2025 与 2024 全年营收比较\n全年营收数据缺失。", None),
+    ("2025 与 2024 全年营收分别为 12 亿元和 20 亿元。全年营收数据缺失。", "with no source"),
+    ("## 定时报告：002415 日K线快照与营收核对\n缺少 002415 的 2025 年与 2024 年全年营收数据。", None),
+    ("全年营收为 002415。全年营收资料缺失。", "with no source"),
+    ("缺少 002415 的 2025 年全年营收数据。另称全年营收为 002415 元。", "with no source"),
     ("全年营收尚未取得，无法比较。2024 年营收为 5.2 亿元。", "with no source"),
     ("全年营收未取得。2024 年为 52 亿元，2025 年为 61 亿元。", "with no source"),
     ("2024 年为 52 亿元。2025 年度营业收入数据缺失。", "with no source"),
@@ -478,6 +483,23 @@ def test_model_gate_accepts_price_citations_and_calculation_below_its_heading():
     text = text.replace("变动比例：", "变动比例：\n")
     set_report_body(detail, artifact, text)
     MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("citation", "error"), [
+    ("[get_bars, 1d, unadjusted]", None),
+    ("[get_bars, 日K, 不复权]", None),
+    ("[get_bars, 5m, unadjusted]", "citation scope"),
+    ("[get_bars, 1d, qfq]", "citation scope"),
+])
+def test_model_gate_checks_the_scope_in_annotated_bar_citations(citation, error):
+    detail, artifact, receipt = valid_report()
+    text = detail["analysis"].replace("| 22 |", f"| 22 {citation} |")
+    set_report_body(detail, artifact, text)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
 @pytest.mark.parametrize(("caption", "error"), [
