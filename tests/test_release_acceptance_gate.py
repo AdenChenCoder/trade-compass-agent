@@ -590,6 +590,8 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("第二日相对第一日变动方向：上涨。\n变动比例：10%。", None),
     ("第二日相对第一日变动比例与方向：+10%（上升）。", None),
     ("第二日相对第一日变动比例与方向：毛利率上涨10%。", "closing-price change"),
+    ("第二日相对变动比例：+10%。\n变动方向：上涨。", None),
+    ("第二日相对第三日变动比例：+10%。\n变动方向：上涨。", "closing-price change"),
     ("第一日相对第二日变动：上涨10%。", "closing-price change"),
     ("第二日（2025-01-02）收盘价相对第一日（2025-01-01）收盘价变动比例为10%，方向为上涨。", None),
     ("变动分析：第二日（2025-01-02）收盘价相对第一日（2025-01-01）上涨10%（（22-20）/20）。", None),
@@ -618,6 +620,25 @@ def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(cl
             MODEL["check_report"](detail, artifact, receipt, missing=False)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("close", "movement", "accepted"), [
+    (22, "上涨", True), (92, "上涨", False), (22, "下跌", False),
+])
+def test_report_summary_table_keeps_figures_bound_to_their_measure(close, movement, accepted):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"] + (
+        "\n## 全年营收\n本轮未返回全年营收。"
+        "\n## 交付核对\n| 要求 | 状态 |\n| --- | --- |"
+        f"\n| 报告两日收盘价 | ✅ 20 元/股、{close} 元/股 |"
+        f"\n| 比较第二日相对第一日变动比例和方向 | ✅ +10%，{movement} |"
+    )
+    set_report_body(detail, artifact, body)
+    if accepted:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        with pytest.raises(RuntimeError, match="no source|direction differs"):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
 def test_semantic_fixture_names_never_silently_replace_existing_scope_cases():

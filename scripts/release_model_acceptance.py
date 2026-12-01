@@ -86,7 +86,7 @@ _UP = ("上升", "上涨", "上行", "升至", "涨至", "向上", "走高", "�
 _DOWN = ("下降", "下跌", "下行", "降至", "跌至", "向下", "走低", "收跌")
 _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
-_ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)\s*"
+_ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)|相对)\s*"
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
 _CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|额|率)"
 _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
@@ -226,7 +226,15 @@ def report_clauses(text):
                 close_context = False
                 revenue_context = revenue_heading is not None
             continuation = False
-        for part in re.split(r"[。!?！？;；,、]+", line):
+        parts = re.split(r"[。!?！？;；,、]+", line)
+        if line.strip().startswith("|"):
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) == 2:
+                label = re.sub(r"^(?:报告|比较)\s*", "", cells[0])
+                if re.search(_CLOSE, label) or _CHANGE_LABEL.match(label):
+                    value = re.sub(r"^[\s✅☑]+", "", cells[1])
+                    parts = [f"{label}: {value.translate(str.maketrans({',': ' ', '、': ' '}))}"]
+        for part in parts:
             clause = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", "", part).strip()
             clause = re.sub(r"\\text\{([^{}]+)\}", r"\1", clause).strip(" $")
             clause = _FORMULA_LABEL.sub("", clause)
