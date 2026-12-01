@@ -8,9 +8,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from trade_compass_agent.config import AppConfig
+
+if TYPE_CHECKING:
+    from trade_compass_agent.runtime.tools.short_stock_review import ShortStockReview
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +83,8 @@ class StepContext:
     # Runtime-owned reads. This field is never decoded from tool arguments.
     report_evidence: list[tuple[str, str]] = field(default_factory=list)
     report_findings: list[dict] = field(default_factory=list)
+    short_stock_review: ShortStockReview | None = None
+    report_appendix: str = ""
 
 
 # ---------------------------------------------------------------------------

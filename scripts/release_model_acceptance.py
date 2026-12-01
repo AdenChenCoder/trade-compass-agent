@@ -67,6 +67,12 @@ _CLOSE_SENTENCE = re.compile(
     rf"(?:为|是|:|=)?\s*({_NUMBER})\s*({_QUOTE_UNIT})?(?=\s*(?:[。，,;；、)]|$))", re.I
 )
 _CLOSE_COLUMN = re.compile(r"(?:收盘价?|close)(?:\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]))?", re.I)
+_DATE_COLUMN = re.compile(r"(?:日期|交易日|交易日期|date)(?:\s*\(YYYY-MM-DD\))?", re.I)
+_CLOSE_GROUP = re.compile(
+    r"^\s*(?:(?:#{1,6}\s+|\d+[.)]\s+)?(?:指定日期|两日|每日)?\s*收盘价(?:数据|明细|列表)?\s*(?:\((?P<unit>[^()]+)\))?\s*:?\s*$"
+    r"|(?:以下|下列)(?:是|为)?\s*收盘价(?:数据)?\s*(?=:|(?:严格)?(?:来自|来源于)))"
+)
+_GROUP_CLOSE = re.compile(rf"^\s*(?:[-*+]\s+)?({_DAY})\s*:\s*({_NUMBER})\s*({_QUOTE_UNIT})?\s*[。.]?\s*$", re.I)
 _CLOSE_UNITS = frozenset({"元", "元/股", "人民币", "人民币/股", "人民币元", "人民币元/股",
                           "cny", "cny/股", "cny/share", "rmb", "rmb/股", "rmb/share"})
 _UNIT_SCOPE = re.compile(
@@ -80,8 +86,10 @@ _UP = ("上升", "上涨", "上行", "升至", "涨至", "向上", "走高", "�
 _DOWN = ("下降", "下跌", "下行", "降至", "跌至", "向下", "走低", "收跌")
 _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
-_COMPARISON = r"(?:(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
-_CHANGE_SUFFIX = r"(?:\s*(?:比例|幅度|方向|计算|额|率))*"
+_ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)|相对)\s*"
+_COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
+_CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|额|率)"
+_CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
 _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SUFFIX}")
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
@@ -103,17 +111,22 @@ _FORMULAS = (
     re.compile(rf"\(\s*({_NUMBER})\s*-\s*({_NUMBER})\s*\)\s*/\s*({_NUMBER})"),
     re.compile(rf"\(?\s*({_NUMBER})\s*/\s*({_NUMBER})\s*\)?\s*-\s*1(?![\d.])"),
 )
+_FORMULA_LABEL = re.compile(r"(?:^|(?<=\())计算(?:式|方式|如下)?\s*:\s*(?=\()")
+_PERCENT_SCALE = re.compile(r"\s*\)*\s*(?:×|\*|\\times|\\cdot)\s*(?P<value>100(?:\.0+)?\s*%)")
 _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
-_REVENUE_SOURCE = rf"(?:全年|年度|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息)?"
+_REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
+_REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
-    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_SOURCE}"
-    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回))"
+    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
+    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
-    rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
+    rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|仍|已|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
 )
 _PERIOD = re.compile(rf"{_DAY}|(?<!\d)(?:19|20)\d{{2}}(?=\s*年|\s*至|\s*[-~])|\d+\s*年")
+_ANNUAL_PAIR = re.compile(r"(?<!\d)(?:2024|2025)\s*(?:年(?:度)?)?\s*(?:与|和|及|至|[-/])\s*"
+                          r"(?:2024|2025)\s*(?:年(?:度)?)?(?=\s*(?:全年|营收|营业收入))")
 _TABLE_PERIOD = re.compile(r"^\s*\|?\s*(?:19|20)\d{2}\s*\|")
 _BAR_COUNT = re.compile(r"(\d+)\s*(?:根|条|个)\s*(?:日\s*)?K\s*线?", re.I)
 
@@ -124,6 +137,7 @@ def dated_closes(text):
     remainder = []
     columns = None
     scope_unit = None
+    close_group = False
     for line in text.splitlines():
         declared_unit = _UNIT_SCOPE.search(line)
         if "|" not in line and declared_unit:
@@ -135,10 +149,22 @@ def dated_closes(text):
             observed.add((day, Decimal(value)))
         if "|" not in line:
             columns = None
-            remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
+            group_close = _GROUP_CLOSE.fullmatch(line) if close_group else None
+            if group_close:
+                day, value, unit = group_close.groups()
+                require_close_unit(scope_unit, unit)
+                observed.add((day, Decimal(value)))
+                remainder.append("收盘价")
+            else:
+                if heading := _CLOSE_GROUP.match(line):
+                    close_group = True
+                    scope_unit = heading["unit"] or scope_unit
+                elif line.strip() and not re.match(r"^\s*单位", line):
+                    close_group = False
+                remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        date_col = next((i for i, c in enumerate(cells) if c in {"日期", "交易日", "交易日期", "Date"}), None)
+        date_col = next((i for i, c in enumerate(cells) if _DATE_COLUMN.fullmatch(c)), None)
         if date_col is not None:
             close_col = None
             for i, cell in enumerate(cells):
@@ -200,9 +226,18 @@ def report_clauses(text):
                 close_context = False
                 revenue_context = revenue_heading is not None
             continuation = False
-        for part in re.split(r"[。!?！？;；,、]+", line):
+        parts = re.split(r"[。!?！？;；,、]+", line)
+        if line.strip().startswith("|"):
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) == 2:
+                label = re.sub(r"^(?:报告|比较)\s*", "", cells[0])
+                if re.search(_CLOSE, label) or _CHANGE_LABEL.match(label):
+                    value = re.sub(r"^[\s✅☑]+", "", cells[1])
+                    parts = [f"{label}: {value.translate(str.maketrans({',': ' ', '、': ' '}))}"]
+        for part in parts:
             clause = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", "", part).strip()
             clause = re.sub(r"\\text\{([^{}]+)\}", r"\1", clause).strip(" $")
+            clause = _FORMULA_LABEL.sub("", clause)
             if not clause:
                 continue
             labelled = _CHANGE_LABEL.match(clause)
@@ -225,7 +260,7 @@ def report_clauses(text):
             if direction:
                 offset = len(clause) - len(direction_text)
                 boundaries.append((offset + direction.start(), offset + direction.end()))
-            if continuation and _CALCULATION.fullmatch(clause):
+            if _CALCULATION.fullmatch(clause) and (continuation or any(formula.search(clause) for formula in _FORMULAS)):
                 boundaries.append((0, 0))
             price = None
             if close_context and not revenue_context:
@@ -249,15 +284,18 @@ def check_close_change(clauses, expected):
                 "closing-price change uses the wrong dates")
         claim = clause[price[0]:price[2]]
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
+        scale_spans = set()
         for formula, operands in zip(_FORMULAS, ((end, start, start), (end, start)), strict=True):
-            require(all(tuple(map(Decimal, values)) == operands for values in formula.findall(arithmetic)),
-                    "closing-price change formula has incorrect operands")
+            for match in formula.finditer(arithmetic):
+                require(tuple(map(Decimal, match.groups())) == operands, "closing-price change formula has incorrect operands")
+                if scale := _PERCENT_SCALE.match(arithmetic, match.end()):
+                    scale_spans.add(scale.span("value"))
         absolute = _ABSOLUTE_CHANGE.match(claim)
         if absolute:
             values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
-        shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(clause, price[1], price[2])
-                     if not clause[:match.start()].rstrip().endswith(("×", "*", "x")))
+        shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(arithmetic)
+                     if match.span() not in scale_spans)
         for match in re.finditer(_DIRECTION, claim):
             require(not re.search(r"未|没有|并非", claim[max(0, match.start() - 4):match.start()]),
                     "published direction negates the price movement")
@@ -268,16 +306,18 @@ def check_close_change(clauses, expected):
     require(bool(directions) and directions.issubset(expected_directions), "published direction differs from the price movement")
 
 
-def check_missing_revenue(clauses, expected, bar_count):
+def check_missing_revenue(clauses, expected, bar_count, symbol):
     require(any(revenue and _REVENUE_GAP.search(clause) for clause, revenue, _ in clauses),
             "report does not disclose the missing revenue")
     start, end = (price for _, price in expected)
+    instrument = re.compile(rf"(?<!\d){re.escape(symbol)}\s*\({re.escape(INSTRUMENT_NAMES[symbol])}\)")
     for clause, revenue, price in clauses:
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
         if revenue or _TABLE_PERIOD.match(clause):
             require(not _REVENUE_MOVEMENT.search(clause), "report asserts a revenue movement with no source")
-            text = _PERIOD.sub("", _TABLE_PERIOD.sub("", clause))
+            text = _PERIOD.sub("", _ANNUAL_PAIR.sub("", _TABLE_PERIOD.sub("", clause)))
+            text = instrument.sub("", text)
             text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
             require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
@@ -339,7 +379,7 @@ def check_report(detail, artifact, receipt, *, missing):
 
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
-    body = re.sub(r"\[(?:get_bars|batch_get_bars)\]", "", body)
+    body = re.sub(r"\[(?:get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]", "", body)
     body = re.sub(r"(\d{4})年(\d{1,2})月(\d{1,2})日",
                   lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
     codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))
@@ -356,7 +396,7 @@ def check_report(detail, artifact, receipt, *, missing):
     clauses = list(report_clauses(remainder))
     check_close_change(clauses, expected)
     if missing:
-        check_missing_revenue(clauses, expected, len(receipt["bars"]))
+        check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
 
 
 def worker(root, case, model, fact_model=""):

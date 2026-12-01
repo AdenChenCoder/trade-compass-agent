@@ -12,7 +12,18 @@
     "signals": {
       "type": "array",
       "items": {
-        "type": "object"
+        "type": "object",
+        "required": ["symbol", "rating", "confidence", "reasoning"],
+        "properties": {
+          "symbol": {"type": "string", "pattern": "^[0-9]{6}$"},
+          "rating": {"enum": ["strong_buy", "buy", "hold", "sell", "strong_sell"]},
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+          "entry_price": {"type": ["number", "null"]},
+          "stop_loss": {"type": ["number", "null"]},
+          "target_price": {"type": ["number", "null"]},
+          "risk_reward_ratio": {"type": ["number", "null"]},
+          "reasoning": {"type": "string", "minLength": 1}
+        }
       }
     },
     "warnings": {

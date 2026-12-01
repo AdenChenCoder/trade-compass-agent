@@ -200,6 +200,10 @@ class JobExecutor:
             }
             if analysis:
                 data["analysis"] = analysis
+            if isinstance(payload := output.get("data"), dict):
+                for key in ("short_stock_candidates", "short_stock_review", "short_stock_daily_review"):
+                    if isinstance(payload.get(key), dict):
+                        data[key] = payload[key]
             self.run_store.complete_step(
                 step_rec,
                 output=f"workflow {job.workflow_id} completed",

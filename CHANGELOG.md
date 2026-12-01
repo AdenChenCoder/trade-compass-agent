@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [0.5.20] - 2026-12-02
+
+- Restore short-stock candidate coverage from the morning screen through
+  intraday evaluation and the end-of-day review. Keep complete ratings with
+  zero buy signals distinct from missing assessments or market evidence.
+- Recover signal tracking and its decision history after interrupted paper
+  fills. Retain pending portfolio reviews when market evidence is unavailable.
+- Label reported prices and units in scheduled reports and preserve explicit
+  gaps when required inputs or conclusions are missing.
+
 ## [0.5.19] - 2026-12-02
 
 - Show the latest knowledge assessment, its reason and earlier reviews inline.
