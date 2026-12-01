@@ -9,8 +9,8 @@ overrides:
   "xcode>uuid": 11.1.1
   # Keep rimraf's glob API and use the patched release for GHSA-qxr8-q827-836c.
   "rimraf>glob": 14.0.6
-  # Upgrade the Capacitor CLI subprocess dependency for GHSA-ghv9-86vm-4v8m.
-  "@ionic/utils-subprocess>cross-spawn": 7.1.0
+  # In addition to GHSA-ghv9-86vm-4v8m, 7.1.2 restores PATH-resolved Gradle batch paths on Windows.
+  "@ionic/utils-subprocess>cross-spawn": 7.1.2
 allowBuilds:
   esbuild: true
   sharp: true
