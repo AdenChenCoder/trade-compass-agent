@@ -1,5 +1,6 @@
 """Explicit signal references and ledger-derived, account-aware outcomes."""
 
+import logging
 from pathlib import Path
 
 from trade_compass_agent.append_log import repair_append_log_tail
@@ -7,6 +8,8 @@ from trade_compass_agent.concurrency import file_transaction
 from trade_compass_agent.evaluation.research import ResearchStore
 from trade_compass_agent.evaluation.signal_store import append_signal, load_signals
 from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
+
+logger = logging.getLogger(__name__)
 
 
 def validate_research_reference(data_dir: Path, data: dict) -> dict:
@@ -116,19 +119,28 @@ def _recover_execution_signals(data_dir, trades, tracker) -> None:
     from trade_compass_agent.ops.audit import JsonAuditLog
     from trade_compass_agent.runtime.tools.signals import _record_audit
 
-    signal_ids = {row.get("signal_id") for row in load_signals(data_dir)}
-    audit = JsonAuditLog(data_dir / "audit.jsonl")
-    audited = {event.payload.get("signal_id") for event in audit.events if event.event_type == "trading_signal"}
     tracked = {record.signal_id for record in tracker._load_all()}
-    for snapshot in snapshots:
-        signal = TradingSignal.model_validate(snapshot)
-        signal_id = signal.signal_id
-        if signal_id not in signal_ids:
-            append_signal(data_dir, signal)
-            signal_ids.add(signal_id)
-        if signal_id not in audited:
-            _record_audit(data_dir, signal, audit=audit)
-            audited.add(signal_id)
+    signals = {signal.signal_id: signal for signal in map(TradingSignal.model_validate, snapshots)}
+    for signal_id, signal in signals.items():
         if signal_id not in tracked:
-            tracker.track_signal(snapshot)
-            tracked.add(signal_id)
+            tracker.track_signal(signal.model_dump(mode="json"))
+
+    # The ledger and its tracking projection can settle even when a secondary log is damaged.
+    try:
+        signal_ids = {row["signal_id"] for row in load_signals(data_dir, skip_invalid=True)
+                      if isinstance(row.get("signal_id"), str)}
+        for signal_id, signal in signals.items():
+            if signal_id not in signal_ids:
+                append_signal(data_dir, signal)
+    except OSError as exc:
+        logger.warning("Committed signal log recovery unavailable (%s)", type(exc).__name__)
+
+    try:
+        audit = JsonAuditLog(data_dir / "audit.jsonl", skip_invalid=True)
+        audited = {event.payload["signal_id"] for event in audit.events
+                   if event.event_type == "trading_signal" and isinstance(event.payload.get("signal_id"), str)}
+        for signal_id, signal in signals.items():
+            if signal_id not in audited:
+                _record_audit(data_dir, signal, audit=audit)
+    except OSError as exc:
+        logger.warning("Committed signal audit recovery unavailable (%s)", type(exc).__name__)

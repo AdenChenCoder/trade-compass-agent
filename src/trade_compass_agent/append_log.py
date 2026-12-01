@@ -1,10 +1,13 @@
 """Repair interrupted writes to append-only JSONL logs."""
 
 import json
+import logging
 from pathlib import Path
 import tempfile
 
 from trade_compass_agent.concurrency import file_transaction
+
+logger = logging.getLogger(__name__)
 
 
 def repair_append_log_tail(path: Path) -> None:
@@ -47,7 +50,7 @@ def read_append_log(path: Path, *, skip_invalid: bool = False) -> list[dict]:
             return []
         records = []
         with path.open("rb") as log:
-            for line in log:
+            for line_number, line in enumerate(log, 1):
                 if not line.strip():
                     continue
                 try:
@@ -57,6 +60,7 @@ def read_append_log(path: Path, *, skip_invalid: bool = False) -> list[dict]:
                 except ValueError:
                     if not skip_invalid:
                         raise
+                    logger.warning("Invalid record retained in %s at line %d", path.name, line_number)
                 else:
                     records.append(record)
         return records

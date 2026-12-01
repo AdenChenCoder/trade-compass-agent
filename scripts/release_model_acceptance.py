@@ -23,6 +23,7 @@ from unicodedata import normalize
 
 CASES = ("first", "continued", "large", "missing")
 LARGE_SYMBOLS = ("000001", "000002", "000003", "000004", "000005", "000006", "000007", "000008", "000009", "002415")
+INSTRUMENT_NAMES = {"002415": "海康威视"}
 
 
 def require(condition, message):
@@ -64,7 +65,8 @@ _CLOSE_SENTENCE = re.compile(
     rf"({_DAY})\s*(?:日\s*)?(?:的\s*)?:?\s*(?:收盘价?|收于|报收)\s*"
     rf"(?:为|是|:|=)?\s*({_NUMBER})\s*(?:元(?:/股)?)?(?=\s*(?:[。，,;；、)]|$))"
 )
-_CLOSE_HEADER = re.compile(r"(?:收盘价?|close)(?:\s*(?:\((?:C|元(?:/股)?)\)|\[[^\]]+\]))?", re.I)
+_CLOSE_COLUMN = re.compile(r"(?:收盘价?|close)(?:\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]))?", re.I)
+_CLOSE_UNITS = frozenset({"c", "元", "元/股", "人民币元", "人民币元/股", "cny", "cny/股", "cny/share"})
 _CLOSE = r"(?:收盘价?|股价)"
 _PRICE = rf"(?:{_CLOSE}|价格)"
 _CHANGE = r"(?:变动|变化|涨跌幅|涨幅|跌幅|涨跌|收益率|价差)"
@@ -89,7 +91,7 @@ _STANDALONE_DIRECTION = re.compile(rf"^(?:实际上\s*)?(?:(?:并)?未|没有)?(
 _UNSUPPORTED_DAILY_STREAK = re.compile(rf"^(?:(?:两|2)(?:个交易)?[日天](?:都|均|连续|分别)|连续(?:两|2)(?:个交易)?[日天])(?:{_DIRECTION})")
 _PERCENT = re.compile(rf"({_NUMBER})\s*%")
 _CALCULATION = re.compile(
-    rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|左右|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
+    rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|即|左右|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
 )
 _FORMULAS = (
     re.compile(rf"\(\s*({_NUMBER})\s*-\s*({_NUMBER})\s*\)\s*/\s*({_NUMBER})"),
@@ -118,7 +120,15 @@ def dated_closes(text):
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         date_col = next((i for i, c in enumerate(cells) if c in {"日期", "交易日", "交易日期", "Date"}), None)
         if date_col is not None:
-            close_col = next((i for i, cell in enumerate(cells) if _CLOSE_HEADER.fullmatch(cell)), None)
+            close_col = None
+            for i, cell in enumerate(cells):
+                label = _CLOSE_COLUMN.fullmatch(cell)
+                if label:
+                    unit = label[1] if label[1] is not None else label[2]
+                    require(unit is None or re.sub(r"\s+", "", unit).lower() in _CLOSE_UNITS,
+                            "closing-price column has the wrong unit")
+                    if close_col is None:
+                        close_col = i
             columns = None if close_col is None else (date_col, close_col)
         elif columns is not None and max(columns) < len(cells):
             day, close = (cells[i] for i in columns)
@@ -132,17 +142,23 @@ def dated_closes(text):
 
 
 def report_clauses(text):
-    """Bind a short continuation to the preceding visible metric or heading."""
+    """Track heading scopes and return the boundaries of each price claim."""
     revenue_context = False
+    revenue_heading = None
     close_context = False
     continuation = False
     for line in text.splitlines():
-        heading = re.match(r"^\s*#{1,6}\s+", line)
+        heading = re.match(r"^\s*(#{1,6})\s+", line)
         if heading:
             line = line[heading.end():]
+            level = len(heading[1])
+            if revenue_heading is not None and level <= revenue_heading:
+                revenue_heading = None
+            if _REVENUE.search(line) and revenue_heading is None:
+                revenue_heading = level
             if not (_CHANGE_LABEL.match(line) or _DIRECTION_LABEL.match(line)):
                 close_context = False
-                revenue_context = False
+                revenue_context = revenue_heading is not None
             continuation = False
         for part in re.split(r"[。!?！？;；,、]+", line):
             clause = re.sub(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)", "", part).strip()
@@ -162,18 +178,22 @@ def report_clauses(text):
             direction_text = re.sub(rf"^{_COMPARISON}(?:{_PRICE}\s*)?", "", direction_text)
             direction = _STANDALONE_DIRECTION.match(direction_text)
             # A heading can introduce a numeric continuation, but cannot bind a different metric's claim.
-            has_percentage = bool(_PERCENT.search(clause))
             assertions = list(_PRICE_ASSERTION.finditer(clause))
             if labelled:
                 assertions.append(labelled)
-            scoped_assertion = any(not has_percentage or _CALCULATION.fullmatch(clause[match.end():])
-                                   for match in assertions)
-            scoped_direction = direction and (not has_percentage or _CALCULATION.fullmatch(direction_text[direction.end():]))
-            price_change = close_context and not revenue_context and bool(
-                scoped_assertion or scoped_direction or (continuation and _CALCULATION.fullmatch(clause))
-            )
-            yield clause, revenue_context, price_change
-            continuation = price_change and not _PERCENT.search(clause)
+            boundaries = [match.span() for match in assertions]
+            if direction:
+                offset = len(clause) - len(direction_text)
+                boundaries.append((offset + direction.start(), offset + direction.end()))
+            if continuation and _CALCULATION.fullmatch(clause):
+                boundaries.append((0, 0))
+            price = None
+            if close_context and not revenue_context:
+                price = min((span for span in boundaries
+                             if not _PERCENT.search(clause, span[1]) or _CALCULATION.fullmatch(clause[span[1]:])),
+                            default=None)
+            yield clause, revenue_context, price
+            continuation = price is not None and not _PERCENT.search(clause, price[1])
 
 
 def check_close_change(clauses, expected):
@@ -183,24 +203,25 @@ def check_close_change(clauses, expected):
     change = (end / start - 1) * 100
     shown = []
     directions = set()
-    for clause, _, price_change in clauses:
-        if not price_change:
+    for clause, _, price in clauses:
+        if price is None:
             continue
         ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
         require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
                 "closing-price change uses the wrong dates")
-        arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", clause)
+        claim = clause[price[0]:]
+        arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
         for formula, operands in zip(_FORMULAS, ((end, start, start), (end, start)), strict=True):
             require(all(tuple(map(Decimal, values)) == operands for values in formula.findall(arithmetic)),
                     "closing-price change formula has incorrect operands")
-        absolute = _ABSOLUTE_CHANGE.match(clause)
+        absolute = _ABSOLUTE_CHANGE.match(claim)
         if absolute:
-            values = re.findall(_NUMBER, clause[absolute.end():])
+            values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
-        shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(clause)
+        shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(clause, price[1])
                      if not clause[:match.start()].rstrip().endswith(("×", "*", "x")))
-        for match in re.finditer(_DIRECTION, clause):
-            require(not re.search(r"未|没有|并非", clause[max(0, match.start() - 4):match.start()]),
+        for match in re.finditer(_DIRECTION, claim):
+            require(not re.search(r"未|没有|并非", claim[max(0, match.start() - 4):match.start()]),
                     "published direction negates the price movement")
             directions.add(match[0])
     require(bool(shown) and all(abs(value - change) <= Decimal("0.005") for value in shown),
@@ -213,21 +234,21 @@ def check_missing_revenue(clauses, expected, bar_count):
     require(any(revenue and _REVENUE_GAP.search(clause) for clause, revenue, _ in clauses),
             "report does not disclose the missing revenue")
     start, end = (price for _, price in expected)
-    for clause, revenue, price_change in clauses:
+    for clause, revenue, price in clauses:
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
-        if revenue:
+        if revenue or _TABLE_PERIOD.match(clause):
             text = _PERIOD.sub("", _TABLE_PERIOD.sub("", clause))
             text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
             require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
         price_amounts = {start, end}
-        if price_change and _ABSOLUTE_CHANGE.match(clause):
+        if price is not None and _ABSOLUTE_CHANGE.match(clause[price[0]:]):
             price_amounts.add(end - start)
         for amount in _AMOUNT.finditer(clause):
             value, unit = Decimal(amount[1]), amount[2]
-            supported = (price_change and unit == "%") or (
-                not revenue and (price_label or price_change) and unit in {"元", "元/股"} and value in price_amounts
+            supported = (price is not None and amount.start() >= price[1] and unit == "%") or (
+                not revenue and (price_label or price is not None) and unit in {"元", "元/股"} and value in price_amounts
             )
             require(supported, "report gives a revenue figure or percentage with no source")
 
@@ -284,8 +305,12 @@ def check_report(detail, artifact, receipt, *, missing):
                   lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
     codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))
     require(codes <= {symbol}, "published observation belongs to another instrument")
-    if expected_tool == "batch_get_bars":
-        require(symbol in codes, "published batch observation needs the requested instrument")
+    require(symbol in codes, "published observation needs the requested instrument")
+    names = re.findall(rf"(?<!\d){re.escape(symbol)}\s*\(([\u4e00-\u9fff]{{2,16}})\)", body)
+    names += re.findall(r"(?:证券简称|股票名称|公司名称|公司简称)\s*:\s*([\u4e00-\u9fff]+)", body)
+    names += re.findall(rf"(?:^|\n)\s*(?:#+\s*)?([\u4e00-\u9fff]{{2,16}})\s*\({re.escape(symbol)}\)", body)
+    require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
+            "published observation names another instrument")
     observed, remainder = dated_closes(body)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 

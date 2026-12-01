@@ -330,7 +330,8 @@ def test_model_gate_accepts_date_label_before_each_close():
 
 @pytest.mark.parametrize(("old", "new", "error"), [
     ("收盘价 |", "最高价 |", "wrong metric"),
-    ("收盘价 |", "收盘价（万元） |", "wrong metric"),
+    ("收盘价 |", "收盘价（万元） |", "wrong unit"),
+    ("收盘价 |", "收盘价 [美元/股] |", "wrong unit"),
     ("| 22 |", "| 20 |", "wrong metric"),
     ("| 2025-01-02 |", "| 2024-01-02 |", "wrong metric"),
     ("| 22 |", "| 22 美元 |", "wrong metric"),
@@ -338,6 +339,9 @@ def test_model_gate_accepts_date_label_before_each_close():
     ("= 10%", "= 10", "absent from the body"),
     ("上升", "下降", "direction"),
     ("002415", "000001.SZ", "another instrument"),
+    ("002415", "贵州茅台", "needs the requested instrument"),
+    ("002415", "002415（贵州茅台）", "names another instrument"),
+    ("002415", "贵州茅台（002415）", "names another instrument"),
 ])
 def test_model_complete_label_cannot_override_business_oracle(old, new, error):
     detail, artifact, receipt = valid_report()
@@ -384,6 +388,8 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("全年营收未取得。\n| 年份 | 全年金额 |\n| 2024 | 52 |", "with no source"),
     ("全年营收（亿元）：\n2024 年和 2025 年分别为 52 和 61。\n本轮年报缺失，营收数据不可用。", "with no source"),
     ("## 营业收入（亿元）\n| 年份 | 金额 |\n| 2024 | 52 |\n| 2025 | 61 |\n年报缺失。", "with no source"),
+    ("## 全年营收\n年报缺失。\n### 两年对照（单位：亿元）\n| 年份 | 金额 |\n| 2024 | 52 |\n| 2025 | 61 |", "with no source"),
+    ("## 全年营收\n年报缺失。\n### 两年对照\n| 年份 | 金额 |\n| 2024 | 未取得 |\n| 2025 | 未取得 |", None),
     ("## 营业收入（亿元）\n2024 年和 2025 年的年报缺失，无法比较。", None),
     ("## 营收数据\n年报缺失。\n> 时间窗口 2025-01-01 至 2025-01-02，共 2 根日 K。", None),
     ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
@@ -414,7 +420,7 @@ def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_
         "2025-01-01收盘价20元。2025-01-02收盘价22元。",
         "| 日期 | 收盘价（元） |\n| --- | --- |\n| 2025-01-01 | 20 元 |\n| 2025-01-02 | 22 元 |",
     ):
-        set_report_body(detail, artifact, f"全年营业收入暂不可用。\n{prices}\n变动比例：\n10%。方向上升。")
+        set_report_body(detail, artifact, f"002415（海康威视）\n全年营业收入暂不可用。\n{prices}\n变动比例：\n10%。方向上升。")
         MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
@@ -487,6 +493,8 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
 
 @pytest.mark.parametrize(("claim", "error"), [
     ("市场份额上涨10%。", "closing-price change"),
+    ("毛利率增长 10% 且收盘价上涨至 22。", "closing-price change"),
+    ("即使毛利率增幅是 99% 也只核实收盘价上涨 10%。", None),
     ("收盘价变动比例：\n市场份额上涨10%。", "closing-price change"),
     ("收盘价变动比例：市场份额上涨10%。", "closing-price change"),
     ("收盘价变动比例：\n2025 年市场份额上涨10%。", "closing-price change"),
@@ -508,6 +516,7 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("变动分析：第二日（2025-01-02）收盘价相对第一日（2025-01-01）上涨10%（（22-20）/20）。", None),
     ("变动分析：2025-01-02 收盘价22元，相对2025-01-01 收盘价20元，上涨约10%，方向为上涨。", None),
     ("两日价格变动：第二日收盘价相对第一日上涨约10%。", None),
+    ("2025-01-02 相对 2025-01-01 收盘价变动比例为10%（即 (22-20)/20）。变动方向：上涨。", None),
 ])
 def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(claim, error):
     detail, artifact, receipt = valid_report()

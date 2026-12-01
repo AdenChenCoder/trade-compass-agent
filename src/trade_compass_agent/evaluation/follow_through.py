@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from trade_compass_agent.data import MarketDataProvider
 from trade_compass_agent.domain import AuditEvent, Bar, EvaluationMetric, SignalFollowThrough
 from trade_compass_agent.evaluation.metrics import MetricsEngine
+from trade_compass_agent.ops.audit import select_signal_audit_events
 
 
 NEUTRAL_SIGNAL_ACTIONS = frozenset({"hold", "observe", "neutral", "wait_pullback", "观望"})
@@ -139,21 +140,6 @@ class FollowThroughEvaluator:
             max_drawdown=drawdown,
             status=status,
         ), missing_day
-
-
-def select_signal_audit_events(events: list[AuditEvent], *, limit: int = 200) -> list[AuditEvent]:
-    seen_ids: set[str] = set()
-    selected: list[AuditEvent] = []
-    for event in events:
-        if event.event_type not in {"recommendation", "trading_signal"}:
-            continue
-        sig_id = str(event.payload.get("signal_id") or "")
-        if sig_id:
-            if sig_id in seen_ids:
-                continue
-            seen_ids.add(sig_id)
-        selected.append(event)
-    return selected[-limit:] if limit > 0 else []
 
 
 def _return_at(future: list[Bar], entry_close: float, days: int) -> float | None:

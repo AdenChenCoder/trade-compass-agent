@@ -14,6 +14,7 @@ from trade_compass_agent.config import AgentConfig, AppConfig, LLMConfig
 from trade_compass_agent.data import SampleProvider
 from trade_compass_agent.data.providers import LocalBarCacheProvider
 from trade_compass_agent.domain import AccountKind, Bar, PaperTrade
+from trade_compass_agent.domain.signals import SignalRating, TradingSignal
 from trade_compass_agent.evaluation.follow_through import FollowThroughEvaluator
 from trade_compass_agent.evaluation.rule_performance import RulePerformanceEvaluator
 from trade_compass_agent.evaluation.signal_migration import reconcile_historical_signals
@@ -729,6 +730,67 @@ def test_l5_after_interrupted_buy_preserves_newer_stop_through_postmarket_recove
     assert [item["signal_id"] for item in _load_recent_signals(stack)] == [receipt["signal_id"], new_signal]
     (tracked,) = SignalTracker(config.data_dir).get_active()
     assert tracked.entry_trade_ids == [receipt["trade_id"]] and tracked.resolved_quantity == 100
+
+
+def _seed_recovery_buy(config, emitted_at):
+    signal = TradingSignal(symbol="002042", rating=SignalRating.BUY, confidence=0.8, reasoning="买入",
+                           source_skills=["old-skill"], timestamp=emitted_at.isoformat())
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    portfolio.record(PaperTrade(symbol=signal.symbol, account=AccountKind.SHORT_STOCK, side="buy", quantity=100,
+                                price=10, timestamp=emitted_at, reason="买入", trade_id="buy-from-ledger",
+                                signal_id=signal.signal_id, execution_signal=signal.model_dump(mode="json")))
+    return portfolio, signal
+
+
+@pytest.mark.parametrize("log_name", ["signals.jsonl", "audit.jsonl"])
+def test_postmarket_settles_ledger_fill_with_a_damaged_auxiliary_log(tmp_path, monkeypatch, caplog, log_name):
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    first = datetime(2026, 11, 24, 10)
+    portfolio, signal = _seed_recovery_buy(config, first)
+    monkeypatch.setattr(builtin_operations, "_load_portfolio_mtm", lambda _: (portfolio, portfolio.positions()))
+    day = first.date() + timedelta(days=1)
+    ctx = StepContext(config=config, date=day)
+    assert asyncio.run(builtin_operations.update_signal_tracker(ctx)).data["active_count"] == 1
+    tool_emit_signal(SimpleNamespace(config=config), symbol="600519", rating="hold", reasoning="观察")
+
+    path = config.data_dir / log_name
+    before, after = path.read_bytes().splitlines(keepends=True)
+    damaged = before + b'{"older-incomplete":\n' + after
+    path.write_bytes(damaged)
+    portfolio.record(PaperTrade(symbol=signal.symbol, account=AccountKind.SHORT_STOCK, side="sell", quantity=100,
+                                price=11, timestamp=first + timedelta(days=1), reason="平仓", trade_id="settle"))
+    for _ in range(2):
+        assert asyncio.run(builtin_operations.update_signal_tracker(ctx)).data["active_count"] == 0
+        (closed,) = SignalTracker(config.data_dir).get_closed()
+        assert closed.signal_id == signal.signal_id and closed.exit_trade_ids == ["settle"]
+        assert closed.outcome_basis == "execution_net_pnl" and closed.resolved_quantity == 100
+    assert path.read_bytes() == damaged
+    assert f"Invalid record retained in {log_name} at line 2" in caplog.text
+
+
+def test_recovering_old_signal_does_not_change_recent_performance_cohort(tmp_path, monkeypatch):
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    first = datetime(2026, 11, 24, 10)
+    portfolio, old = _seed_recovery_buy(config, first)
+    monkeypatch.setattr(portfolio_tools, "_market_now", lambda: first + timedelta(days=1))
+    new = json.loads(tool_emit_signal(SimpleNamespace(config=config), symbol=old.symbol, rating="buy",
+                                     reasoning="趋势向上", source_skills=["new-skill"]))
+    bars = [Bar(symbol=old.symbol, timestamp=datetime(2026, 11, day),
+                open=close, high=close, low=close, close=close, volume=1000)
+            for day, close in [(24, 9), (25, 10), (26, 11), (27, 12), (30, 13)]]
+    provider = SimpleNamespace(get_bars=lambda *args, **kwargs: bars)
+    monkeypatch.setattr(builtin_operations, "_load_portfolio_mtm", lambda _: (portfolio, portfolio.positions()))
+    audit_path = config.data_dir / "audit.jsonl"
+    for _ in range(2):
+        recent, = JsonAuditLog(audit_path).signal_events(limit=1)
+        assert recent.payload["signal_id"] == new["signal_id"]
+        returns, = FollowThroughEvaluator(provider).evaluate(JsonAuditLog(audit_path).events, limit=1).results
+        assert returns.audit_id == recent.id
+        row, = RulePerformanceEvaluator(data_dir=config.data_dir, memory_dir=config.memory_dir,
+                                       provider=provider).evaluate(limit=1).rows
+        assert row.rule_id == "new-skill" and row.avg_return_1d == returns.return_1d == round(12 / 11 - 1, 4)
+        asyncio.run(builtin_operations.update_signal_tracker(StepContext(config=config, date=first.date())))
+    assert [event.payload["signal_id"] for event in JsonAuditLog(audit_path).events] == [new["signal_id"], old.signal_id]
 
 
 def test_historical_reconcile_after_expiry_and_interrupted_apply(tmp_path, monkeypatch, capsys):
