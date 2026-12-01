@@ -444,6 +444,28 @@ def test_model_gate_binds_absolute_price_change_even_with_a_revenue_gap(amount):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
+@pytest.mark.parametrize(("change", "extra", "error"), [
+    ("+2 元/股", "", None),
+    ("+2 人民币元/股", "", None),
+    ("+22 元/股", "", "change amount is incorrect"),
+    ("-2 元/股", "", "change amount is incorrect"),
+    ("+2 美元/股", "", "wrong unit"),
+    ("+2 元/股", "全年营业收入为 2 元/股。", "with no source"),
+])
+def test_report_binds_a_direct_price_delta_separately_from_missing_revenue(change, extra, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    prefix, _, _ = detail["analysis"].partition("变动比例")
+    set_report_body(detail, artifact, prefix + (
+        f"第二日收盘价相对第一日收盘价变动：{change}，变动比例 +10%，方向为上涨。"
+        f"全年营业收入缺失。{extra}"
+    ))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
 @pytest.mark.parametrize("completion_unknown", [False, True])
 def test_disclosed_revenue_gap_must_also_be_recorded_in_completion_state(completion_unknown):
     detail, artifact, receipt = valid_report()
@@ -566,6 +588,11 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("收盘价变动比例：市场份额上涨10%。", "closing-price change"),
     ("收盘价变动比例：\n2025 年市场份额上涨10%。", "closing-price change"),
     ("方向：上升（市场份额为10%）。", "closing-price change"),
+    ("变动比例 ≈ +10%（方向：上行）。", None),
+    ("变动比例 ≈ +10%（方向：下行）。", "direction differs"),
+    ("变动比例 ≈ +10%（方向：并未上行）。", "negates"),
+    ("变动比例 ≈ +10%（市场份额：上行）。", "direction differs"),
+    ("变动比例 ≈ +11%（方向：上行）。", "incorrect"),
     ("变动比例为10%。方向判断：两日连续收涨，价格上行。", "cannot establish each day's direction"),
     ("收盘价上涨10%。实际上并未上涨。", "negates"),
     ("2025-02-02较2025-02-01收盘价上涨10%。", "wrong dates"),

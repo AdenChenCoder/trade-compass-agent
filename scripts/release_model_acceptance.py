@@ -84,6 +84,8 @@ _COMPARISON = r"(?:(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相�
 _CHANGE_SUFFIX = r"(?:\s*(?:比例|幅度|方向|计算|额|率))*"
 _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SUFFIX}")
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
+_PRICE_DELTA_LABEL_END = re.compile(r"(?:变动额?|变化额?|涨跌额?|价差)$")
+_PRICE_DELTA_VALUE = re.compile(rf"\s*(?:[:=]|为|是)?\s*({_NUMBER})\s*({_QUOTE_UNIT})(?![\w/])", re.I | re.ASCII)
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
 _PRICE_ASSERTION = re.compile(
@@ -189,8 +191,16 @@ def price_claim_extent(clause, start, label_end):
         return start, label_end, len(clause)
     calculation = _CALCULATION.match(clause, label_end)
     if calculation is not None and percentage.end() <= calculation.end():
-        # Bind the amount to its label before reading any following commentary.
-        return start, label_end, calculation.end()
+        end = calculation.end()
+        # A labelled direction immediately after the calculation belongs to this claim.
+        # Leave other parenthetical commentary outside the numeric scope.
+        if opening := re.search(r"\(\s*$", calculation[0]):
+            suffix_start = calculation.start() + opening.start()
+            suffix = re.match(r"\(\s*([^()]*)\)", clause[suffix_start:])
+            if suffix and (label := _DIRECTION_LABEL.match(suffix[1])):
+                if _STANDALONE_DIRECTION.fullmatch(suffix[1][label.end():].strip()):
+                    end = suffix_start + suffix.end()
+        return start, label_end, end
     return None
 
 
@@ -247,6 +257,13 @@ def report_clauses(text):
             continuation = price is not None and not _PERCENT.search(clause, price[1], price[2])
 
 
+def direct_price_delta(clause, price):
+    _, label_end, end = price
+    if _PRICE_DELTA_LABEL_END.search(clause, 0, label_end):
+        return _PRICE_DELTA_VALUE.match(clause, label_end, end)
+    return None
+
+
 def check_close_change(clauses, expected):
     start, end = (price for _, price in expected)
     days = {day for day, _ in expected}
@@ -265,8 +282,10 @@ def check_close_change(clauses, expected):
         for formula, operands in zip(_FORMULAS, ((end, start, start), (end, start)), strict=True):
             require(all(tuple(map(Decimal, values)) == operands for values in formula.findall(arithmetic)),
                     "closing-price change formula has incorrect operands")
-        absolute = _ABSOLUTE_CHANGE.match(claim)
-        if absolute:
+        if delta := direct_price_delta(clause, price):
+            require_close_unit(delta[2])
+            require(Decimal(delta[1]) == end - start, "closing-price change amount is incorrect")
+        elif absolute := _ABSOLUTE_CHANGE.match(claim):
             values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
         shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(clause, price[1], price[2])
@@ -303,9 +322,13 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
                     "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
         price_amounts = {start, end}
+        delta = direct_price_delta(clause, price) if price is not None else None
         if price is not None and _ABSOLUTE_CHANGE.match(clause[price[0]:]):
             price_amounts.add(end - start)
         for amount in _AMOUNT.finditer(clause):
+            if delta is not None and amount.start(1) == delta.start(1):
+                # The closing-price check has already verified this exact amount and unit.
+                continue
             value, unit = Decimal(amount[1]), amount[2]
             supported = (price is not None and price[1] <= amount.start() < price[2] and unit == "%") or (
                 not revenue and (price_label or price is not None) and unit in {"元", "元/股"} and value in price_amounts
