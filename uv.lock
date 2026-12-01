@@ -4299,6 +4299,7 @@ dependencies = [
     { name = "questionary" },
     { name = "soupsieve" },
     { name = "starlette" },
+    { name = "tzdata" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -4403,6 +4404,7 @@ requires-dist = [
     { name = "tavily-python", marker = "extra == 'search'", specifier = ">=0.5" },
     { name = "torch", marker = "extra == 'forecast'", specifier = ">=2.13.0,<3" },
     { name = "tushare", marker = "extra == 'tushare'", specifier = ">=1.4" },
+    { name = "tzdata", specifier = ">=2025.2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30,<1" },
     { name = "vectorbt", marker = "extra == 'quant'", specifier = ">=0.26" },
     { name = "websockets", marker = "extra == 'channels'", specifier = ">=13.0" },

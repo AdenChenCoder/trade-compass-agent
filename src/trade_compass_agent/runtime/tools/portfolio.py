@@ -14,6 +14,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from trade_compass_agent.domain import AccountKind, PaperTrade
+from trade_compass_agent.evaluation.signal_store import latest_signals_by_symbol
 from trade_compass_agent.portfolio import JsonPaperPortfolio
 from trade_compass_agent.portfolio.accounts import AccountStore
 from trade_compass_agent.portfolio.lot_sizing import (
@@ -451,7 +452,7 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
             source_specialist="autonomous_paper_trade",
             source_tools=["place_paper_trade"],
             source_skills=effective_skills,
-            timestamp=trade_ts.isoformat(timespec="seconds"),
+            timestamp=trade_ts.isoformat(),
         )
         signal_ref = {
             "signal_id": auto_signal.signal_id,
@@ -460,6 +461,7 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
 
     trade = PaperTrade(
         **signal_ref,
+        execution_signal=auto_signal.model_dump(mode="json") if auto_signal is not None else None,
         symbol=symbol,
         account=acct,
         side=side,
@@ -518,16 +520,6 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
             elif rules.board not in ("科创板", "北交所") and quantity % rules.min_lot:
                 if quantity != current_portfolio._position_qty(symbol, acct):
                     raise TradeRejected("零股卖出须一次性卖出该标的剩余持仓", "invalid_lot_size")
-        if auto_signal is not None:
-            from trade_compass_agent.runtime.tools.signals import (
-                _persist_signal,
-                _record_audit,
-                _track_signal,
-            )
-
-            _persist_signal(stack.config.data_dir, auto_signal)
-            _record_audit(stack.config.data_dir, auto_signal)
-            _track_signal(stack.config.data_dir, auto_signal)
 
     try:
         portfolio.record(trade, before_record=validate_execution)
@@ -536,7 +528,7 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
     except ValueError as exc:
         return json.dumps({"error": str(exc), "trade_rejected": True}, ensure_ascii=False)
 
-    # Once portfolio.record succeeds, the fill and any auto_signal are authoritative on disk.
+    # Publish recoverable signal records only after the authoritative fill is committed.
     try:
         _update_signal_tracker(stack.config.data_dir, portfolio)
     except BaseException as exc:
@@ -601,7 +593,7 @@ def tool_check_exit_signals(stack: MarketStack) -> str:
     if not positions:
         return json.dumps({"alerts": [], "message": "无持仓"}, ensure_ascii=False)
 
-    signal_map = _load_signal_map(stack.config.data_dir)
+    signal_map = latest_signals_by_symbol(stack.config.data_dir)
 
     alerts: list[dict[str, Any]] = []
     for pos in positions:
@@ -644,23 +636,6 @@ def tool_check_exit_signals(stack: MarketStack) -> str:
         },
         ensure_ascii=False,
     )
-
-
-def _load_signal_map(data_dir: Path) -> dict[str, dict[str, Any]]:
-    """Load latest signal per symbol from signals.jsonl."""
-    path = data_dir / "signals.jsonl"
-    if not path.exists():
-        return {}
-    result: dict[str, dict[str, Any]] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            sig = json.loads(line)
-            result[sig["symbol"]] = sig
-        except (json.JSONDecodeError, KeyError):
-            continue
-    return result
 
 
 def _update_signal_tracker(data_dir: Path, portfolio: JsonPaperPortfolio) -> None:

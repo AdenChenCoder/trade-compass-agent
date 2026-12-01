@@ -764,6 +764,7 @@ def verification_result(findings, *, report="complete", execution="completed", d
     return {"schema_version": 1, "report": report, "execution": execution, "data": data,
             "status": (("not_reviewed" if review_status == "not_requested" else "complete")
                        if not rows and report == "complete" and execution == "completed" and data == "available"
+                       and review_status != "unavailable"
                        else "incomplete"),
             "review_status": review_status,
             "findings": rows}
@@ -789,7 +790,11 @@ def combine_verifications(steps):
             else:
                 continue
         children[step] = verified
-        if verified.get("review_status") == "not_requested" or verified.get("status") == "not_reviewed":
+        if verified.get("review_status") == "unavailable":
+            review_status = "unavailable"
+        elif review_status == "completed" and (
+            verified.get("review_status") == "not_requested" or verified.get("status") == "not_reviewed"
+        ):
             review_status = "not_requested"
         findings.extend({**row, "step_id": step} for row in verified.get("findings", []))
         if verified.get("report") != "complete":

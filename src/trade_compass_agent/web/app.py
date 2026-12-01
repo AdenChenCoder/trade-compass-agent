@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import AsyncIterator
@@ -81,6 +82,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     config = load_app_config()
     from trade_compass_agent.mobile.server import MobileController
+    from trade_compass_agent.evaluation.signal_execution import reconcile_signal_executions
+
+    if (config.data_dir / "paper_trades.jsonl").is_file():
+        try:
+            await asyncio.to_thread(reconcile_signal_executions, config.data_dir,
+                                    costs=config.trading_costs, blocking=False)
+        except (OSError, ValueError) as exc:
+            logger.warning("Startup signal recovery unavailable (%s)", type(exc).__name__)
 
     async with AsyncExitStack() as stack:
         controller = MobileController(app, config)

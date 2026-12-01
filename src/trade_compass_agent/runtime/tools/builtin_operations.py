@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from trade_compass_agent.evaluation.signal_store import append_signal, latest_signals_by_symbol
 from trade_compass_agent.ops.agent_session import run_agent_step
 from trade_compass_agent.ops.job_definition import StepContext, StepOutput
 from trade_compass_agent.runtime.tools.artifact_tracking import update_artifact_tracking
@@ -98,6 +99,7 @@ async def scan_portfolio_exits(ctx: StepContext) -> StepOutput:
             "avg_cost": p.avg_cost,
             "last_price": p.last_price,
             "price_is_fresh": p.price_is_fresh,
+            "entry_trade_ids": list(getattr(p, "entry_trade_ids", ())),
             "pnl_pct": round(pnl_pct, 2),
         })
 
@@ -439,12 +441,9 @@ async def run_l5_screener(ctx: StepContext) -> StepOutput:
         from trade_compass_agent.runtime.tools.signals import _record_audit
 
         tracker = SignalTracker(ctx.config.data_dir)
-        signals_path = ctx.config.data_dir / "signals.jsonl"
-        signals_path.parent.mkdir(parents=True, exist_ok=True)
 
         for signal in signals:
-            with signals_path.open("a", encoding="utf-8") as f:
-                f.write(signal.model_dump_json() + "\n")
+            append_signal(ctx.config.data_dir, signal)
             _record_audit(ctx.config.data_dir, signal)
             tracker.track_signal(signal.model_dump(mode="json"))
 
@@ -545,6 +544,7 @@ async def check_positions(ctx: StepContext) -> StepOutput:
             "avg_cost": p.avg_cost, "last_price": p.last_price,
             "price_source": p.price_source,
             "price_is_fresh": p.price_is_fresh,
+            "entry_trade_ids": list(getattr(p, "entry_trade_ids", ())),
             "pnl_pct": round(_position_pnl_pct(p), 2),
             **({"planning_reference": references[p.symbol]} if p.symbol in references else {}),
         })
@@ -831,6 +831,7 @@ async def refresh_market_prices(ctx: StepContext) -> StepOutput:
             "quantity": p.quantity,
             "avg_cost": p.avg_cost, "last_price": p.last_price,
             "price_source": p.price_source, "price_is_fresh": p.price_is_fresh,
+            "entry_trade_ids": list(getattr(p, "entry_trade_ids", ())),
             "market_value": round(p.market_value, 2),
             "unrealized_pnl": round(p.unrealized_pnl, 2),
             "pnl_pct": round(pnl_pct, 2),
@@ -919,6 +920,7 @@ async def review_pnl(ctx: StepContext) -> StepOutput:
             "avg_cost": p.avg_cost,
             "last_price": p.last_price,
             "price_is_fresh": p.price_is_fresh,
+            "entry_trade_ids": list(getattr(p, "entry_trade_ids", ())),
             "pnl_pct": round(pnl_pct, 2),
             "unrealized": round(p.unrealized_pnl, 2),
         })
@@ -1252,21 +1254,28 @@ async def curate_knowledge(ctx: StepContext) -> StepOutput:
 
 async def resolve_reflections(ctx: StepContext) -> StepOutput:
     """Resolve pending reflections from all built-in jobs."""
-    from trade_compass_agent.ops.reflection_resolver import resolve_all_job_reflections
+    from trade_compass_agent.ops.reflection import JobReflection
+    from trade_compass_agent.ops.reflection_resolver import BUILTIN_JOB_IDS, resolve_all_job_reflections
 
     results = resolve_all_job_reflections(ctx.config.memory_dir, ctx.config, as_of=ctx.date)
     total = sum(len(v) for v in results.values())
-    if total:
-        lessons = [r.lesson for resolved in results.values() for r in resolved]
-        return StepOutput(
-            message=f"反思决议: 处理了 {total} 条 pending",
-            data={
-                "resolved_count": total,
-                "by_job": {job_id: len(resolved) for job_id, resolved in results.items()},
-                "lessons": lessons,
-            },
-        )
-    return StepOutput(message="反思决议: 暂无 pending", data={})
+    reflection = JobReflection(ctx.config.memory_dir)
+    pending_by_reason: dict[str, int] = {}
+    for job_id in BUILTIN_JOB_IDS:
+        for reason, count in reflection.pending_reasons(job_id).items():
+            pending_by_reason[reason] = pending_by_reason.get(reason, 0) + count
+    pending = sum(pending_by_reason.values())
+    waiting = pending_by_reason.get("stale_quote", 0)
+    message = f"已完成 {total} 条反思，待处理 {pending} 条"
+    if waiting:
+        message += f"，其中 {waiting} 条等待有效行情"
+    return StepOutput(message=message, data={
+        "resolved_count": total,
+        "by_job": {job_id: len(resolved) for job_id, resolved in results.items()},
+        "lessons": [r.lesson for resolved in results.values() for r in resolved],
+        "pending_count": pending,
+        "pending_by_reason": pending_by_reason,
+    })
 
 
 async def update_research_artifacts(ctx: StepContext) -> StepOutput:
@@ -1769,18 +1778,7 @@ def _reflection_section(ctx: StepContext) -> str:
 
 
 def _load_signal_map(config) -> dict:
-    path = config.data_dir / "signals.jsonl"
-    if not path.exists():
-        return {}
-    result = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            try:
-                sig = json.loads(line)
-                result[sig["symbol"]] = sig
-            except (json.JSONDecodeError, KeyError):
-                continue
-    return result
+    return latest_signals_by_symbol(config.data_dir)
 
 
 def _exit_alerts_for_position(position, signal_map: dict) -> list[str]:

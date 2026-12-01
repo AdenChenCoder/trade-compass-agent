@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from datetime import datetime
+import json
 from pathlib import Path
 import time
 
 import pytest
 from fastapi.testclient import TestClient
 
+from trade_compass_agent.domain import AccountKind, PaperTrade
 from trade_compass_agent.ops.audit import JsonAuditLog
+from trade_compass_agent.portfolio import JsonPaperPortfolio
 
 
 def _get(client: TestClient, path: str) -> dict | list:
@@ -263,6 +267,59 @@ def test_portfolio_get_empty(client: TestClient) -> None:
     body = _get(client, "/api/portfolio")
     assert {"accounts", "positions_by_account", "trades", "realized_trades", "costs"} <= body.keys()
     assert body["trades"] == []
+
+
+@pytest.mark.parametrize("damage", [None, "missing", "malformed", "array", "bad-entry", "bad-snapshot", "unreadable"])
+def test_portfolio_get_preserves_ledger_when_signal_recovery_metadata_is_unavailable(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, damage: str | None,
+) -> None:
+    ledger = tmp_path / "data" / "paper_trades.jsonl"
+    portfolio = JsonPaperPortfolio(ledger)
+    portfolio.record(PaperTrade(
+        symbol="600519", account=AccountKind.SHORT_STOCK, side="buy", quantity=200,
+        price=10, timestamp=datetime(2026, 11, 24, 10), reason="buy",
+        trade_id="buy-linked", signal_id="signal-1", signal_attribution="migrated_historical",
+    ))
+    portfolio.record(PaperTrade(
+        symbol="600519", account=AccountKind.SHORT_STOCK, side="sell", quantity=100,
+        price=11, timestamp=datetime(2026, 11, 25, 10), reason="sell", trade_id="sell",
+    ))
+
+    # Simulate an older writer retaining the ID while removing the newer metadata fields.
+    buy, sell = ledger.read_text().splitlines()
+    old_buy = json.loads(buy)
+    del old_buy["signal_attribution"]
+    ledger.write_text(f"{json.dumps(old_buy)}\n{sell}\n")
+    sidecar = portfolio.signal_metadata_path
+    contents = {
+        "malformed": b'{"unfinished":', "array": b"[]", "bad-entry": b'{"buy-linked": []}',
+        "bad-snapshot": b'{"buy-linked": {"signal_id": "signal-1", "execution_signal": {"rating": "other"}}}',
+    }
+    if damage in contents:
+        sidecar.write_bytes(contents[damage])
+    elif damage == "missing":
+        sidecar.unlink()
+    elif damage == "unreadable":
+        read_text = Path.read_text
+
+        def deny_sidecar(path, *args, **kwargs):
+            if path == sidecar:
+                raise PermissionError("denied recovery metadata")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny_sidecar)
+    before = ledger.read_bytes(), sidecar.read_bytes() if sidecar.exists() else None
+
+    result = _get(client, "/api/portfolio")
+    assert len(result["trades"]) == 2
+    assert result["positions_by_account"]["short_stock"][0]["quantity"] == 100
+    recovered = JsonPaperPortfolio(ledger).trades[0]
+    assert recovered.signal_id == "signal-1"
+    assert recovered.signal_attribution == ("migrated_historical" if damage is None else None)
+    assert recovered.execution_signal is None
+    assert (ledger.read_bytes(), sidecar.read_bytes() if sidecar.exists() else None) == before
+    if damage in {"malformed", "array", "unreadable"}:
+        assert "Signal recovery metadata unavailable" in caplog.text
 
 
 def test_portfolio_trade_valid_and_invalid(client: TestClient) -> None:

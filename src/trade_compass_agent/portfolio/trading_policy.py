@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import fcntl
 import json
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from trade_compass_agent.concurrency import atomic_write, get_path_lock
+from trade_compass_agent.concurrency import atomic_write, file_transaction
 from trade_compass_agent.domain import AccountKind
 from trade_compass_agent.portfolio.accounts import AccountStore
 
@@ -23,17 +21,9 @@ class TradeRejected(ValueError):
         self.payload = {"error": message, "code": code, "trade_rejected": True, **details}
 
 
-@contextmanager
-def portfolio_transaction(ledger_path: Path):
+def portfolio_transaction(ledger_path: Path, *, blocking: bool = True):
     """Serialize ledger commits and switch changes across threads and processes."""
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    with get_path_lock(ledger_path):
-        with ledger_path.with_suffix(".lock").open("a") as lock_file:
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file, fcntl.LOCK_UN)
+    return file_transaction(ledger_path.with_suffix(".lock"), blocking=blocking)
 
 
 class AutonomousTradingStore:

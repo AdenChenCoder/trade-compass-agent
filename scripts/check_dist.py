@@ -97,6 +97,7 @@ REQUIRED_BASE_DEPENDENCIES = {
     "pydantic",
     "python-dotenv",
     "questionary",
+    "tzdata",
     "pyyaml",
     "uvicorn",
 }

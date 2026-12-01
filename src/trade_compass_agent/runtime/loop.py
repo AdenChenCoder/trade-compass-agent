@@ -746,15 +746,27 @@ class AgentLoop:
             issues = list(report_issues(content, full_evidence, reference_date=self.report_date))
             if unverified_execution_claim(content, full_evidence):
                 issues.append("包含未经本轮成交流水核实的成交声明")
+            review_failure = None
+            review_status = "completed"
             if not issues and self.config.llm.provider != "disabled":
                 review_task = (
                     f"核对定时任务拟归档笔记（基准日：{self.report_date or '未指定'}）中的客观事实是否与本轮回执一致；"
                     "计划止损价、目标价与观察条件允许保留，但现状行情数值、比较方向、均线排列、快照时点、主体行为与成交结果必须与回执一致。"
                 )
-                issues.extend(review_report_evidence(content, review_task, full_evidence, read_only_report_call))
-            issues = list(dict.fromkeys(issues))
-            findings = [Finding("memory", "insufficient_support", item) for item in issues]
-            verification = verification_result(findings)
+                try:
+                    issues.extend(review_report_evidence(content, review_task, full_evidence, read_only_report_call))
+                except TurnInterruptedError:
+                    raise
+                except Exception as exc:
+                    # A failed auxiliary review must not bypass a parent cancellation or deadline.
+                    active()
+                    logger.warning("Scheduled memory review failed (%s)", type(exc).__name__)
+                    review_failure = Finding("memory", "review_unavailable", "事实复核未完成，本次笔记未保存")
+                    review_status = "unavailable"
+            findings = [Finding("memory", "insufficient_support", item) for item in dict.fromkeys(issues)]
+            if review_failure is not None:
+                findings.append(review_failure)
+            verification = verification_result(findings, review_status=review_status)
             publication = Publication(
                 content,
                 verification,
