@@ -88,7 +88,8 @@ _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
 _ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)\s*"
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
-_CHANGE_SUFFIX = r"(?:\s*(?:百分比|比例|幅度|方向|计算|额|率))*"
+_CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|额|率)"
+_CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
 _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SUFFIX}")
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
@@ -118,7 +119,7 @@ _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
     rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
-    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回))"
+    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
     rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|仍|已|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
