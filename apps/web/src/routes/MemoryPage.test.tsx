@@ -47,7 +47,7 @@ it("shows only effective capacity and keeps candidate and retired memories acces
   expect(container.textContent).toContain("6/3000");
 });
 
-async function showHistory(entries: object[]) {
+async function showEntries(entries: object[], filter = "历史") {
   read.mockResolvedValue({ chars_used: 12, char_limit: 3000, entries });
   container = document.createElement("div");
   document.body.append(container);
@@ -57,15 +57,62 @@ async function showHistory(entries: object[]) {
   for (let i = 0; i < 10 && !container.textContent?.includes("12/3000"); i++) {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
   }
-  const history = [...container.querySelectorAll("button")].find((b) => b.textContent?.startsWith("历史"))!;
-  await act(async () => history.click());
+  const filterButton = [...container.querySelectorAll("button")].find((b) => b.textContent?.startsWith(filter))!;
+  await act(async () => filterButton.click());
 }
 
 const historical = { index: 1, entry_id: "old", text: "历史判断", status: "archived", source: "curator",
   confidence: .85, access_count: 3, version: 1, evidence: [], pinned: false, needs_review: true };
 
+it("opens the latest review before asking the user to expand earlier history", async () => {
+  const reviews = Array.from({ length: 7 }, (_, index) => ({
+    reviewed_at: "2026-12-01T08:32:25+00:00", version: 9 - index,
+    outcome: "retained", reason: `第 ${9 - index} 版缺少独立实战案例`,
+  }));
+  await showEntries([
+    { ...historical, status: "candidate", version: 9, reason: reviews[0].reason, needs_review: false, reviews,
+      evidence: ["observation:internal-id", "data/logs/serve.stderr.log:4816", "grounding"] },
+    { ...historical, entry_id: "legacy", index: 2, status: "candidate", text: "旧候选", reason: "awaiting_evidence" },
+  ], "候选");
+
+  expect(container.textContent).toContain("暂无可展示的评估记录");
+  const details = container.querySelector<HTMLDetailsElement>(".memory-review")!;
+  const trigger = details.querySelector<HTMLElement>("summary")!;
+  const history = details.querySelector<HTMLDetailsElement>(".memory-review-history")!;
+  expect(details.open).toBe(false);
+  await act(async () => trigger.click());
+  expect(details.open).toBe(true);
+  expect(details.querySelector("time")?.getAttribute("datetime")).toBe(reviews[0].reviewed_at);
+  expect(details.querySelector(".memory-review-latest .memory-review-reason")?.textContent).toBe(reviews[0].reason);
+  expect(history.open).toBe(false);
+
+  await act(async () => history.querySelector("summary")!.click());
+  expect(history.open).toBe(true);
+  const first = history.querySelector<HTMLDetailsElement>(".memory-review-item")!;
+  expect(first.open).toBe(false);
+  await act(async () => first.querySelector("summary")!.click());
+  expect(first.open).toBe(true);
+  expect(first.querySelector("p")?.textContent).toBe(reviews[1].reason);
+  expect(history.querySelectorAll("li")).toHaveLength(5);
+  await act(async () => history.querySelector("button")!.click());
+  expect(history.querySelectorAll("li")).toHaveLength(6);
+  expect(history.textContent).toContain(reviews[6].reason);
+  const added = history.querySelectorAll(".memory-review-item > summary")[5];
+  expect(document.activeElement).toBe(added);
+
+  await act(async () => {
+    added.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
+  expect(details.open).toBe(false);
+  expect(document.activeElement).toBe(trigger);
+  for (const text of ["查看依据", "observation:", "serve.stderr.log", "grounding"]) {
+    expect(container.textContent).not.toContain(text);
+  }
+});
+
 it("explains exact deduplication and shows the retained text outside the history filter", async () => {
-  await showHistory([{ ...historical, reason: "duplicate_of:kept", change_kind: "deduplicated", review_method: "",
+  await showEntries([{ ...historical, reason: "duplicate_of:kept", change_kind: "deduplicated", review_method: "",
     successors: [{ entry_id: "kept", version: 1, text: "保留的完整原文及全部条件", status: "active" }], lineage_status: "complete" }]);
   expect(container.textContent).toContain("完全重复，已保留一条");
   expect(container.textContent).toContain("置信度 85%");
@@ -84,7 +131,7 @@ it("explains exact deduplication and shows the retained text outside the history
 });
 
 it("shows the reviewed merge result and subsequent version separately", async () => {
-  await showHistory([{ ...historical, reason: "保留条件和例外", change_kind: "merged", review_method: "ai",
+  await showEntries([{ ...historical, reason: "保留条件和例外", change_kind: "merged", review_method: "ai",
     successors: [
       { entry_id: "merged", version: 1, text: "当时合并后的完整内容", status: "archived" },
       { entry_id: "merged", version: 2, text: "后来修订的当前有效内容", status: "active" },
@@ -103,7 +150,7 @@ it.each([
   ["ambiguous", "旧记录未注明替代版本"],
   ["cycle", "历史关联存在循环"],
 ])("shows %s history honestly without claiming AI involvement", async (lineage_status, message) => {
-  await showHistory([{ ...historical, reason: "legacy_superseded", change_kind: "", review_method: "", successors: [], lineage_status }]);
+  await showEntries([{ ...historical, reason: "legacy_superseded", change_kind: "", review_method: "", successors: [], lineage_status }]);
   const details = container.querySelector("details")!;
   await act(async () => details.querySelector("summary")!.click());
   expect(details.textContent).toContain(message);
