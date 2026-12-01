@@ -21,6 +21,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { fetchDecisions, curateDecisions, reflectDecision, fetchInstruments, fetchInstrumentPage, fetchMemory } from "@/lib/workbench-api";
 import type { DecisionEntry, DecisionStats, MemoryEntry, MemoryResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { MemoryReviewPanel, reviewOutcomeLabel } from "./MemoryReviewPanel";
 
 function CapacityBar({ used, limit }: { used: number; limit: number }) {
   const pct = Math.min(Math.round((used / limit) * 100), 100);
@@ -150,47 +151,53 @@ function MemoryEntries({ target }: { target: "memory" | "user" }) {
         />
       </div>
       <div className="space-y-2">
-        {filtered.map((entry) => (
-          <div
-            key={`${entry.entry_id}:${entry.version}:${entry.index}`}
-            className="memory-entry group"
-          >
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div className="min-w-0 flex-1 space-y-1">
-                <p className="leading-relaxed">{entry.text}</p>
-                <p className="text-xs text-muted-foreground">
-                  {entry.pinned && (sourceLabels[entry.source] ?? entry.source) !== "用户固定" ? "用户固定 · " : ""}{sourceLabels[entry.source] ?? entry.source} · v{entry.version}
-                  {changeLabel(entry) ? ` · ${changeLabel(entry)}` : entry.reason ? ` · ${reasons[entry.reason] ?? entry.reason}` : ""}
-                  {entry.status !== "archived" && entry.needs_review ? " · 待复评" : ""}
-                </p>
-                <MemoryChangeDetails entry={entry} />
-                {entry.evidence?.length > 0 && <details className="text-xs text-muted-foreground">
-                  <summary className="cursor-pointer">查看依据</summary>
-                  <p className="mt-1 whitespace-pre-wrap break-words">{entry.evidence.join("\n")}</p>
-                </details>}
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                {entry.status !== "archived" && <NewBadge createdAt={entry.created_at} />}
-                <div className="flex items-center gap-2">
-                  <span
-                    className={cn(
-                      "rounded px-1.5 py-0.5 text-[11px] font-medium tabular-nums",
-                      entry.confidence > 0.7
-                        ? "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-400"
-                        : "bg-orange-50 text-orange-700 dark:bg-orange-950 dark:text-orange-400",
-                    )}
-                    title={`置信度：${entry.confidence.toFixed(3)}`}
-                  >
-                    置信度 {Math.round(entry.confidence * 100)}%
-                  </span>
-                  <span className="text-[11px] text-muted-foreground" title="访问次数">
-                    访问 {entry.access_count} 次
-                  </span>
+        {filtered.map((entry) => {
+          const reviews = entry.reviews ?? [];
+          const currentReview = reviews.find((review) => review.version === entry.version);
+          const reason = changeLabel(entry) || (currentReview && reviewOutcomeLabel(currentReview.outcome)) ||
+            (entry.reason && (reasons[entry.reason] ?? entry.reason));
+          return (
+            <div
+              key={`${entry.entry_id}:${entry.version}:${entry.index}`}
+              className="memory-entry group"
+            >
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="leading-relaxed">{entry.text}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {entry.pinned && (sourceLabels[entry.source] ?? entry.source) !== "用户固定" ? "用户固定 · " : ""}{sourceLabels[entry.source] ?? entry.source} · v{entry.version}
+                    {reason ? ` · ${reason}` : ""}
+                    {entry.status !== "archived" && entry.needs_review ? " · 待复评" : ""}
+                  </p>
+                  <MemoryChangeDetails entry={entry} />
+                  {reviews.length === 0 && entry.status === "candidate" && (
+                    <p className="text-xs text-muted-foreground">暂无可展示的评估记录</p>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  {entry.status !== "archived" && <NewBadge createdAt={entry.created_at} />}
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[11px] font-medium tabular-nums",
+                        entry.confidence > 0.7
+                          ? "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-400"
+                          : "bg-orange-50 text-orange-700 dark:bg-orange-950 dark:text-orange-400",
+                      )}
+                      title={`置信度：${entry.confidence.toFixed(3)}`}
+                    >
+                      置信度 {Math.round(entry.confidence * 100)}%
+                    </span>
+                    <span className="text-[11px] text-muted-foreground" title="访问次数">
+                      访问 {entry.access_count} 次
+                    </span>
+                  </div>
                 </div>
               </div>
+              {reviews.length > 0 && <MemoryReviewPanel reviews={reviews} />}
             </div>
-          </div>
-        ))}
+          );
+        })}
         {filtered.length === 0 && (
           <p className="py-4 text-center text-xs text-muted-foreground">无匹配结果</p>
         )}
