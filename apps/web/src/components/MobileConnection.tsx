@@ -117,7 +117,7 @@ export function MobileConnection() {
     <div className="flex flex-wrap items-center justify-between gap-4 border-b px-6 py-5">
       <div className="flex items-center gap-3">
         <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-muted"><Smartphone className="h-5 w-5" strokeWidth={1.6} /></span>
-        <div><h2 className="text-base font-semibold tracking-tight">连接手机</h2><p className="mt-0.5 text-xs text-muted-foreground">同一段对话，随时继续。</p></div>
+        <div><h2 className="text-base font-semibold tracking-tight">手机连接</h2><p className="mt-0.5 text-xs text-muted-foreground">同一段对话，随时继续。</p></div>
       </div>
       <span role="status" className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
         {(waiting && !action && !delayed && !certificatePaused) || status.isLoading ? <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" /> : <span className={`h-1.5 w-1.5 rounded-full ${ready ? "bg-emerald-600" : "bg-muted-foreground"}`} />}
@@ -129,7 +129,7 @@ export function MobileConnection() {
       {!ready ? <div className="py-3">
         <div className="mb-5 flex items-center gap-3 text-muted-foreground"><Monitor className="h-9 w-9" strokeWidth={1.3} /><span className="h-px w-8 bg-border" /><Smartphone className="h-7 w-7" strokeWidth={1.3} /></div>
         <h3 className="text-xl font-semibold tracking-tight">{failed ? "恢复手机连接" : certificatePaused ? "安全连接暂时无法完成" : certificateDelayed ? "账号已连接，等待安全证书" : delayed ? "暂时未能完成连接" : authorizationChanged ? "请从新的入口继续授权" : waiting ? action ? "完成当前连接的授权" : waitingLabel : "把电脑里的对话带在身边"}</h3>
-        <p className="mb-5 mt-2 max-w-md text-sm leading-6 text-muted-foreground">{certificatePaused ? status.data?.connection?.message : certificateDelayed ? "安全证书准备时间较长，请保持应用运行。证书就绪后会自动继续，无需再次登录。" : failed || delayed ? status.data?.connection?.message : authorizationChanged ? "当前连接的授权入口已变更。即使旧页面显示授权成功，也请从这里继续完成连接。" : action ? phase === "needs_funnel_https_permission" ? "账号已连接，请继续授权 HTTPS 手机访问。" : "请完成 Tailscale 账号和设备授权，完成后会自动继续。" : waiting ? phase === "needs_login_or_network" ? "正在获取登录入口，请稍候。" : status.data?.connection?.message : "在手机上继续会话、查看任务结果，所有内容与这台电脑同步。"}</p>
+        <p className="mb-5 mt-2 max-w-md text-sm leading-6 text-muted-foreground">{certificatePaused ? status.data?.connection?.message : certificateDelayed ? "安全证书准备时间较长，请保持应用运行。证书就绪后会自动继续，无需再次登录。" : failed || delayed ? status.data?.connection?.message : authorizationChanged ? "当前连接的授权入口已变更。即使旧页面显示授权成功，也请从这里继续完成连接。" : action ? phase === "needs_funnel_https_permission" ? "账号已连接，请继续授权 HTTPS 手机访问。" : "请完成 Tailscale 账号和设备授权，完成后会自动继续。" : waiting ? phase === "needs_login_or_network" ? "正在获取登录入口，请稍候。" : status.data?.connection?.message : "在手机上继续对话、查看任务结果，所有内容与这台电脑同步。"}</p>
         {action ? <a href={action} onClick={() => rememberAuthorization({ phase, url: action })} target="_blank" rel="noreferrer" className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           {authorizationChanged ? "打开新的授权入口" : phase === "needs_funnel_https_permission" ? "继续授权" : "登录 / 注册"}<ExternalLink className="h-3.5 w-3.5" /></a>
           : <Button disabled={busy || status.isLoading || status.isError || (waiting && !delayed)} onClick={() => void act(() => enable(true))}>
@@ -150,7 +150,7 @@ export function MobileConnection() {
             : <div className="flex flex-col items-center gap-4 text-muted-foreground"><QrCode className="h-12 w-12" strokeWidth={1.2} /><Button size="sm" disabled={busy} onClick={() => void act(invite)}>{invitation ? "重新生成二维码" : "生成配对二维码"}</Button></div>}
         </div>
         <div className="min-w-0"><h3 className="text-lg font-semibold tracking-tight">扫一扫，连接这台电脑</h3>
-          <ol aria-label="手机配对步骤" className="mt-4 space-y-3 text-sm text-muted-foreground">{["用手机相机扫描二维码", "在手机上确认名称，开始连接", "输入电脑显示的六位配对码"].map((label, i) => <li className="flex items-center gap-3" key={label}><span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-muted text-[10px] font-medium text-foreground">{i + 1}</span>{label}</li>)}</ol>
+          <ol aria-label="手机配对步骤" className="mt-4 space-y-3 text-sm text-muted-foreground">{["用手机相机扫描二维码", "在手机上确认名称，开始连接", "输入电脑显示的六位配对码"].map((label, i) => <li className="flex items-center gap-3" key={label}><span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-medium text-foreground">{i + 1}</span>{label}</li>)}</ol>
           {invitation ? <p role="status" className="mt-4 text-xs tabular-nums text-muted-foreground">{valid ? `二维码 ${Math.floor(qrSeconds / 60)}:${String(qrSeconds % 60).padStart(2, "0")} 后过期` : "二维码已过期，请重新生成。"}</p> : null}
         </div>
       </div> : null}
@@ -161,7 +161,7 @@ export function MobileConnection() {
         {paired.map(device => <div key={device.device_id} className="rounded-xl border px-4 py-4">
           <div className="flex items-center gap-3"><Smartphone className="h-5 w-5 shrink-0 text-muted-foreground" strokeWidth={1.5} /><div className="min-w-0 flex-1"><p className="truncate text-sm font-medium">{device.name}</p><p className="mt-1 text-xs text-muted-foreground">已配对 · {device.push?.tasks_enabled ? "任务提醒已开启" : "可在手机上开启任务提醒"}</p></div>
             <Button variant="ghost" size="sm" disabled={busy} className="text-muted-foreground" onClick={() => setRemove(device.device_id)}>移除</Button></div>
-          {remove === device.device_id ? <div className="mt-3 border-t pt-3"><p className="mb-3 text-xs text-muted-foreground">移除后，这台手机需要重新扫码连接。电脑里的会话会保留。</p><div className="flex gap-2"><Button variant="destructive" size="sm" disabled={busy} onClick={() => void act(async () => { await request(`devices/${device.device_id}`, "DELETE"); setRemove(null); })}>确认移除</Button><Button variant="ghost" size="sm" onClick={() => setRemove(null)}>取消</Button></div></div> : null}
+          {remove === device.device_id ? <div className="mt-3 border-t pt-3"><p className="mb-3 text-xs text-muted-foreground">移除后，这台手机需要重新扫码连接。电脑里的对话会保留。</p><div className="flex gap-2"><Button variant="destructive" size="sm" disabled={busy} onClick={() => void act(async () => { await request(`devices/${device.device_id}`, "DELETE"); setRemove(null); })}>确认移除</Button><Button variant="ghost" size="sm" onClick={() => setRemove(null)}>取消</Button></div></div> : null}
           {device.push?.subscribed ? <details className="mt-3 text-xs text-muted-foreground"><summary className="cursor-pointer py-1">通知检查</summary><div className="mt-2 flex flex-wrap items-center gap-3"><Button variant="outline" size="sm" disabled={busy} onClick={() => void act(async () => { await request(`devices/${device.device_id}/push/test`, "POST"); })}>发送测试通知</Button>
             {device.push.last_test ? <span role="status">{device.push.last_test.received_at ? "手机已接收" : device.push.last_test.status === "accepted" ? "已发送，等待手机接收" : device.push.last_test.status === "sending" ? "正在发送…" : "尚未确认送达，请检查手机通知设置"}</span> : null}</div></details> : null}
         </div>)}

@@ -8,7 +8,7 @@ import shutil
 import stat
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -28,6 +28,7 @@ from trade_compass_agent.recovery import (
     _ensure_destination_within_layout,
     _is_sqlite_sidecar,
     _native_runtime_exclusion,
+    _planned_rules_removals,
     _reject_destination_inside_state,
     _restore_destination,
     _sha256,
@@ -157,7 +158,8 @@ def plan_import(
         _ensure_destination_within_layout(destination, archive_path, layout)
         planned.append((archive_path, destination))
         overwrite_count += int(destination.exists())
-    resolved = [str(destination.resolve()) for _, destination in planned]
+    removals = _planned_rules_removals({path for path, _ in planned}, layout)
+    resolved = [destination.resolve() for _, destination in (*planned, *removals)]
     if len(resolved) != len(set(resolved)):
         raise BackupValidationError("Portable archive maps multiple payloads to one destination")
     return RestorePlan(
@@ -166,6 +168,7 @@ def plan_import(
         overwrite_count=overwrite_count,
         create_count=len(planned) - overwrite_count,
         total_bytes=sum(int(entry["size"]) for entry in manifest["files"]),
+        removals=removals,
     )
 
 
@@ -206,20 +209,15 @@ def import_portable_export(
                     _atomic_replace_from(staged, destination)
                     if archive_path.startswith("config/"):
                         os.chmod(destination, stat.S_IRUSR | stat.S_IWUSR)
+                for _, destination in plan.removals:
+                    destination.unlink(missing_ok=True)
     except Exception as exc:
         raise RecoveryError(
             f"Import failed; current-state rollback archive: {recovery.path}"
         ) from exc
 
     invalidate_config_cache()
-    return RestorePlan(
-        archive=plan.archive,
-        files=plan.files,
-        overwrite_count=plan.overwrite_count,
-        create_count=plan.create_count,
-        total_bytes=plan.total_bytes,
-        recovery_backup=recovery.path,
-    )
+    return replace(plan, recovery_backup=recovery.path)
 
 
 def _portable_source_files(

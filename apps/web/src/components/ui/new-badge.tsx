@@ -38,13 +38,13 @@ export function NewBadge({
   return (
     <span
       className={cn(
-        "inline-flex shrink-0 items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 text-[9px] font-semibold leading-4 tracking-wider text-emerald-700 dark:text-emerald-300",
+        "inline-flex shrink-0 items-center rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0 text-[11px] font-semibold leading-4 tracking-wider text-emerald-700 dark:text-emerald-300",
         className,
       )}
       title="24 小时内新增"
       aria-label="24 小时内新增"
     >
-      NEW
+      新
     </span>
   );
 }

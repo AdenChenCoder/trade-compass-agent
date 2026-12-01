@@ -72,6 +72,9 @@ trade-compass service verify --json
 ```
 
 Restore and import commands preview changes unless `--force` is supplied.
+When an archive replaces the active rules in a different format, the preview
+lists the superseded rules files that will be removed. Applying the archive
+first creates a backup of current state.
 
 ## Compatibility aliases
 

@@ -168,6 +168,7 @@ export interface PortfolioResponse {
 export interface PaperTradeCreate {
   symbol: string;
   account: AccountKind;
+  expected_account_id?: string;
   side: TradeSide;
   quantity: number;
   price: number;
@@ -297,7 +298,7 @@ export interface CustomJob {
 export interface JobRun {
   id: string;
   job_id: string;
-  status: "queued" | "running" | "completed" | "degraded" | "failed" | "skipped" | "timed_out";
+  status: "queued" | "running" | "completed" | "degraded" | "failed" | "skipped" | "timed_out" | "interrupted";
   started_at: string;
   finished_at?: string | null;
   ok: boolean;

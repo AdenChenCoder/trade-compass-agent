@@ -46,14 +46,29 @@ def _stack() -> MarketStack:
 
 
 def _rules_response(store: RulesStore) -> s.RulesResponse:
-    entries = store.list_entries()
-    return s.RulesResponse(
-        content=store.read_for_prompt(),
-        entries=[ser.to_rule_entry_payload(item) for item in entries],
-        chars_used=store.chars_used(),
-        limit=store.char_limit,
-        version=store.version(),
-    )
+    with store.transaction():
+        entries = store.list_entries()
+        return s.RulesResponse(
+            content=store.read_for_prompt(),
+            entries=[ser.to_rule_entry_payload(item) for item in entries],
+            chars_used=store.chars_used(),
+            limit=store.char_limit,
+            version=store.version(),
+        )
+
+
+def _raise_rule_mutation_error(result: dict) -> None:
+    code = result.get("code")
+    if code == "conflict":
+        headers = {"X-Rules-Version": str(result["version"])} if result.get("version") else None
+        raise HTTPException(
+            status_code=412,
+            detail="规则已被其他会话更新，请核对最新内容后再保存。",
+            headers=headers,
+        )
+    if code == "not_found":
+        raise HTTPException(status_code=404, detail=result.get("error", "Rule not found"))
+    raise HTTPException(status_code=400, detail=result.get("error", "Failed to update rules"))
 
 
 def _rules_store() -> RulesStore:
@@ -453,6 +468,19 @@ def update_autonomous_trading(body: s.AutonomousTradingSettings):
     return {"enabled": enabled}
 
 
+@router.get("/portfolio/buy-quantity-step")
+def portfolio_buy_quantity_step(symbol: str) -> dict[str, int]:
+    from trade_compass_agent.data.providers import ProviderError, split_symbol
+    from trade_compass_agent.portfolio.market_rules import infer_market_rules
+
+    try:
+        _, code = split_symbol(symbol)
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail="请输入有效的证券代码") from exc
+    rules = infer_market_rules(code)
+    return {"minimum": rules.min_lot, "step": 1 if rules.board in ("科创板", "北交所") else rules.min_lot}
+
+
 @router.post(
     "/portfolio/trades",
     response_model=s.PortfolioResponse,
@@ -501,11 +529,22 @@ def create_portfolio_trade(body: s.PaperTradeCreate):
     )
     try:
         from trade_compass_agent.portfolio.trading_policy import require_single_account
-        portfolio_store.record(
-            trade,
-            skip_t1=True,
-            before_record=lambda _portfolio: require_single_account(config.data_dir, account),
-        )
+
+        def check_account(_portfolio):
+            try:
+                selected = require_single_account(config.data_dir, account)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="原账户已变更，请重新选择成交账户") from exc
+            if selected.id != body.expected_account_id:
+                raise HTTPException(status_code=409, detail="原账户已变更，请重新选择成交账户")
+
+        if body.expected_account_id is None:
+            portfolio_store.record(
+                trade, skip_t1=True,
+                before_record=lambda _portfolio: require_single_account(config.data_dir, account),
+            )
+        else:
+            portfolio_store.record(trade, skip_t1=True, before_validate=check_account)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     from trade_compass_agent.memory.decision_reconciler import reconcile_decisions
@@ -718,28 +757,23 @@ def get_rules(response: Response) -> s.RulesResponse:
     return payload
 
 
-@router.put("/rules", response_model=s.RulesResponse, responses={412: {"model": s.ErrorResponse}})
-def replace_rules(body: s.RulesReplace, request: Request, response: Response) -> s.RulesResponse:
+@router.post(
+    "/rules/entries",
+    response_model=s.RulesResponse,
+    responses={400: {"model": s.ErrorResponse}, 412: {"model": s.ErrorResponse}},
+)
+def add_rule_entry(
+    body: s.RuleEntryCreate,
+    request: Request,
+    response: Response,
+) -> s.RulesResponse:
     store = _rules_store()
     expected = request.headers.get("if-match")
-    current = store.version()
-    if expected and expected != current:
-        raise HTTPException(status_code=412, detail="RULES.md version mismatch")
-    result = store.replace_all(body.content, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error", "Failed to replace rules"))
-    payload = _rules_response(store)
-    response.headers["X-Rules-Version"] = payload.version
-    return payload
-
-
-@router.post("/rules/entries", response_model=s.RulesResponse)
-def add_rule_entry(body: s.RuleEntryCreate, response: Response) -> s.RulesResponse:
-    store = _rules_store()
-    result = store.add(body.text, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error", "Failed to add rule"))
-    payload = _rules_response(store)
+    with store.transaction():
+        result = store.add(body.text, actor="web", expected_version=expected or None)
+        if not result.get("ok"):
+            _raise_rule_mutation_error(result)
+        payload = _rules_response(store)
     response.headers["X-Rules-Version"] = payload.version
     return payload
 
@@ -747,14 +781,39 @@ def add_rule_entry(body: s.RuleEntryCreate, response: Response) -> s.RulesRespon
 @router.patch(
     "/rules/entries/{entry_id}",
     response_model=s.RulesResponse,
-    responses={404: {"model": s.ErrorResponse}},
+    responses={
+        400: {"model": s.ErrorResponse},
+        404: {"model": s.ErrorResponse},
+        412: {"model": s.ErrorResponse},
+    },
 )
-def update_rule_entry(entry_id: str, body: s.RuleEntryUpdate, response: Response) -> s.RulesResponse:
+def update_rule_entry(
+    entry_id: str,
+    body: s.RuleEntryUpdate,
+    request: Request,
+    response: Response,
+) -> s.RulesResponse:
     store = _rules_store()
-    result = store.replace(entry_id, body.text, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=404, detail=result.get("error", "Rule not found"))
-    payload = _rules_response(store)
+    expected = request.headers.get("if-match")
+    with store.transaction():
+        result = (
+            store.replace(
+                entry_id,
+                body.text,
+                actor="web",
+                expected_version=expected or None,
+            )
+            if body.text is not None
+            else store.set_enabled(
+                entry_id,
+                body.enabled,
+                actor="web",
+                expected_version=expected or None,
+            )
+        )
+        if not result.get("ok"):
+            _raise_rule_mutation_error(result)
+        payload = _rules_response(store)
     response.headers["X-Rules-Version"] = payload.version
     return payload
 
@@ -762,14 +821,20 @@ def update_rule_entry(entry_id: str, body: s.RuleEntryUpdate, response: Response
 @router.delete(
     "/rules/entries/{entry_id}",
     response_model=s.RulesResponse,
-    responses={404: {"model": s.ErrorResponse}},
+    responses={404: {"model": s.ErrorResponse}, 412: {"model": s.ErrorResponse}},
 )
-def delete_rule_entry(entry_id: str, response: Response) -> s.RulesResponse:
+def delete_rule_entry(
+    entry_id: str,
+    request: Request,
+    response: Response,
+) -> s.RulesResponse:
     store = _rules_store()
-    result = store.remove(entry_id, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=404, detail=result.get("error", "Rule not found"))
-    payload = _rules_response(store)
+    expected = request.headers.get("if-match")
+    with store.transaction():
+        result = store.remove(entry_id, actor="web", expected_version=expected or None)
+        if not result.get("ok"):
+            _raise_rule_mutation_error(result)
+        payload = _rules_response(store)
     response.headers["X-Rules-Version"] = payload.version
     return payload
 

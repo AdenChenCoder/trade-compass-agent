@@ -153,12 +153,15 @@ describe("KlineMiniChart virtualized remount", () => {
     const before = chartMock.setOption.mock.calls[chartMock.setOption.mock.calls.length - 1][0];
     const style = vi.spyOn(window, "getComputedStyle").mockReturnValue({
       color: "rgb(162, 185, 188)", borderTopColor: "rgb(52, 80, 89)", backgroundColor: "rgb(24, 42, 48)",
+      getPropertyValue: (key: string) => key === "--market-up" ? "oklch(0.76 0.15 25)" : "oklch(0.77 0.15 150)",
     } as CSSStyleDeclaration);
     await act(async () => { setAppearance("glacier"); });
     const after = chartMock.setOption.mock.calls[chartMock.setOption.mock.calls.length - 1][0];
     expect(after.tooltip.textStyle.color).toBe("rgb(162, 185, 188)");
     expect(after.yAxis[0].splitLine.lineStyle.color).toBe("rgb(52, 80, 89)");
-    expect(after.series).toEqual(before.series);
+    expect(after.series.map((series: { name: string }) => series.name)).toEqual(before.series.map((series: { name: string }) => series.name));
+    expect(after.series[0].data).toEqual(before.series[0].data);
+    expect(after.series[0].itemStyle.color).toBe("oklch(0.76 0.15 25)");
     expect(fetchBarsMock).toHaveBeenCalledTimes(1);
     style.mockRestore();
     await act(async () => { setAppearance("ember"); });
@@ -171,4 +174,18 @@ describe("KlineMiniChart virtualized remount", () => {
     await mountChart();
     expect(fetchBarsMock).toHaveBeenCalledTimes(1);
   });
+});
+
+it("retries an explicit bar error and shows an empty state only after an empty response", async () => {
+  fetchBarsMock.mockRejectedValueOnce(new Error("行情服务暂不可用")).mockResolvedValueOnce({ bars: [] });
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await act(async () => root?.render(<QueryClientProvider client={client}><KlineMiniChart symbol="600519" /></QueryClientProvider>));
+  await act(async () => { await vi.waitFor(() => expect(container?.querySelector('[role="alert"]')?.textContent).toContain("行情服务暂不可用")); });
+  expect(container.textContent).not.toContain("暂无 600519 行情数据");
+  await act(async () => container?.querySelector("button")?.click());
+  await act(async () => { await vi.waitFor(() => expect(container?.textContent).toContain("暂无 600519 行情数据")); });
+  expect(container.querySelector('[role="alert"]')).toBeNull();
 });

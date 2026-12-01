@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { getPnlClassName, positivePrefix } from "@/lib/market-presentation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -112,7 +113,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       </p>
       <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-sm sm:grid-cols-4">
         {[
-          ["区间收益", `${result.total_return_pct.toFixed(2)}%`],
+          ["区间收益", `${positivePrefix(result.total_return_pct)}${result.total_return_pct.toFixed(2)}%`],
           ["最大回撤", `${result.max_drawdown_pct.toFixed(2)}%`],
           ["期末净值", money(result.final_value)],
           ["期末现金", money(result.cash)],
@@ -123,7 +124,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
         ].map(([label, value]) => (
           <div key={label}>
             <dt className="text-muted-foreground">{label}</dt>
-            <dd className="mt-1 font-medium tabular-nums">{value}</dd>
+            <dd className={cn("mt-1 font-medium tabular-nums", label === "区间收益" && getPnlClassName(result.total_return_pct))}>{value}</dd>
           </div>
         ))}
       </dl>
@@ -191,9 +192,9 @@ function ResearchResult({ run }: { run: ResearchRun }) {
                     trade.entry_price.toFixed(3),
                     trade.exit_price.toFixed(3),
                     money(trade.commission_total),
-                    money(trade.pnl),
+                    positivePrefix(trade.pnl) + money(trade.pnl),
                   ].map((value, column) => (
-                    <td key={column} className="px-2 py-2">
+                    <td key={column} className={cn("px-2 py-2", column === 6 && getPnlClassName(trade.pnl))}>
                       {value}
                     </td>
                   ))}
@@ -205,11 +206,11 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       ) : (
         <p className="text-sm text-muted-foreground">本区间没有已平仓交易。</p>
       )}
-      <ul className="space-y-1 rounded-md bg-muted/60 p-3 text-sm leading-relaxed text-muted-foreground">
+      {run.warnings.length ? <ul className="space-y-1 rounded-md bg-muted/60 p-3 text-sm leading-relaxed text-muted-foreground">
         {run.warnings.map((warning) => (
           <li key={warning}>{warning}</li>
         ))}
-      </ul>
+      </ul> : null}
     </section>
   );
 }

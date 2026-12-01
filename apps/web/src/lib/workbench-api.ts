@@ -118,6 +118,12 @@ export async function updateAutonomousTrading(enabled: boolean): Promise<Autonom
   }));
 }
 
+export async function fetchBuyQuantityStep(symbol: string, signal?: AbortSignal) {
+  const params = new URLSearchParams({ symbol });
+  const res = await fetch(`/api/portfolio/buy-quantity-step?${params}`, { signal });
+  return parseJson<{ minimum: number; step: number }>(res);
+}
+
 export async function postTrade(body: PaperTradeCreate): Promise<PortfolioResponse> {
   const res = await fetch("/api/portfolio/trades", {
     method: "POST",
@@ -218,53 +224,41 @@ export async function fetchForecast(
 
 export async function fetchRules(): Promise<RulesResponse> {
   const res = await fetch("/api/rules");
-  const body = await parseJson<RulesResponse & { rules?: Array<{ content?: string }> }>(res);
-  if (Array.isArray(body.entries)) return body;
-
-  const legacyContent = Array.isArray(body.rules)
-    ? body.rules.map((rule) => rule.content?.trim()).filter(Boolean).join("\n§\n")
-    : "";
-  return {
-    content: legacyContent,
-    entries: [],
-    chars_used: legacyContent.length,
-    limit: 4000,
-    version: "",
-  };
+  return parseJson<RulesResponse>(res);
 }
 
-export async function replaceRules(content: string, version?: string): Promise<RulesResponse> {
+export async function addRuleEntry(text: string, version?: string): Promise<RulesResponse> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (version) headers["If-Match"] = version;
-  const res = await fetch("/api/rules", {
-    method: "PUT",
-    headers,
-    body: JSON.stringify({ content }),
-  });
-  return parseJson<RulesResponse>(res);
-}
-
-export async function addRuleEntry(text: string): Promise<RulesResponse> {
   const res = await fetch("/api/rules/entries", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ text }),
   });
   return parseJson<RulesResponse>(res);
 }
 
-export async function updateRuleEntry(id: string, text: string): Promise<RulesResponse> {
+export async function updateRuleEntry(
+  id: string,
+  change: { text: string } | { enabled: boolean },
+  version?: string,
+): Promise<RulesResponse> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (version) headers["If-Match"] = version;
   const res = await fetch(`/api/rules/entries/${encodeURIComponent(id)}`, {
     method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    headers,
+    body: JSON.stringify(change),
   });
   return parseJson<RulesResponse>(res);
 }
 
-export async function deleteRuleEntry(id: string): Promise<RulesResponse> {
+export async function deleteRuleEntry(id: string, version?: string): Promise<RulesResponse> {
+  const headers: Record<string, string> = {};
+  if (version) headers["If-Match"] = version;
   const res = await fetch(`/api/rules/entries/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    headers,
   });
   return parseJson<RulesResponse>(res);
 }

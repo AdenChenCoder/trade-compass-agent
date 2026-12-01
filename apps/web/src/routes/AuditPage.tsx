@@ -1,7 +1,7 @@
 import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpRight, ClipboardList, FileSearch, Search, X } from "lucide-react";
+import { ChevronRight, ClipboardList, FileSearch, Search, X } from "lucide-react";
 import { PageHeading } from "@/components/layout/PageHeading";
 import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { Badge } from "@/components/ui/badge";
@@ -10,6 +10,15 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { fetchAudit, fetchAuditEvent } from "@/lib/workbench-api";
+
+const AUDIT_EVENT_LABELS: Record<string, string> = {
+  agent_turn: "对话执行",
+  recommendation: "研究建议",
+  trading_signal: "交易信号",
+  decision: "交易决策",
+  review: "规则复查",
+  unknown: "未分类",
+};
 
 function formatTime(iso: string): string {
   const date = new Date(iso);
@@ -26,7 +35,7 @@ export function AuditPage() {
   const detailQuery = useQuery({ queryKey: ["audit", selectedId], queryFn: () => fetchAuditEvent(selectedId!), enabled: Boolean(selectedId) });
   const records = auditQuery.data ?? [];
   const term = search.trim().toLowerCase();
-  const filtered = records.filter(event => `${event.id} ${event.event_type} ${event.summary}`.toLowerCase().includes(term));
+  const filtered = records.filter(event => `${event.id} ${event.event_type} ${AUDIT_EVENT_LABELS[event.event_type] ?? ""} ${event.summary}`.toLowerCase().includes(term));
   const detail = detailQuery.data ?? records.find(event => event.id === selectedId);
   useEffect(() => {
     if (selectedId && window.innerWidth < 1024) {
@@ -36,7 +45,7 @@ export function AuditPage() {
   }, [selectedId, detailQuery.isPending]);
 
   return <div className="workspace-page audit-page"><div className="page-container">
-    <PageHeading title="审计回放" icon={ClipboardList} />
+    <PageHeading title="审计回放" icon={FileSearch} />
     <div className="collection-workspace audit-workspace">
       <section ref={libraryRef} tabIndex={-1} className="collection-library" aria-label="审计事件">
         <div className="collection-toolbar">
@@ -48,8 +57,8 @@ export function AuditPage() {
           : !records.length ? <EmptyState icon={ClipboardList} title="还没有审计记录" description="推荐与决策产生的记录会展示在这里，可逐条回看。" />
           : !filtered.length ? <EmptyState icon={Search} title="没有匹配的记录" description="搜索范围为当前加载的最近记录。" action={<Button size="sm" variant="outline" onClick={() => setSearch("")}>清除搜索</Button>} />
           : <Table><TableHeader><TableRow><TableHead>时间 / 类型</TableHead><TableHead>事件摘要</TableHead></TableRow></TableHeader><TableBody>{filtered.map(event => <TableRow key={event.id} data-selected={selectedId === event.id}>
-            <TableCell><div className="audit-event-time"><time dateTime={event.timestamp}>{formatTime(event.timestamp)}</time><Badge variant="secondary">{event.event_type}</Badge></div></TableCell>
-            <TableCell><button className="audit-event-open" aria-controls="audit-detail" aria-pressed={selectedId === event.id} onClick={() => setSelectedId(event.id)}><span>{event.summary || event.id}</span><ArrowUpRight size={16} aria-hidden="true" /></button></TableCell>
+            <TableCell><div className="audit-event-time"><time dateTime={event.timestamp}>{formatTime(event.timestamp)}</time><Badge variant="secondary">{AUDIT_EVENT_LABELS[event.event_type] ?? event.event_type}</Badge></div></TableCell>
+            <TableCell><button className="audit-event-open" aria-controls="audit-detail" aria-pressed={selectedId === event.id} onClick={() => setSelectedId(event.id)}><span>{event.summary || event.id}</span><ChevronRight size={16} aria-hidden="true" /></button></TableCell>
           </TableRow>)}</TableBody></Table>}
         {auditQuery.isSuccess ? <p className="collection-footnote" role="status">显示 {filtered.length} / {records.length} 条记录</p> : null}
       </section>
@@ -59,7 +68,7 @@ export function AuditPage() {
           : detailQuery.isLoading && !detail ? <div className="collection-loading"><Skeleton className="h-48" /></div>
           : detailQuery.error ? <QueryNotice title="无法加载详情" error={detailQuery.error} retry={() => void detailQuery.refetch()} />
           : detail ? <motion.div key={selectedId} initial={{ opacity: 0, x: 10 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: .24 }} className="detail-pane-body">
-            <Badge variant="secondary">{detail.event_type}</Badge>
+            <Badge variant="secondary">{AUDIT_EVENT_LABELS[detail.event_type] ?? detail.event_type}</Badge>
             <h3 className="detail-title">{detail.summary}</h3>
             <dl className="record-facts"><div><dt>发生时间</dt><dd>{formatTime(detail.timestamp)}</dd></div><div><dt>记录 ID</dt><dd className="font-mono">{detail.id}</dd></div></dl>
             <h4 className="document-label">原始记录</h4><pre className="document-reader audit-payload">{JSON.stringify(detail.payload, null, 2)}</pre>

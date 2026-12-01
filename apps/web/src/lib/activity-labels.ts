@@ -28,7 +28,7 @@ export function activityLabelFromEvent(
   }
 
   if (event === "skill_loaded") {
-    return `load_skill(${String(data.name ?? "")})`;
+    return `加载技能：${String(data.name ?? "")}`;
   }
 
   if (event === "status" || event === "thinking") {

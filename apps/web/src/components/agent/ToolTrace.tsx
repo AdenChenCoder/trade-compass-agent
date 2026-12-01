@@ -1,3 +1,4 @@
+import { executionLabels } from "../../../../shared/execution-labels";
 import {
   ChevronRight,
   FileText,
@@ -60,12 +61,12 @@ export function ToolTrace({ entries }: { entries: ToolTraceEntry[] }) {
                           : "outline"
                     }
                   >
-                    {entry.status}
+                    {executionLabels[entry.status] ?? "状态未知"}
                   </Badge>
                 </span>
               </div>
               {entry.preview ? (
-                <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-background/60 p-2 font-mono text-[10px] text-muted-foreground">
+                <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all rounded bg-background/60 p-2 font-mono text-[11px] text-muted-foreground">
                   {entry.preview}
                 </pre>
               ) : null}

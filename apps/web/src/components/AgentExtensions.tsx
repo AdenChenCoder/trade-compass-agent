@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, Folder, Plug, Server, Sparkles } from "lucide-react";
 import { QueryNotice } from "@/components/layout/WorkspaceState";
@@ -34,6 +35,7 @@ export function AgentExtensions() {
         <span className="extension-section-icon" aria-hidden="true"><Sparkles size={20} strokeWidth={1.6} /></span>
         <h2 id="available-skills-title">可用技能</h2>
         {skillsQuery.isSuccess ? <span className="extension-count">{skills.length} 项</span> : null}
+        <Link className="ml-auto text-sm text-primary hover:underline" to="/skills">管理与阅读技能全文</Link>
       </header>
       {skillsQuery.isPending ? <ExtensionLoading label="正在加载技能" /> : skillsQuery.error ? <QueryNotice title="无法加载技能" error={skillsQuery.error} retry={() => void skillsQuery.refetch()} /> : skills.length === 0 ? <div className="extension-empty"><Sparkles size={20} strokeWidth={1.4} aria-hidden="true" /><p>暂无已加载的技能</p></div> : <ul className="extension-skill-list">
         {skills.map(skill => <li key={skill.name} className="extension-skill">

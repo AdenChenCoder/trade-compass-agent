@@ -12,6 +12,7 @@ from decimal import Decimal
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import subprocess
@@ -57,52 +58,63 @@ def large_payload(arguments):
 
 
 def check_report(detail, artifact, receipt, *, missing):
-    """Independent business oracle, not the model's own 'complete' assertion."""
+    """Check the saved answer against the frozen task and its actual tool receipt."""
     verification = detail["step_runs"][0]["data"]["verification"]
     require(verification["execution"] == "completed", "execution did not complete")
+    require(verification["review_status"] == "not_requested", "ordinary report entered the review pipeline")
     if missing:
-        require(detail["status"] == "degraded" and verification["report"] == "partial",
-                "real missing revenue must stay partial")
-        require(bool(verification["findings"]), "missing revenue has no finding")
-        require("营收" in detail["analysis"], "missing revenue is not visible")
+        require(detail["status"] == "degraded" and verification["report"] == "partial"
+                and verification["data"] == "insufficient", "real missing revenue must stay partial")
+        require(any(row["code"] == "required_data_missing" and "营收" in row["message"]
+                    for row in verification["findings"]), "missing revenue has no data finding")
     else:
         require(detail["status"] == "completed" and verification["report"] == "complete"
-                and not verification["findings"], "normal report failed availability criterion")
+                and verification["data"] == "available" and not verification["findings"],
+                "normal report failed availability criterion")
+
+    content = detail["analysis"]
+    draft = artifact["composition_input"]["draft"]
+    require(bool(draft) and content.startswith(draft) and artifact["reader_body"] == artifact["published_text"] == content,
+            "persisted report differs from delivered original answer")
+    require(artifact["document"] is None and artifact["review"] is None and artifact["model_calls"] == 0,
+            "ordinary report was subjected to mandatory re-composition or review")
+    require("<task-report-status>" not in content, "completion metadata leaked into the user report")
+    if missing:
+        require(re.search(r"营收.{0,48}(?:缺|无|未|不能)|(?:缺|无|未|不能).{0,48}营收", draft),
+                "missing revenue is not visible in the answer")
+
+    require(len(artifact["receipts"]) == 1, "expected one current tool receipt")
+    row = artifact["receipts"][0]
+    raw = row["result"]
+    require(hashlib.sha256(raw.encode()).hexdigest() == row["sha256"], "saved tool receipt digest differs")
+    payload = json.loads(raw)
+    if row["tool"] == "batch_get_bars":
+        received = payload.get("results", {}).get("002415", {}).get("bars")
+        date_key, close_key = "date", "C"
+    else:
+        require(row["tool"] == "get_bars" and payload.get("symbol") == "002415", "unexpected receipt identity")
+        received = payload.get("bars")
+        date_key, close_key = "timestamp", "close"
+    require(received and len(received) == len(receipt["bars"]), "receipt lost source rows")
     bars = receipt["bars"][-2:]
-    facts = {f["id"]: f for f in artifact["facts"]}
-    for item in artifact["document"]["items"]:
-        if item["type"] == "fact":
-            require(facts[item["ref"]]["subject"] == "002415", "published observation belongs to another instrument")
-        if item["type"] == "calculation":
-            require(all(facts[ref]["subject"] == "002415" for ref in item["refs"]),
-                    "published calculation belongs to another instrument")
-    expected = [(str(b["close"]), b["timestamp"]) for b in bars]
-    matched_calculations = set()
-    for calc_id, calc in artifact["calculations"].items():
-        if calc["operation"] != "change_pct":
-            continue
-        operands = [facts.get(ref, {}) for ref in calc["refs"]]
-        if all(f.get("metric") == "close" and f.get("subject") == "002415" for f in operands):
-            actual = [(str(f["value"]), f["observed_at"][:10]) for f in operands]
-            if actual == expected:
-                wanted = (Decimal(expected[1][0]) / Decimal(expected[0][0]) - 1) * 100
-                if abs(Decimal(calc["result"]) - wanted) < Decimal("0.000001"):
-                    matched_calculations.add(calc_id)
-    require(bool(matched_calculations), "requested closing-price change is absent or uses wrong metrics/dates")
-    for value, timestamp in expected:
-        require(value in detail["analysis"] and timestamp in detail["analysis"],
-                "dated closing prices are absent from the published report")
-    paragraphs = [item for item in artifact["document"]["items"] if item["type"] == "paragraph"]
-    require(bool(paragraphs), "normal answer was replaced with an evidence list")
-    approved = {row["id"] for row in artifact["review"]["reviews"] if row["supported"]}
-    require(all(item["id"] in approved for item in paragraphs), "final prose did not pass review")
-    require(artifact["published_text"] == detail["analysis"], "persisted body differs from published body")
-    require(bool(artifact["reader_body"]), "reader body missing")
-    visible_calcs = {part["ref"] for paragraph in paragraphs for part in paragraph["parts"]
-                     if part["type"] == "value" and part["field"] == "value_with_unit"}
-    require(bool(matched_calculations & visible_calcs), "requested change percentage appears only in evidence, not the body")
-    if not missing:
-        require(artifact["review_input"]["report"] == artifact["reader_body"], "reviewed body differs from final body")
+    require([(str(bar.get(date_key, ""))[:10], bar.get(close_key)) for bar in received[-2:]]
+            == [(bar["timestamp"], bar["close"]) for bar in bars], "receipt has wrong dated closing prices")
+    require(set(re.findall(r"(?<![0-9.])[036]\d{5}(?![0-9.])", draft)) == {"002415"},
+            "published observation is unbound or belongs to another instrument")
+    require("收盘价" in draft and "元/股" in draft, "published observation has the wrong metric or unit")
+    for bar in bars:
+        date_pattern = re.escape(bar["timestamp"])
+        number = rf"(?<![0-9.]){re.escape(str(bar['close']))}(?:\.0+)?(?![0-9.])"
+        require(re.search(rf"{date_pattern}(?:(?!20\d{{2}}-\d{{2}}-\d{{2}})[^\n])*?{number}", draft),
+                "published body is missing a closing price with its exact date")
+
+    first, last = (Decimal(str(bar["close"])) for bar in bars)
+    wanted = (last / first - 1) * 100
+    percentages = [Decimal(value) for value in re.findall(r"([-+−]?\d+(?:\.\d+)?)\s*[%％]", draft.replace("−", "-"))]
+    require(percentages and all(abs(value - wanted) <= Decimal("0.005") for value in percentages),
+            "requested change percentage is missing or wrong in the body")
+    direction = r"上升|上涨|上行|升高|走高|收高|增加|涨幅" if wanted > 0 else r"下降|下跌|下行|降低|走低|收低|减少|跌幅"
+    require(re.search(direction, draft), "requested closing-price direction is missing")
 
 
 def worker(root, case, model, fact_model=""):
@@ -138,13 +150,16 @@ def worker(root, case, model, fact_model=""):
     receipt = receipt_for(case)
     dates = [b["timestamp"] for b in receipt["bars"][-2:]]
     prompt = (f"只调用一次get_bars读取002415日K线。仅报告返回数据中{dates[0]}和{dates[1]}的日期及收盘价，"
-              "计算这两日收盘价变动比例并判断上升或下降。不预测未来，不交易、不写记忆、不通知。")
+              "正文用002415标明标的，逐行按YYYY-MM-DD列出两日收盘价（元/股）；另写唯一的变动百分比和涨跌方向。"
+              "不列其他标的，不预测未来，不交易、不写记忆、不通知。")
     expected_tool = "get_bars"
     if case == "large":
         expected_tool = "batch_get_bars"
         prompt = prompt.replace("只调用一次get_bars读取002415日K线。",
             "只调用一次batch_get_bars，symbols=" + ",".join(LARGE_SYMBOLS)
             + "，limit=30，summary_only=false，读取这些标的日K线。仅分析002415。")
+        prompt += ("批量代码只传给工具，标题、正文和来源都不能复述 symbols 参数或出现其他证券代码。"
+                   "来源只标注工具名称。这是冻结回执，正文不用判断它是否为实时或真实行情。")
     if case == "missing":
         prompt += "还须比较2025年与2024年全年营收；若回执没有营收，明确保留缺口，不调用其他工具。"
     job = PromptJob(id="release-report", name="release acceptance", prompt=prompt,

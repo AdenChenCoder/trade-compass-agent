@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class _AttrBase(BaseModel):
@@ -132,6 +132,7 @@ class PaperTradeCreate(BaseModel):
     signal_id: str | None = None
     symbol: str
     account: str
+    expected_account_id: str | None = None
     side: Literal["buy", "sell"]
     quantity: int
     price: float
@@ -293,16 +294,19 @@ class RulesResponse(BaseModel):
     version: str
 
 
-class RulesReplace(BaseModel):
-    content: str
-
-
 class RuleEntryCreate(BaseModel):
     text: str
 
 
 class RuleEntryUpdate(BaseModel):
-    text: str
+    text: str | None = None
+    enabled: bool | None = Field(None, strict=True)
+
+    @model_validator(mode="after")
+    def require_one_change(self):
+        if (self.text is None) == (self.enabled is None):
+            raise ValueError("Provide either text or enabled")
+        return self
 
 
 class RulePerformanceRowPayload(_AttrBase):

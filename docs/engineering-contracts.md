@@ -20,6 +20,15 @@ Original tool failures, unavailable data and uncertain mutation outcomes retain
 their real statuses. Authorization, tool permissions, cancellation and trading
 execution controls remain at their existing execution boundaries.
 
+For custom scheduled reports, the same answer can declare which required items
+remain unfinished. The report is still delivered in the model's original prose.
+An unavailable required input marks the report partial and its data insufficient,
+while successfully executed steps remain completed. Missing optional inputs do
+not make the report partial. An absent or invalid declaration leaves completion
+unknown. This is the agent's completion declaration, not independent review or
+evidence that every statement is supported. The declaration stays out of the report
+shown to users.
+
 History stores the original answer and immutable tool receipts. The newly added
 blanket factual-review gate on all memory writes is withdrawn: ordinary
 interactive notes and user preferences retain their previous write path rather

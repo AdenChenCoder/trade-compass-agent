@@ -109,7 +109,7 @@ it('keeps selected image order despite reverse completion and blocks incomplete 
   await uploads.finish(1, 'data:image/png;base64,SECOND');
   await submit(); expect(requests).toHaveLength(0);
   await uploads.finish(0, 'data:image/png;base64,FIRST');
-  expect(element.querySelectorAll('[aria-label="移除附件"]')).toHaveLength(2);
+  expect(element.querySelectorAll('[aria-label^="移除附件 "]')).toHaveLength(2);
   await submit();
   expect(requests[0].attachments.map(item => item.content)).toEqual(['FIRST', 'SECOND']);
 });
@@ -121,7 +121,7 @@ it('retains the draft and existing attachment when a new file read fails', async
   await uploads.select([new File(['b'], 'failed.png', { type: 'image/png' })]);
   await act(async () => { uploads.readers[1].onerror?.(); });
   expect(element.querySelector('textarea')!.value).toBe('保留草稿');
-  expect(element.querySelectorAll('[aria-label="移除附件"]')).toHaveLength(1);
+  expect(element.querySelectorAll('[aria-label^="移除附件 "]')).toHaveLength(1);
   expect(element.textContent).not.toContain('正在读取附件');
 });
 
@@ -131,7 +131,7 @@ it('does not move pending attachments into a newly selected conversation', async
   const newChat = [...element.querySelectorAll('button')].find(button => button.textContent?.includes('新对话'))!;
   await act(async () => { newChat.click(); });
   await uploads.finish(0, 'data:image/png;base64,OLD');
-  expect(element.querySelectorAll('[aria-label="移除附件"]')).toHaveLength(0);
+  expect(element.querySelectorAll('[aria-label^="移除附件 "]')).toHaveLength(0);
   expect(element.textContent).not.toContain('正在读取附件');
 });
 
@@ -293,4 +293,29 @@ it('fills a welcome question without sending and never replaces an existing draf
   expect(element.querySelector('.welcome-prompts')).toBeNull();
   await uploads.finish(0, 'data:image/png;base64,FIRST');
   expect(element.querySelector('.welcome-prompts')).toBeNull();
+});
+
+it("sends only a committed Enter and leaves composition and Shift + Enter to the input", async () => {
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  const existingFetch = fetch;
+  const sent: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
+    if (path.endsWith('/turn') && options?.method === 'POST') {
+      sent.push(JSON.parse(options.body as string).message);
+      return Response.json({ session_id: 'original', turn_id: 'ime', summary: '收到', sections: [] });
+    }
+    return existingFetch(path, options);
+  }));
+  await draft('分析一下贵州茅台');
+  const press = async (options: KeyboardEventInit) => {
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options });
+    await act(async () => { element.querySelector('textarea')!.dispatchEvent(event); });
+    return event;
+  };
+  expect((await press({ isComposing: true })).defaultPrevented).toBe(false);
+  expect((await press({ keyCode: 229 })).defaultPrevented).toBe(false);
+  expect((await press({ shiftKey: true })).defaultPrevented).toBe(false);
+  expect(sent).toEqual([]);
+  expect((await press({})).defaultPrevented).toBe(true);
+  expect(sent).toEqual(['分析一下贵州茅台']);
 });

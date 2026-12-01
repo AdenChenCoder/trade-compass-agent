@@ -1,6 +1,10 @@
-import { EmptyState } from "@/components/layout/WorkspaceState";
+import { ApiError } from "@/lib/agent-api";
+import { ConfirmButton } from "@/components/ui/ConfirmButton";
+import { getPnlClassName, positivePrefix } from "@/lib/market-presentation";
+import { accountKindLabel, ACCOUNT_KIND_OPTIONS } from "@/lib/account-labels";
+import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { PageHeading } from "@/components/layout/PageHeading";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Briefcase, Loader2, Pencil, PlusCircle, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
@@ -30,6 +34,7 @@ import {
   createAccount,
   deleteAccount,
   fetchAccounts,
+  fetchBuyQuantityStep,
   fetchPortfolio,
   postTrade,
   updateAccount,
@@ -67,22 +72,19 @@ function formatTime(iso: string): string {
   });
 }
 
-function pnlClass(value: number): string {
-  if (value > 0) return "text-red-600 dark:text-red-400";
-  if (value < 0) return "text-emerald-600 dark:text-emerald-400";
-  return "text-muted-foreground";
+function formatPnl(value: number): string {
+  return positivePrefix(value) + formatMoney(value);
+}
+
+function focusTradeForm() {
+  const quantity = document.getElementById("trade-qty");
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  quantity?.focus({ preventScroll: true });
+  document.getElementById("trade-form")?.scrollIntoView({ behavior: reduceMotion ? "instant" : "smooth", block: "center" });
 }
 
 const selectClassName =
   "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2";
-
-const ACCOUNT_KIND_OPTIONS: { value: AccountKind; label: string }[] = [
-  { value: "short_stock", label: "短线股票" },
-  { value: "etf_rotation", label: "ETF 轮动" },
-  { value: "mid_term", label: "中线" },
-  { value: "long_term", label: "长线" },
-  { value: "mixed", label: "混合" },
-];
 
 export function PortfolioPage() {
   const queryClient = useQueryClient();
@@ -113,10 +115,52 @@ export function PortfolioPage() {
 
   // Trade form state
   const [symbol, setSymbol] = useState("");
-  const [account, setAccount] = useState<AccountKind>("short_stock");
+  const [tradeAccountId, setTradeAccountId] = useState<string | null>(null);
   const [side, setSide] = useState<TradeSide>("buy");
   const [quantity, setQuantity] = useState("");
   const [price, setPrice] = useState("");
+  const [accountChanged, setAccountChanged] = useState(false);
+
+  useEffect(() => {
+    if (tradeAccountId !== null || !accountsQuery.data?.length) return;
+    const preferred = accountsQuery.data.find(account => account.kind === "short_stock") ?? accountsQuery.data[0];
+    setTradeAccountId(preferred.id);
+  }, [accountsQuery.data, tradeAccountId]);
+
+  const tradeAccount = accounts.find(account => account.id === tradeAccountId);
+  const tradeSymbol = symbol.trim();
+  const quantityStep = useQuery({
+    queryKey: ["buy-quantity-step", tradeSymbol],
+    queryFn: ({ signal }) => fetchBuyQuantityStep(tradeSymbol, signal),
+    enabled: side === "buy" && /\d{6}/.test(tradeSymbol),
+    retry: false,
+    staleTime: Infinity,
+  });
+  const parsedQuantity = Number(quantity);
+  const validQuantity = Number.isSafeInteger(parsedQuantity) && parsedQuantity > 0;
+  const validPrice = Number.isFinite(Number(price)) && Number(price) > 0;
+
+  function chooseTradeAccount(id: string) {
+    setTradeAccountId(id);
+    setAccountChanged(false);
+  }
+
+  function prefillTradeAccount(kind: AccountKind) {
+    const selected = accounts.find(account => account.kind === kind);
+    if (!selected) {
+      toast.error("无法找到该持仓的成交账户");
+      return false;
+    }
+    chooseTradeAccount(selected.id);
+    return true;
+  }
+
+  function adjustBuyQuantity(direction: 1 | -1) {
+    const rules = quantityStep.data;
+    if (!rules) return;
+    const next = validQuantity ? parsedQuantity + direction * rules.step : rules.minimum;
+    setQuantity(String(Math.max(rules.minimum, next)));
+  }
 
   const createMutation = useMutation({
     mutationFn: createAccount,
@@ -160,7 +204,13 @@ export function PortfolioPage() {
       setQuantity("");
       setPrice("");
     },
-    onError: (err: Error) => toast.error(err.message || "提交失败"),
+    onError: (err: Error) => {
+      if (err instanceof ApiError && err.status === 409) {
+        setAccountChanged(true);
+        void queryClient.invalidateQueries({ queryKey: ["accounts"] });
+      }
+      toast.error(err.message || "提交失败");
+    },
   });
 
   const handleCreateSubmit = (e: React.FormEvent) => {
@@ -188,12 +238,13 @@ export function PortfolioPage() {
 
   const handleTradeSubmit = (event: React.FormEvent) => {
     event.preventDefault();
-    const qty = Number.parseInt(quantity, 10);
-    const px = Number.parseFloat(price);
-    if (!symbol.trim()) { toast.error("请输入代码"); return; }
-    if (!Number.isFinite(qty) || qty <= 0) { toast.error("请输入有效数量"); return; }
-    if (!Number.isFinite(px) || px <= 0) { toast.error("请输入有效价格"); return; }
-    tradeMutation.mutate({ symbol: symbol.trim(), account, side, quantity: qty, price: px });
+    if (!tradeSymbol) { toast.error("请输入代码"); return; }
+    if (!tradeAccount || accountChanged) { toast.error("请选择成交账户"); return; }
+    if (!validQuantity) { toast.error("请输入正整数数量"); return; }
+    if (!validPrice) { toast.error("请输入有效价格"); return; }
+    if (tradeMutation.isPending) return;
+    tradeMutation.mutate({ symbol: tradeSymbol, account: tradeAccount.kind, expected_account_id: tradeAccount.id,
+      side, quantity: parsedQuantity, price: Number(price) });
   };
 
   const createKind = availableAccountKinds.some((option) => option.value === newAccount.kind)
@@ -228,28 +279,13 @@ export function PortfolioPage() {
             }}>
             <PlusCircle className="mr-1 h-4 w-4" />
             {availableAccountKinds.length === 0 && !accountsQuery.isLoading && !accountsQuery.error
-              ? "账户类型已用完" : "新建账户"}
+              ? "已创建全部类型账户" : "新建账户"}
           </Button>
         } />
 
         <AutonomousTradingControl />
 
-        {portfolioQuery.isLoading && (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" /> 加载中…
-          </div>
-        )}
-
-        {portfolioQuery.error && (
-          <Card className="border-destructive/40">
-            <CardHeader>
-              <CardTitle className="text-base text-destructive">无法加载持仓</CardTitle>
-              <CardDescription>
-                {portfolioQuery.error instanceof Error ? portfolioQuery.error.message : "未知错误"}
-              </CardDescription>
-            </CardHeader>
-          </Card>
-        )}
+        {portfolioQuery.error ? <QueryNotice title="无法加载持仓" error={portfolioQuery.error} retry={() => void portfolioQuery.refetch()} /> : null}
 
         {/* Create account form */}
         {showCreateForm && (
@@ -283,7 +319,7 @@ export function PortfolioPage() {
                   <Input id="create-account-description" placeholder="可选" value={newAccount.description} onChange={(e) => setNewAccount({ ...newAccount, description: e.target.value })} />
                 </div>
                 <div className="space-y-1">
-                  <label htmlFor="create-account-capital" className="text-xs font-medium text-muted-foreground">资金</label>
+                  <label htmlFor="create-account-capital" className="text-xs font-medium text-muted-foreground">初始资金（元）</label>
                   <Input id="create-account-capital" type="number" min={0} step={10000} placeholder="300000" value={newAccount.capital} onChange={(e) => setNewAccount({ ...newAccount, capital: e.target.value })} />
                 </div>
                 <div className="flex items-end">
@@ -301,7 +337,7 @@ export function PortfolioPage() {
           <Card>
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between">
-                <CardTitle className="text-base">编辑账户: {editingAccount.name}</CardTitle>
+                <CardTitle className="text-base">编辑账户：{editingAccount.name}</CardTitle>
                 <Button size="icon" variant="ghost" onClick={() => setEditingAccount(null)} aria-label="关闭编辑账户">
                   <X className="h-4 w-4" />
                 </Button>
@@ -318,7 +354,7 @@ export function PortfolioPage() {
                   <Input id="edit-account-description" value={editForm.description} onChange={(e) => setEditForm({ ...editForm, description: e.target.value })} />
                 </div>
                 <div className="space-y-1">
-                  <label htmlFor="edit-account-capital" className="text-xs font-medium text-muted-foreground">资金</label>
+                  <label htmlFor="edit-account-capital" className="text-xs font-medium text-muted-foreground">账户资金（元）</label>
                   <Input id="edit-account-capital" type="number" min={0} step={10000} value={editForm.capital} onChange={(e) => setEditForm({ ...editForm, capital: e.target.value })} />
                 </div>
                 <div className="flex items-end">
@@ -353,7 +389,7 @@ export function PortfolioPage() {
                             <NewBadge createdAt={acct.created_at} />
                           </CardTitle>
                           <CardDescription className="font-mono text-xs">
-                            {acct.kind}
+                            {accountKindLabel(acct.kind)}
                           </CardDescription>
 
                         </div>
@@ -369,18 +405,18 @@ export function PortfolioPage() {
                           >
                             <Pencil className="h-3 w-3" /><span className="sr-only">编辑账户 {acct.name}</span>
                           </Button>
-                          <Button
+                          <ConfirmButton
                             size="icon"
                             variant="ghost"
-                            className="h-7 w-7 text-destructive hover:text-destructive"
-                            onClick={() => {
-                              if (confirm(`确认删除账户「${acct.name}」？`)) {
-                                deleteMutation.mutate(acct.id);
-                              }
-                            }}
+                            className="h-8 w-8 text-destructive hover:text-destructive"
+                            title={`删除账户「${acct.name}」？`}
+                            description="账户将从列表中移除。有持仓的账户无法删除。"
+                            confirmLabel="删除账户"
+                            disabled={deleteMutation.isPending}
+                            onConfirm={() => deleteMutation.mutate(acct.id)}
                           >
                             <Trash2 className="h-3 w-3" /><span className="sr-only">删除账户 {acct.name}</span>
-                          </Button>
+                          </ConfirmButton>
                         </div>
                       </div>
                       {acct.description && (
@@ -406,22 +442,22 @@ export function PortfolioPage() {
                       </div>
                       <div className="flex justify-between">
                         <span className="text-muted-foreground">未实现盈亏</span>
-                        <span className={pnlClass(summary?.unrealized_pnl ?? 0)}>
-                          {formatMoney(summary?.unrealized_pnl ?? 0)}
+                        <span className={getPnlClassName(summary?.unrealized_pnl ?? 0)}>
+                          {formatPnl(summary?.unrealized_pnl ?? 0)}
                           {(summary?.cost_basis ?? 0) > 0 && (
                             <span className="ml-1 text-xs">
-                              ({((summary?.unrealized_pnl ?? 0) / (summary?.cost_basis ?? 1) * 100).toFixed(2)}%)
+                              ({positivePrefix(summary?.unrealized_pnl ?? 0)}{((summary?.unrealized_pnl ?? 0) / (summary?.cost_basis ?? 1) * 100).toFixed(2)}%)
                             </span>
                           )}
                         </span>
                       </div>
                       <div className="flex justify-between">
                         <span className="text-muted-foreground">已实现盈亏</span>
-                        <span className={pnlClass(summary?.realized_pnl ?? 0)}>
-                          {formatMoney(summary?.realized_pnl ?? 0)}
+                        <span className={getPnlClassName(summary?.realized_pnl ?? 0)}>
+                          {formatPnl(summary?.realized_pnl ?? 0)}
                           {acct.capital > 0 && (summary?.realized_pnl ?? 0) !== 0 && (
                             <span className="ml-1 text-xs">
-                              ({((summary?.realized_pnl ?? 0) / acct.capital * 100).toFixed(2)}%)
+                              ({positivePrefix(summary?.realized_pnl ?? 0)}{((summary?.realized_pnl ?? 0) / acct.capital * 100).toFixed(2)}%)
                             </span>
                           )}
                         </span>
@@ -431,9 +467,9 @@ export function PortfolioPage() {
                         {(() => {
                           const total = (summary?.unrealized_pnl ?? 0) + (summary?.realized_pnl ?? 0);
                           return (
-                            <span className={pnlClass(total)}>
-                              {formatMoney(total)}
-                              {acct.capital > 0 && <span className="ml-1 text-xs">({(total / acct.capital * 100).toFixed(2)}%)</span>}
+                            <span className={getPnlClassName(total)}>
+                              {formatPnl(total)}
+                              {acct.capital > 0 && <span className="ml-1 text-xs">({positivePrefix(total)}{(total / acct.capital * 100).toFixed(2)}%)</span>}
                             </span>
                           );
                         })()}
@@ -501,40 +537,40 @@ export function PortfolioPage() {
                               <TableCell className="text-right">{formatMoney(pos.avg_cost)}</TableCell>
                               <TableCell className="text-right">{formatMoney(pos.last_price)}</TableCell>
                               <TableCell className="text-right">{formatMoney(pos.market_value)}</TableCell>
-                              <TableCell className={`text-right ${pnlClass(pos.unrealized_pnl)}`}>
-                                {formatMoney(pos.unrealized_pnl)}
+                              <TableCell className={`text-right ${getPnlClassName(pos.unrealized_pnl)}`}>
+                                {formatPnl(pos.unrealized_pnl)}
                               </TableCell>
-                              <TableCell className={`text-right ${pnlClass(pnlPct)}`}>
-                                {pnlPct >= 0 ? "+" : ""}{pnlPct.toFixed(2)}%
+                              <TableCell className={`text-right ${getPnlClassName(pnlPct)}`}>
+                                {positivePrefix(pnlPct)}{pnlPct.toFixed(2)}%
                               </TableCell>
                               <TableCell className="text-right">
                                 <div className="flex justify-end gap-1">
                                   <Button
                                     size="sm"
-                                    variant="ghost"
-                                    className="h-6 px-2 text-xs text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
+                                    variant="outline"
+                                    className="trade-buy h-8 px-2"
                                     onClick={() => {
+                                      if (!prefillTradeAccount(pos.account)) return;
                                       setSymbol(pos.symbol);
-                                      setAccount(pos.account);
                                       setSide("buy");
                                       setPrice(String(pos.last_price));
                                       setQuantity("");
-                                      document.getElementById("trade-qty")?.focus();
+                                      focusTradeForm();
                                     }}
                                   >
                                     买入
                                   </Button>
                                   <Button
                                     size="sm"
-                                    variant="ghost"
-                                    className="h-6 px-2 text-xs text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300"
+                                    variant="outline"
+                                    className="trade-sell h-8 px-2"
                                     onClick={() => {
+                                      if (!prefillTradeAccount(pos.account)) return;
                                       setSymbol(pos.symbol);
-                                      setAccount(pos.account);
                                       setSide("sell");
                                       setPrice(String(pos.last_price));
                                       setQuantity(String(pos.quantity));
-                                      document.getElementById("trade-qty")?.focus();
+                                      focusTradeForm();
                                     }}
                                   >
                                     卖出
@@ -585,8 +621,8 @@ export function PortfolioPage() {
                             <TableCell className="text-right">{trade.quantity}</TableCell>
                             <TableCell className="text-right">{formatMoney(trade.entry_price)}</TableCell>
                             <TableCell className="text-right">{formatMoney(trade.exit_price)}</TableCell>
-                            <TableCell className={`text-right ${pnlClass(trade.pnl)}`}>
-                              {formatMoney(trade.pnl)}
+                            <TableCell className={`text-right ${getPnlClassName(trade.pnl)}`}>
+                              {formatPnl(trade.pnl)}
                             </TableCell>
                             <TableCell className="text-right">{formatMoney(trade.fees)}</TableCell>
                             <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
@@ -602,28 +638,34 @@ export function PortfolioPage() {
             </Card>
 
             {/* Trade form */}
-            <Card>
+            <Card id="trade-form" className="focus-within:ring-2 focus-within:ring-ring">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <PlusCircle className="h-4 w-4" />
-                  提交纸面成交
+                  记录模拟成交
                 </CardTitle>
                 <CardDescription>
-                  系统自动识别市场规则（T+0/T+1、涨跌幅）。
+                  买入增减按钮依标的调整数量，例如主板以 100 股为步长，科创板和北交所可逐股增减。可手动输入任意正整数记录实际成交。
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <form onSubmit={handleTradeSubmit} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">
+                <form onSubmit={handleTradeSubmit} className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
                   <div className="space-y-1.5">
                     <label htmlFor="trade-symbol" className="text-xs font-medium text-muted-foreground">代码</label>
-                    <Input id="trade-symbol" placeholder="600519" value={symbol} onChange={(e) => setSymbol(e.target.value)} className="font-mono" />
+                    <Input id="trade-symbol" placeholder="例如 600519" value={symbol} onChange={(e) => setSymbol(e.target.value)} className="font-mono" />
                   </div>
                   <div className="space-y-1.5">
                     <label htmlFor="trade-account" className="text-xs font-medium text-muted-foreground">账户</label>
-                    <select id="trade-account" className={selectClassName} value={account} onChange={(e) => setAccount(e.target.value as AccountKind)}>
-                      {accounts.map((acct) => (
-                        <option key={acct.id} value={acct.kind}>{acct.name}</option>
-                      ))}
+                    <select id="trade-account" className={selectClassName} value={accountChanged ? "" : tradeAccount?.id ?? ""} onChange={e => chooseTradeAccount(e.target.value)}>
+                      <option value="" disabled>请选择账户</option>
+                      {accounts.map((acct) => {
+                        const kindLabel = accountKindLabel(acct.kind);
+                        return (
+                          <option key={acct.id} value={acct.id}>
+                            {acct.name === kindLabel ? acct.name : `${acct.name}（${kindLabel}）`}
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                   <div className="space-y-1.5">
@@ -634,19 +676,37 @@ export function PortfolioPage() {
                     </select>
                   </div>
                   <div className="space-y-1.5">
-                    <label htmlFor="trade-qty" className="text-xs font-medium text-muted-foreground">数量</label>
-                    <Input id="trade-qty" type="number" min={1} step="any" placeholder="100" value={quantity} onChange={(e) => setQuantity(e.target.value)} />
+                    <label htmlFor="trade-qty" className="text-xs font-medium text-muted-foreground">数量（股）</label>
+                    <div className="flex items-center gap-1">
+                      <Input id="trade-qty" type="number" min={1} step={1} value={quantity}
+                        placeholder={side === "buy" && quantityStep.data ? String(quantityStep.data.minimum) : undefined}
+                        className={side === "buy" && quantityStep.data ? "[appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none" : undefined}
+                        onChange={e => setQuantity(e.target.value)} onKeyDown={event => {
+                          if (side !== "buy" || !quantityStep.data || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+                          event.preventDefault();
+                          if (event.key === "ArrowUp") adjustBuyQuantity(1);
+                          if (event.key === "ArrowDown" && validQuantity && parsedQuantity > quantityStep.data.minimum) adjustBuyQuantity(-1);
+                        }} />
+                      {side === "buy" && quantityStep.data ? <>
+                        <Button type="button" size="sm" variant="outline" disabled={!validQuantity || parsedQuantity <= quantityStep.data.minimum}
+                          aria-label={`减少 ${quantityStep.data.step}`} onClick={() => adjustBuyQuantity(-1)}>−</Button>
+                        <Button type="button" size="sm" variant="outline"
+                          aria-label={`增加 ${quantityStep.data.step}`} onClick={() => adjustBuyQuantity(1)}>+</Button>
+                      </> : null}
+                    </div>
                   </div>
                   <div className="space-y-1.5">
-                    <label htmlFor="trade-price" className="text-xs font-medium text-muted-foreground">价格</label>
+                    <label htmlFor="trade-price" className="text-xs font-medium text-muted-foreground">成交均价（元）</label>
                     <Input id="trade-price" type="number" min={0} step="0.01" placeholder="10.00" value={price} onChange={(e) => setPrice(e.target.value)} />
                   </div>
                   <div className="flex items-end">
-                    <Button type="submit" className="w-full" disabled={tradeMutation.isPending}>
-                      {tradeMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : "提交"}
+                    <Button type="submit" className="w-full" disabled={tradeMutation.isPending || !tradeAccount || accountChanged}>
+                      {tradeMutation.isPending ? <Loader2 className="h-4 w-4 animate-spin" /> : "记录成交"}
                     </Button>
                   </div>
                 </form>
+                {((tradeAccountId !== null && !tradeAccount && accountsQuery.isSuccess) || accountChanged) ? <p role="alert" className="mt-3 text-sm text-destructive">原账户已变更。草稿已保留，请重新选择成交账户。</p> : null}
+                {validPrice && validQuantity ? <p className="mt-3 text-sm text-muted-foreground">预估成交金额 {formatMoney(Number(price) * parsedQuantity)} 元（未计费用）</p> : null}
               </CardContent>
             </Card>
           </>

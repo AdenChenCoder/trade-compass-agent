@@ -1,4 +1,6 @@
-import { Loader2, MessageSquarePlus, PanelLeftClose, Pencil, Trash2 } from "lucide-react";
+import { ConfirmButton } from "@/components/ui/ConfirmButton";
+import { isImeEvent } from "@/components/ui/ComposerTextarea";
+import { Loader2, MessageSquarePlus, PanelLeftClose, PanelLeftOpen, Pencil, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -161,7 +163,7 @@ export function SessionSidebar({
 
   const handleEditKeyDown = useCallback(
     (event: KeyboardEvent<HTMLInputElement>, sessionId: string) => {
-      if (event.key === "Enter") {
+      if (event.key === "Enter" && !isImeEvent(event)) {
         event.preventDefault();
         void commitRename(sessionId);
       }
@@ -281,7 +283,7 @@ export function SessionSidebar({
                               type="button"
                               variant="ghost"
                               size="icon"
-                              className="session-action h-7 w-7 shrink-0 opacity-0 transition-opacity"
+                              className="session-action h-8 w-8 shrink-0 opacity-0 transition-opacity"
                               disabled={streaming}
                               onClick={() => startEditing(session)}
                               aria-label="重命名对话"
@@ -289,17 +291,20 @@ export function SessionSidebar({
                               <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
                             </Button>
                           ) : null}
-                          <Button
+                          <ConfirmButton
                             type="button"
                             variant="ghost"
                             size="icon"
-                            className="session-action h-7 w-7 shrink-0 opacity-0 transition-opacity"
+                            className="session-action h-8 w-8 shrink-0 opacity-0 transition-opacity"
                             disabled={streaming}
-                            onClick={() => onDeleteSession(session.session_id)}
+                            onConfirm={() => onDeleteSession(session.session_id)}
+                            title={`删除「${session.title || "这段对话"}」？`}
+                            description="删除后无法恢复这段对话记录。"
+                            confirmLabel="删除对话"
                             aria-label="删除对话"
                           >
                             <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
-                          </Button>
+                          </ConfirmButton>
                         </div>
                       </li>
                     );
@@ -345,7 +350,7 @@ export function SessionSidebarToggle({
       disabled={disabled}
       aria-label="打开历史对话"
     >
-      <PanelLeftClose className="mr-1.5 h-4 w-4" />
+      <PanelLeftOpen className="mr-1.5 h-4 w-4" />
       历史
     </Button>
   );

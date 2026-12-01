@@ -14,7 +14,7 @@ test('workbench themes, narrow navigation and failed route loads preserve user w
   await expect(page.locator('.welcome-prompts')).toHaveCount(0);
   await page.getByRole('textbox', { name: '消息', exact: true }).fill('这段草稿和附件先保留，不要发送。');
   await page.locator('input[type=file]').setInputFiles({ name: 'research.txt', mimeType: 'text/plain', buffer: Buffer.from('尚未发送的研究附件') });
-  await expect(page.getByText('文本文件', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '移除附件 research.txt', exact: true })).toBeVisible();
   const settings = await context.newPage();
   await settings.emulateMedia({ reducedMotion: 'reduce' });
   await settings.goto('/settings');
@@ -22,7 +22,7 @@ test('workbench themes, narrow navigation and failed route loads preserve user w
     await settings.getByRole('radio', { name: new RegExp(label) }).check();
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
     await expect(page.getByRole('textbox', { name: '消息', exact: true })).toHaveValue('这段草稿和附件先保留，不要发送。');
-    await expect(page.getByText('文本文件', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '移除附件 research.txt', exact: true })).toBeVisible();
     await settings.screenshot({ path: testInfo.outputPath(`${theme}-settings.png`), animations: 'disabled' });
   }
   // A stale lazy chunk must leave the active conversation mounted, without a reload.
@@ -31,7 +31,7 @@ test('workbench themes, narrow navigation and failed route loads preserve user w
   await expect(page.getByText('页面暂时无法打开', { exact: true })).toBeVisible();
   await expect(page).toHaveURL(/\/agent$/);
   await expect(page.getByRole('textbox', { name: '消息', exact: true })).toHaveValue('这段草稿和附件先保留，不要发送。');
-  await expect(page.getByText('文本文件', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '移除附件 research.txt', exact: true })).toBeVisible();
   expect(writes.filter(path => path.endsWith('/turn'))).toEqual([]);
 
   const inspection = await context.newPage();

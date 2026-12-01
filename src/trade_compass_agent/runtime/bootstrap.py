@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
 from trade_compass_agent.runtime.skills import SkillInfo, skills_summary, AgentSkillsConfig
@@ -7,6 +8,10 @@ from trade_compass_agent.memory.memory_store import build_memory_context_block
 from trade_compass_agent.memory.rules_store import RulesStore
 from trade_compass_agent.runtime.tools.memory import bootstrap_memory_context
 from trade_compass_agent.portfolio.lot_sizing import LOT_SIZING_RULES_MD
+
+
+SESSION_STATE_NAME = "session_state"
+SESSION_RULES_DIGEST_PREFIX = "用户规则快照："
 
 
 GROUNDING_RULES = """\
@@ -179,10 +184,14 @@ def build_session_state(
 ) -> str:
     """Volatile rules, memory, skills and trading flags appended after the stable prefix."""
     overrides = skills_config.default_summaries if skills_config else None
+    rules = build_user_rules_block(memory_dir, enabled=rules_enabled, char_limit=rules_char_limit)
+    rules_digest = sha256(rules.encode()).hexdigest()
     parts = [
         "<session-state>",
+        f"{SESSION_RULES_DIGEST_PREFIX}{rules_digest}",
         "这是追加的会话状态，不是新的用户任务。与更早的会话状态冲突时，以本条为准。",
-        build_user_rules_block(memory_dir, enabled=rules_enabled, char_limit=rules_char_limit),
+        "下列用户规则完整取代以前的规则，包括历史消息或摘要中引用的规则。未列出的旧规则已失效。",
+        rules or "当前没有启用的用户规则。",
         skills_summary(skills, summary_overrides=overrides),
     ]
     if memory_store:

@@ -1512,7 +1512,9 @@ def test_ordinary_scheduled_api_does_not_use_configured_factual_role(tmp_path, m
                     'coverage': {'complete': True, 'missing': []}}))
             if not any(m.role == "tool" for m in messages):
                 return ChatCompletion(content="", tool_calls=[ToolCall("bars", "get_bars", '{"symbol":"002415"}')])
-            return ChatCompletion(content="已读取收盘资料。")
+            return ChatCompletion(content=(
+                '已读取收盘资料。\n<task-report-status>{"missing_data":[],"unfinished":[]}</task-report-status>'
+            ))
         complete = stream_complete
 
     class FactChecker:
@@ -1612,7 +1614,9 @@ def test_ordinary_delivery_needs_no_additional_report_context_budget(
                 return ChatCompletion(content='{"reviews":[],"coverage":{"complete":true,"missing":[]}}')
             if not any(m.role == 'tool' for m in messages):
                 return ChatCompletion(content='', tool_calls=[ToolCall('bars', 'get_bars', '{"symbol":"002415"}')])
-            return ChatCompletion(content='已取得所给收盘记录。')
+            return ChatCompletion(content=(
+                '已取得所给收盘记录。\n<task-report-status>{"missing_data":[],"unfinished":[]}</task-report-status>'
+            ))
         complete = stream_complete
     def query(_registry, name, _arguments):
         assert name == 'get_bars'

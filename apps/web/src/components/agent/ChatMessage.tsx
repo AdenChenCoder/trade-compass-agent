@@ -1,3 +1,4 @@
+import { readSkillMessage } from "../../../../shared/skill-message";
 import { lazy, Suspense, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Wrench } from "lucide-react";
@@ -38,7 +39,7 @@ function ToolCallsSummary({ toolCalls }: { toolCalls: { name: string }[] }) {
       <Wrench className="h-3 w-3 shrink-0" />
       <span>调用了：</span>
       {toolCalls.map((tc, i) => (
-        <span key={i} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+        <span key={i} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
           {tc.name}
         </span>
       ))}
@@ -88,6 +89,7 @@ export function ChatMessage({
   message: ChatMessageType;
 }) {
   const isUser = message.role === "user";
+  const userMessage = isUser ? readSkillMessage(message.content) : null;
   const isError = message.role === "error";
   const isStreaming = message.streaming === true;
   const visibleText = hasVisibleAnswerText(message.content);
@@ -171,7 +173,10 @@ export function ChatMessage({
         ) : (
           <div className={cn(!isUser && "prose prose-sm max-w-none dark:prose-invert")}>
             {isUser ? (
-              <p className="whitespace-pre-wrap m-0">{message.content}</p>
+              <>
+                {userMessage?.skill ? <span className={cn("inline-block rounded-full border border-current px-2 py-0.5 text-xs", userMessage.text && "mb-1.5")}>技能 · {userMessage.skill}</span> : null}
+                {userMessage?.text ? <p className="whitespace-pre-wrap m-0">{userMessage.text}</p> : null}
+              </>
             ) : (
               <MarkdownContent>{message.content}</MarkdownContent>
             )}

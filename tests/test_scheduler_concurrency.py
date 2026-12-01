@@ -24,7 +24,7 @@ def test_slow_autonomous_run_preserves_other_due_jobs_watch_checks_and_restart(t
     monkeypatch.setattr(module, 'datetime', Clock)
     monkeypatch.setattr(portfolio_tools, '_market_now', lambda: now[0])
     monkeypatch.setattr('trade_compass_agent.ops.trading_calendar.is_trading_day', lambda *a: True)
-    monkeypatch.setattr(module, '_is_trading_day_cached', lambda: True)
+    monkeypatch.setattr(module, '_is_trading_day_cached', lambda _day: True)
     monkeypatch.setattr(module, 'sweep_scheduler_sessions', lambda *a: None)
     scheduler = module.TickScheduler(config)
     job = scheduler.prompt_store.create(name='09:40 analysis', prompt='Check current market', schedule='trading_day 09:40')
@@ -61,6 +61,50 @@ def test_slow_autonomous_run_preserves_other_due_jobs_watch_checks_and_restart(t
     finally:
         release.set()
         assert scheduler._join_workers()
+
+
+def test_daily_prompt_jobs_recover_recent_slots_across_midnight_only_once(tmp_path, monkeypatch):
+    config = AppConfig(data_dir=tmp_path / 'data', memory_dir=tmp_path / 'memory')
+    now = [datetime(2026, 9, 14, 14, 30)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0]
+
+    monkeypatch.setattr(module, 'datetime', Clock)
+    monkeypatch.setattr(module, 'sweep_scheduler_sessions', lambda *_: None)
+    scheduler = module.TickScheduler(config)
+    recent = scheduler.prompt_store.create(name='recent', prompt='observe', schedule='cron 30 14 * * *')
+    before_grace = scheduler.prompt_store.create(name='too early', prompt='observe', schedule='cron 34 14 * * *')
+    expired = scheduler.prompt_store.create(name='expired', prompt='observe', schedule='cron 23 14 * * *')
+    midnight = scheduler.prompt_store.create(
+        name='midnight', prompt='observe', schedule='cron 58 23 * * *', trading_day_only=True,
+    )
+    trading_day = Mock(side_effect=lambda day: day == datetime(2026, 9, 14).date())
+    monkeypatch.setattr(module, '_is_trading_day_cached', trading_day)
+    delivered = Mock()
+
+    def restarted_tick(timestamp):
+        now[0] = timestamp
+        instance = module.TickScheduler(config)
+        monkeypatch.setattr(instance, 'list_jobs', lambda: [])
+        monkeypatch.setattr(instance.watch_plan_monitor, 'tick', lambda *_: None)
+        monkeypatch.setattr(instance.prompt_executor, 'execute', delivered)
+        monkeypatch.setattr(instance, '_dispatch', lambda _key, action: action())
+        instance._tick()
+        return instance
+
+    restarted_tick(datetime(2026, 9, 14, 14, 29))
+    assert not delivered.called
+    restarted_tick(datetime(2026, 9, 14, 14, 31))
+    restarted_tick(datetime(2026, 9, 14, 14, 32))
+    restarted = restarted_tick(datetime(2026, 9, 15, 0, 1))
+    assert [call.args[0].id for call in delivered.call_args_list] == [recent.id, midnight.id]
+    assert f'prompt:{expired.id}' not in restarted._last_fired
+    assert f'prompt:{before_grace.id}' not in restarted._last_fired
+    assert restarted._last_fired[f'prompt:{midnight.id}'] == '2026-09-14 23:58'
+    trading_day.assert_called_once_with(datetime(2026, 9, 14).date())
 
 
 def test_independent_schedulers_atomically_claim_one_slot(tmp_path):

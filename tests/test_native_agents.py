@@ -502,6 +502,35 @@ def test_native_resumes_vendor_thread_after_application_restart(native_config, m
     assert second.summary
 
 
+def test_native_rebuilds_without_disabled_rules_then_resumes_with_unchanged_rules(native_config, monkeypatch):
+    from trade_compass_agent.memory.rules_store import RulesStore
+
+    protocol = native_config.data_dir.parent / 'rules-protocol.jsonl'
+    monkeypatch.setenv('FAKE_PROTOCOL', str(protocol))
+    store = RulesStore(native_config.memory_dir)
+    rule_text = '现金观察以青鹭条款为准。'
+    assert store.add(rule_text, actor='web')['ok']
+    entry = store.list_entries()[0]
+    first = AgentLoop.from_config(native_config).run_turn('查询茅台行情')
+    assert store.set_enabled(entry.id, False, actor='web')['ok']
+    AgentLoop.from_config(native_config).run_turn('然后查收盘情况', session_id=first.session_id)
+    AgentLoop.from_config(native_config).run_turn('解释刚才的结果', session_id=first.session_id)
+    assert store.set_enabled(entry.id, True, actor='web')['ok']
+    AgentLoop.from_config(native_config).run_turn('再次检查', session_id=first.session_id)
+
+    frames = [json.loads(line) for line in protocol.read_text().splitlines()]
+    turns = [f['params'] for f in frames if f.get('method') == 'turn/start']
+    assert len(turns) == 4
+    assert rule_text in turns[0]['input'][0]['text']
+    assert '查询茅台行情' in turns[1]['input'][0]['text']
+    assert rule_text not in turns[1]['input'][0]['text']
+    assert '当前没有启用的用户规则' in turns[1]['input'][0]['text']
+    assert turns[0]['threadId'] != turns[1]['threadId'] == turns[2]['threadId']
+    assert turns[3]['threadId'] != turns[2]['threadId']
+    assert rule_text in turns[3]['input'][0]['text']
+    assert '当前没有启用的用户规则' not in turns[3]['input'][0]['text']
+
+
 def test_missing_vendor_thread_rebuilds_from_visible_history_without_replaying_turn(native_config, monkeypatch):
     protocol = native_config.data_dir.parent / 'missing.jsonl'
     monkeypatch.setenv('FAKE_PROTOCOL', str(protocol))
