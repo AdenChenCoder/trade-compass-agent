@@ -70,14 +70,17 @@ def read_short_stock_reviews(data_dir: Path, day: date) -> dict:
         review = data.get("short_stock_review") if isinstance(data, dict) else None
         entry = {"run_id": run["run_id"], "created_at": run.get("created_at")}
         if isinstance(review, dict):
+            rows = review.get("candidates")
             candidates = [{k: row[k] for k in ("symbol", "source", "outcome", "reason", "gaps", "trade_id") if k in row}
-                          for row in review.get("candidates", []) if isinstance(row, dict)]
+                          for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict)]
             entry.update(discovery_status=review.get("discovery_status"), candidates=candidates)
         else:
             entry["discovery_status"] = "unrecorded"
         rounds[run["run_id"]] = entry
     for entry in rounds.values():
-        outcomes.update(row.get("outcome", "unknown") for row in entry.get("candidates", []))
+        for row in entry.get("candidates", []):
+            outcome = row.get("outcome")
+            outcomes[outcome if isinstance(outcome, str) else "unknown"] += 1
     return {"status": "partial" if unreadable else "available", "unreadable_rows": unreadable,
             "round_count": len(rounds), "outcome_counts": dict(outcomes), "rounds": list(rounds.values())}
 

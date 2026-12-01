@@ -1437,10 +1437,16 @@ def _review_execution_section(ctx: StepContext, *, days: int) -> str:
 
 async def agent_daily_journal(ctx: StepContext) -> StepOutput:
     """Agent operation: write a reflective daily trading journal."""
+    from trade_compass_agent.ops.journal_actions import journal_actions, render_journal_actions
+
     audit = ctx.upstream.get("audit_summary", StepOutput.empty())
     reflection = ctx.upstream.get("reflection", StepOutput.empty())
     memory = ctx.upstream.get("memory_compact", StepOutput.empty())
 
+    actions = journal_actions(ctx.config.data_dir, ctx.date, ctx.config.scheduler.timezone)
+    ctx.report_evidence.append(("journal_action_records", json.dumps(actions, ensure_ascii=False)))
+    action_section = render_journal_actions(actions)
+    ctx.report_appendix += action_section
     today_lessons = reflection.data.get("lessons") or []
     prompt = (
         f"今日交易日记 {ctx.date.isoformat()}。请撰写一份有逻辑、有反思的交易日记：\n\n"
@@ -1455,7 +1461,11 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
             if today_lessons
             else ""
         )
-        + "请写一份简洁的交易日记（200-400字），重点反思今日的决策质量和学到的教训。"
+        + "正文聚焦本地成交流水、持仓和反思。用本轮读取的带日期成交流水核对当日成交，"
+        "只有成交记录时只说明有无成交。区分历史原仓的平仓与后续新仓，不用当前持仓改写已保存的反思结果。"
+        "零成交只描述账本，不能据此判断正常观望、主动不交易或检查正常。运行记录或决策轨迹不足时，保留判断。"
+        f"以下是程序已核对且会附在日记末尾的操作记录，正文不要断言这些动作发生或未发生，也不要复述本节。{action_section}\n\n"
+        "请写一份简洁的交易日记（200-400字），记录已核对的事实和学到的教训。"
     )
     return await run_agent_step(ctx, prompt, "postmarket", step_id=f"agent_daily_journal-{ctx.run_id or uuid4().hex}",
                                 tool_whitelist=_REVIEW_TOOL_WHITELIST)

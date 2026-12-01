@@ -1,6 +1,7 @@
 import asyncio
 import json
-from datetime import date
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,6 +62,92 @@ def test_missing_job_database_is_unknown_and_does_not_create_state(tmp_path):
     facts = ops._review_execution_context(StepContext(config=config, date=date(2026, 10, 21)), days=1)
     assert facts["available"] is False
     assert not (config.data_dir / "scheduler.db").exists()
+
+
+def seed_journal_action_records(data_dir, day, *, with_records):
+    from trade_compass_agent.ops.audit import JsonAuditLog
+    from trade_compass_agent.runtime.tools.short_stock_review import ShortStockReview
+
+    path = data_dir / "workflows" / "autonomous_trading" / f"{day.isoformat()}.jsonl"
+    path.parent.mkdir(parents=True)
+    review = ShortStockReview("available", candidates={
+        "000002": {"symbol": "000002", "evidence_status": "ready"},
+    })
+    if with_records:
+        review.record_order({"symbol": "000002"}, '{"trade_rejected":true,"error":"超出账户范围"}')
+    else:
+        review.record({"symbol": "000002", "outcome": "conditions_not_met", "reason": "计划未满足"})
+    path.write_text(json.dumps({
+        "workflow_id": "autonomous_trading", "as_of": day.isoformat(), "run_id": "round-1",
+        "data": {"short_stock_review": review.snapshot()},
+    }) + "\n")
+    audit = JsonAuditLog(data_dir / "audit.jsonl")
+    stamp = datetime.fromisoformat(f"{day.isoformat()}T10:00:00")
+    audit.record("trading_signal", "计划止损价", {"symbol": "000002", "stop_loss": 8}, timestamp=stamp)
+    audit.record("take_profit_review", "昨日记录", {"symbol": "000005", "outcome": "completed"},
+                 timestamp=stamp - timedelta(days=1))
+    if with_records:
+        audit.record("take_profit_review", "完成审查", {"symbol": "000002", "outcome": "completed"}, timestamp=stamp)
+        audit.record("stop_loss_adjustment", "调整止损",
+                     {"symbol": "000002", "previous_stop": 8, "new_stop": 9}, timestamp=stamp)
+
+
+@pytest.mark.parametrize("with_records", [False, True])
+def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, with_records):
+    from trade_compass_agent.config import LLMConfig
+    from trade_compass_agent.llm.providers import ChatCompletion
+    from trade_compass_agent.runtime import loop
+    from trade_compass_agent.runtime.session import SessionStore
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
+    day = date(2026, 11, 24)
+    seed_journal_action_records(config.data_dir, day, with_records=with_records)
+    audit = config.data_dir / "audit.jsonl"
+    with audit.open("ab") as log:
+        log.write(b'{"event_type":')
+    audit_before = audit.read_bytes()
+
+    receipt = json.dumps({"positions": [], "total_trade_count": 1, "recent_trades": [
+        {"symbol": "000001", "side": "sell", "quantity": 100, "price": 11,
+         "timestamp": "2026-11-21T10:00:00", "trade_id": "close-a"},
+    ]})
+
+    def complete(messages, **_):
+        assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
+        prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
+        assert "只有成交记录时只说明有无成交" in prompt and "不能据此判断正常观望" in prompt
+        assert "正文不要断言这些动作发生或未发生" in prompt
+        assert ("模拟委托：已记录 000002 下单被拒" if with_records else "模拟委托：未核实") in prompt
+        return ChatCompletion(content="账本显示当日无成交。000001 原仓已平仓，随后建立新仓。完成一条反思。")
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
+        name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ToolRegistry, "execute", lambda _, name, args: receipt if name == "analyze_portfolio" else "{}")
+    ctx = StepContext(config=config, date=day, run_id="journal-results", step_timeout_seconds=240,
+                      upstream={"reflection": StepOutput("完成一条反思", {"lessons": ["原仓平仓与新仓独立"]})})
+    output = asyncio.run(ops.agent_daily_journal(ctx))
+    body = output.data["analysis"]
+    assert "当日无成交" in body and "原仓已平仓，随后建立新仓" in body and "完成一条反思" in body
+    assert "000005" not in body and audit.read_bytes() == audit_before
+    if with_records:
+        assert "模拟委托：已记录 000002 下单被拒" in body
+        assert "止盈审查：000002 已完成" in body and "止损调整：000002 由 8 元调至 9 元" in body
+    else:
+        assert all(f"{label}：未核实" in body for label in ("模拟委托", "止盈审查", "止损调整"))
+        assert "下单被拒" not in body and "由 8 元调至 9 元" not in body
+    persisted = SessionStore(config.data_dir / "agent_sessions").load(output.data["session_id"])
+    assert persisted.messages[-1].content == body
+    verification = output.data["verification"]
+    artifact = json.loads((config.data_dir / "report_artifacts" / f"{verification['artifact_id']}.json").read_text())
+    assert artifact["published_text"] == body
+    records = next(row for row in artifact["receipts"] if row["tool"] == "journal_action_records")
+    actions = json.loads(records["result"])
+    assert all(bool(entries) is with_records for entries in actions.values())
 
 
 def test_run_owned_receipts_prove_partial_activity_but_legacy_traces_stay_unknown(tmp_path):
