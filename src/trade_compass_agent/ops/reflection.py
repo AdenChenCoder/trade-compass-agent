@@ -9,6 +9,7 @@ Flow:
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import json
 import logging
 from dataclasses import asdict, dataclass, field
@@ -16,11 +17,20 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from trade_compass_agent.concurrency import atomic_write, file_transaction
+
 if TYPE_CHECKING:
     from trade_compass_agent.config import AppConfig
     from trade_compass_agent.memory.memory_store import MemoryStore
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class DeferredReflection:
+    reason: str
+    observations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    entry_trade_ids: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -31,6 +41,7 @@ class PendingReflection:
     predictions: dict[str, Any] = field(default_factory=dict)
     summary: str = ""
     created_at: str = ""
+    deferred: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -78,8 +89,9 @@ class JobReflection:
             created_at=datetime.now().isoformat(),
         )
         path = self._job_dir(job_id) / "pending.jsonl"
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(asdict(pending), ensure_ascii=False) + "\n")
+        with file_transaction(path.with_suffix(".lock")):
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(asdict(pending), ensure_ascii=False) + "\n")
         logger.debug("Stored pending reflection for %s run %s", job_id, run_id)
 
     def resolve_pending(
@@ -92,14 +104,20 @@ class JobReflection:
     ) -> list[ResolvedReflection]:
         """Resolve all pending reflections for a job.
 
-        resolve_fn(pending) -> (actuals_dict, lesson_str) or None to skip.
+        The resolver may also return a checkpoint for the next attempt, or None to skip.
         If no resolve_fn, reflections are auto-resolved with empty actuals.
         """
         pending_path = self._job_dir(job_id) / "pending.jsonl"
-        if not pending_path.exists():
-            return []
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(file_transaction(pending_path.with_suffix(".resolve.lock"), blocking=False))
+            except BlockingIOError:
+                return []  # The other resolver owns this job's pending rows.
+            return self._resolve_pending(pending_path, job_id, resolve_fn, mem_store, config)
 
-        lines = pending_path.read_text(encoding="utf-8").strip().splitlines()
+    def _resolve_pending(self, pending_path, job_id, resolve_fn, mem_store, config) -> list[ResolvedReflection]:
+        with file_transaction(pending_path.with_suffix(".lock")):
+            lines = pending_path.read_text(encoding="utf-8").splitlines() if pending_path.exists() else []
         if not lines:
             return []
 
@@ -108,6 +126,8 @@ class JobReflection:
 
         _pending_fields = {f.name for f in PendingReflection.__dataclass_fields__.values()}
         for line in lines:
+            if not line.strip():
+                continue
             raw = json.loads(line)
             filtered = {k: v for k, v in raw.items() if k in _pending_fields}
             pending = PendingReflection(**filtered)
@@ -116,6 +136,9 @@ class JobReflection:
                 result = resolve_fn(pending)
                 if result is None:
                     remaining.append(line)
+                    continue
+                if isinstance(result, DeferredReflection):
+                    remaining.append(json.dumps({**raw, "deferred": asdict(result)}, ensure_ascii=False))
                     continue
                 actuals, lesson = result
             else:
@@ -176,10 +199,10 @@ class JobReflection:
             self._index_resolved(job_id, resolved_list)
 
         # Update pending (keep unresolved)
-        pending_path.write_text(
-            "\n".join(remaining) + ("\n" if remaining else ""),
-            encoding="utf-8",
-        )
+        with file_transaction(pending_path.with_suffix(".lock")):
+            # Another task may append while the resolver waits for quotes or review.
+            appended = pending_path.read_text(encoding="utf-8").splitlines()[len(lines):]
+            atomic_write(pending_path, "".join(line + "\n" for line in [*remaining, *appended]))
 
         logger.info("Resolved %d reflections for %s (%d still pending)", len(resolved_list), job_id, len(remaining))
         return resolved_list
@@ -233,6 +256,18 @@ class JobReflection:
             return 0
         return len(path.read_text(encoding="utf-8").strip().splitlines())
 
+    def pending_reasons(self, job_id: str) -> dict[str, int]:
+        path = self._job_dir(job_id) / "pending.jsonl"
+        reasons: dict[str, int] = {}
+        with file_transaction(path.with_suffix(".lock")):
+            if path.exists():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if not line.strip():
+                        continue
+                    reason = (json.loads(line).get("deferred") or {}).get("reason", "awaiting_follow_up")
+                    reasons[reason] = reasons.get(reason, 0) + 1
+        return reasons
+
     def clear(self, job_id: str) -> None:
         """Clear all reflections for a job (for testing)."""
         d = self._job_dir(job_id)
@@ -240,4 +275,4 @@ class JobReflection:
             f.unlink()
 
 
-ResolveFunction = Any  # Callable[[PendingReflection], tuple[dict, str] | None]
+ResolveFunction = Any  # Callable[[PendingReflection], tuple[dict, str] | DeferredReflection | None]

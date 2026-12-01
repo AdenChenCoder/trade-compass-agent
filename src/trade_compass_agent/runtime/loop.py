@@ -747,6 +747,7 @@ class AgentLoop:
             if unverified_execution_claim(content, full_evidence):
                 issues.append("包含未经本轮成交流水核实的成交声明")
             review_failure = None
+            review_status = "completed"
             if not issues and self.config.llm.provider != "disabled":
                 review_task = (
                     f"核对定时任务拟归档笔记（基准日：{self.report_date or '未指定'}）中的客观事实是否与本轮回执一致；"
@@ -761,10 +762,11 @@ class AgentLoop:
                     active()
                     logger.warning("Scheduled memory review failed (%s)", type(exc).__name__)
                     review_failure = Finding("memory", "review_unavailable", "事实复核未完成，本次笔记未保存")
+                    review_status = "unavailable"
             findings = [Finding("memory", "insufficient_support", item) for item in dict.fromkeys(issues)]
             if review_failure is not None:
                 findings.append(review_failure)
-            verification = verification_result(findings)
+            verification = verification_result(findings, review_status=review_status)
             publication = Publication(
                 content,
                 verification,

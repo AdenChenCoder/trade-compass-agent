@@ -6,6 +6,7 @@ Follows CooldownTracker's established pattern (risk/cooldown.py).
 
 from __future__ import annotations
 
+import errno
 import os
 import tempfile
 import threading
@@ -52,7 +53,7 @@ _transaction_depth = threading.local()
 
 
 @contextmanager
-def file_transaction(path: Path):
+def file_transaction(path: Path, *, blocking: bool = True):
     """Serialize a store across threads, instances and processes; allow nesting.
 
     The lock file is permanent: replacing/unlinking it would split the lock domain.
@@ -69,11 +70,17 @@ def file_transaction(path: Path):
             depths[key] -= 1
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with get_path_lock(path), path.open("a+") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        depths[key] = 1
-        try:
-            yield
-        finally:
-            depths.pop(key, None)
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    lock = get_path_lock(path)
+    if not lock.acquire(blocking=blocking):
+        raise BlockingIOError(errno.EAGAIN, "File transaction is busy")
+    try:
+        with path.open("a+") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(key, None)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        lock.release()

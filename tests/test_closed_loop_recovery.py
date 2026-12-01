@@ -742,6 +742,101 @@ def _seed_recovery_buy(config, emitted_at):
     return portfolio, signal
 
 
+def test_normal_web_restart_recovers_committed_signal_without_replaying_trade(tmp_path, monkeypatch, capsys):
+    from fastapi.testclient import TestClient
+
+    from trade_compass_agent import cli
+    from trade_compass_agent.web.app import create_app
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    monkeypatch.setenv("TRADE_COMPASS_NO_SCHEDULER", "true")
+    for module in ("trade_compass_agent.web.app", "trade_compass_agent.web.api", "trade_compass_agent.cli"):
+        monkeypatch.setattr(f"{module}.load_app_config", lambda: config)
+    old = datetime(2026, 11, 24, 10)
+    portfolio, signal = _seed_recovery_buy(config, old)
+    audit_path = config.data_dir / "audit.jsonl"
+    recent = JsonAuditLog(audit_path).record("recommendation", "较新的事件", timestamp=old + timedelta(days=1))
+    assert not (config.data_dir / "signals.jsonl").exists()
+    committed_bytes = portfolio.path.read_bytes()
+
+    for _ in range(2):
+        with TestClient(create_app()) as client:
+            holdings = client.get("/api/portfolio")
+            assert holdings.status_code == 200
+            assert holdings.json()["positions_by_account"]["short_stock"][0]["quantity"] == 100
+            assert client.get("/api/audit?limit=1").json()[0]["id"] == recent.id
+            matching = client.get("/api/audit?limit=1&event_type=trading_signal").json()
+            assert [event["payload"]["signal_id"] for event in matching] == [signal.signal_id]
+        assert len((config.data_dir / "signals.jsonl").read_text().splitlines()) == 1
+        assert len(JsonAuditLog(audit_path).trading_signals()) == 1
+        assert len(SignalTracker(config.data_dir).get_active()) == 1
+    cli.run_audit_recent(limit=1)
+    assert recent.id[:8] in capsys.readouterr().out
+    assert portfolio.path.read_bytes() == committed_bytes
+
+
+def test_busy_audit_log_does_not_block_trade_or_disable_switch(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from trade_compass_agent.concurrency import file_transaction
+    from trade_compass_agent.evaluation.signal_execution import reconcile_signal_executions
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    portfolio, signal = _seed_recovery_buy(config, datetime(2026, 11, 24, 10))
+    switch = AutonomousTradingStore(config.data_dir)
+    switch.set_enabled(True)
+    committed_bytes = portfolio.path.read_bytes()
+    stack = SimpleNamespace(config=config)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        with file_transaction(config.data_dir / "audit.append.lock"):
+            recovery = workers.submit(reconcile_signal_executions, config.data_dir, portfolio)
+            disable = workers.submit(switch.set_enabled, False)
+            assert disable.result(timeout=5) is False
+            assert recovery.result(timeout=5) == 1
+            receipt = workers.submit(tool_place_paper_trade, stack, symbol="600519", side="buy",
+                                     quantity=100, price=10, record_decision=False).result(timeout=5)
+            assert json.loads(receipt)["status"] == "executed"
+            assert not (config.data_dir / "audit.jsonl").exists()
+    reconcile_signal_executions(config.data_dir, portfolio)
+    assert portfolio.path.read_bytes().startswith(committed_bytes)
+    assert len(JsonPaperPortfolio(portfolio.path).trades) == 2
+    (event,) = JsonAuditLog(config.data_dir / "audit.jsonl").trading_signals()
+    assert event.payload["signal_id"] == signal.signal_id
+
+
+@pytest.mark.parametrize("stop_time", ["05:37:00", "13:37:00", "05:37:00+00:00"])
+def test_old_l5_stop_survives_mixed_timestamp_formats_in_exit_checks(tmp_path, monkeypatch, stop_time):
+    from trade_compass_agent.evaluation.signal_store import append_signal
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    now = datetime(2026, 11, 26, 13, 36)
+    portfolio, buy = _seed_recovery_buy(config, now)
+    buy.source_specialist = "autonomous_paper_trade"
+    append_signal(config.data_dir, buy)
+    append_signal(config.data_dir, TradingSignal(
+        symbol=buy.symbol, rating=SignalRating.HOLD, confidence=0.7, reasoning="等待", stop_loss=9.8,
+        source_specialist="screener", timestamp=f"2026-11-26T{stop_time}",
+    ))
+    portfolio.record(PaperTrade(symbol=buy.symbol, account=AccountKind.SHORT_STOCK, side="buy", quantity=100,
+                                price=9.7, timestamp=now, reason="last price", trade_id="last-price"))
+    stack = SimpleNamespace(config=config)
+    exits = StepContext(config=config, date=now.date(), upstream={"mark_to_market": StepOutput(
+        message="估值", data={"positions": [{"symbol": buy.symbol, "quantity": 200, "market_value": 1940}]},
+    )})
+    signal_log = config.data_dir / "signals.jsonl"
+    original = signal_log.read_bytes()
+    tool = json.loads(portfolio_tools.tool_check_exit_signals(stack))
+    job = asyncio.run(builtin_operations.check_exit_signals(exits))
+    monkeypatch.setattr(builtin_operations, "_load_portfolio_mtm", lambda _: (portfolio, portfolio.positions()))
+    premarket = asyncio.run(builtin_operations.scan_portfolio_exits(exits))
+    assert tool["positions_with_alerts"] == 1
+    assert "9.8" in tool["alerts"][0]["exit_reasons"][0]
+    assert len(job.data["alerts"]) == 1 and "9.8" in job.data["alerts"][0]
+    assert len(premarket.data["alerts"]) == 1 and "9.8" in premarket.data["alerts"][0]
+    assert signal_log.read_bytes() == original
+
+
 @pytest.mark.parametrize("log_name", ["signals.jsonl", "audit.jsonl"])
 def test_postmarket_settles_ledger_fill_with_a_damaged_auxiliary_log(tmp_path, monkeypatch, caplog, log_name):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
@@ -897,6 +992,8 @@ def test_daily_follow_through_uses_actual_trading_sessions(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("valid_review", [False, True])
 def test_auxiliary_review_outage_preserves_scheduled_report(tmp_path, monkeypatch, valid_review):
+    from trade_compass_agent.runtime.session import SessionStore
+
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="openai"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
     completions = [
@@ -914,12 +1011,84 @@ def test_auxiliary_review_outage_preserves_scheduled_report(tmp_path, monkeypatc
     response = agent.run_turn("执行盘中检查", session_id="scheduler-autonomous_trading-test")
     assert "本轮检查完成。" in response.summary and not response.degraded
     assert not completions
+    history = SessionStore(config.data_dir / "agent_sessions").load("scheduler-autonomous_trading-test")
+    receipt = next(json.loads(row.content) for row in history.messages if row.name == "write_memory")
+    verification = receipt["verification"]
+    artifact = json.loads((config.data_dir / "report_artifacts" / f"{verification['artifact_id']}.json").read_text())
+    assert artifact["verification"]["review_status"] == verification["review_status"]
     if valid_review:
+        assert verification["review_status"] == "completed"
         assert any((config.memory_dir / "tree").rglob("*.md"))
         assert not any("事实复核未完成" in warning for warning in response.warnings)
     else:
+        assert verification["review_status"] == "unavailable"
+        assert verification["status"] == "incomplete"
+        assert [f["code"] for f in verification["findings"]] == ["review_unavailable"]
         assert not any((config.memory_dir / "tree").rglob("*.md"))
         assert any("事实复核未完成" in warning for warning in response.warnings)
+
+
+@pytest.mark.parametrize("reopen_when", ["before-first", "between-runs", "never"])
+def test_postmarket_keeps_deferred_quote_and_original_closure(tmp_path, monkeypatch, reopen_when):
+    from dataclasses import replace
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    day = datetime(2026, 11, 20, 10)
+
+    def trade(symbol, trade_id, price, days=0, side="buy"):
+        portfolio.record(PaperTrade(
+            symbol=symbol, account=AccountKind.SHORT_STOCK, side=side, quantity=100,
+            price=price, timestamp=day + timedelta(days=days), reason=trade_id, trade_id=trade_id,
+        ))
+
+    trade("000001", "original-a", 10)
+    trade("000002", "original-b", 10)
+    positions = [
+        {"symbol": p.symbol, "account": p.account.value, "price_is_fresh": True, "pnl_pct": 5}
+        for p in portfolio.positions()
+    ]
+    if reopen_when == "before-first":
+        positions[0]["entry_trade_ids"] = ["original-a"]
+    reflection = JobReflection(config.memory_dir)
+    reflection.store_pending("close", "original", predictions={"mark_to_market": {"positions": positions}},
+                             summary="收盘检查", run_date=day.date())
+    trade("000001", "exit-a", 11, 1, side="sell")
+    if reopen_when == "before-first":
+        trade("000001", "new-a", 20, 2)
+    fresh = False
+
+    def quotes(self, provider):
+        return [replace(p, price_is_fresh=(p.symbol == "000001" or fresh),
+                        last_price=(17 if p.symbol == "000001" else 10)) for p in self.positions()]
+
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", quotes)
+    ctx = StepContext(config=config, date=date(2026, 11, 23), run_id="journal-first")
+    waiting = asyncio.run(builtin_operations.resolve_reflections(ctx))
+    assert waiting.data["resolved_count"] == 0 and waiting.data["lessons"] == []
+    assert waiting.data["pending_by_reason"] == {"stale_quote": 1}
+    assert waiting.data["pending_count"] == JobReflection(config.memory_dir).pending_count("close") == 1
+    assert "等待有效行情" in waiting.message
+
+    async def journal(_, prompt, *args, **kwargs):
+        return StepOutput(message="日记", data={"prompt": prompt})
+
+    monkeypatch.setattr(builtin_operations, "run_agent_step", journal)
+    journal_input = replace(ctx, upstream={"reflection": waiting})
+    prompt = asyncio.run(builtin_operations.agent_daily_journal(journal_input)).data["prompt"]
+    assert "待处理 1 条" in prompt and "1 条等待有效行情" in prompt
+    assert "今日新决议" not in prompt
+
+    if reopen_when == "between-runs":
+        trade("000001", "new-a", 20, 3)
+    fresh = True
+    final = asyncio.run(builtin_operations.resolve_reflections(replace(ctx, date=date(2026, 11, 24))))
+    assert final.data["resolved_count"] == 1 and final.data["pending_count"] == 0
+    result = json.loads((config.memory_dir / "reflections/close/resolved.jsonl").read_text())
+    old_a, updated_b = result["actuals"]["positions"]
+    assert old_a["symbol"] == "000001" and old_a["status"] == "closed"
+    assert old_a["observed_on"] == "2026-11-23" and "actual_pnl_pct" not in old_a
+    assert updated_b["symbol"] == "000002" and updated_b["observed_on"] == "2026-11-24"
 
 
 @pytest.mark.parametrize("price_recovers", [False, True])

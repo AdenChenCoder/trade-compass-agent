@@ -190,6 +190,7 @@ class PortfolioPosition:
     price_source: str = "unknown"
     price_is_fresh: bool = False
     opened_at: datetime | None = None
+    entry_trade_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -102,8 +102,10 @@ class JsonAuditLog(AuditLog):
         append_log_record(self.path, self._serialize(event))
         return event
 
-    def recent(self, limit: int = 50) -> list[AuditEvent]:
-        return list(reversed(self.events[-limit:]))
+    def recent(self, limit: int = 50, *, event_type: str | None = None) -> list[AuditEvent]:
+        events = [event for event in self.events if event_type is None or event.event_type == event_type]
+        ordered = sorted(events, key=lambda event: signal_time(event.timestamp))
+        return list(reversed(ordered[-limit:])) if limit > 0 else []
 
     def get(self, event_id: str) -> AuditEvent | None:
         for event in self.events:
@@ -112,12 +114,10 @@ class JsonAuditLog(AuditLog):
         return None
 
     def recommendations(self, limit: int = 50) -> list[AuditEvent]:
-        events = [event for event in self.events if event.event_type == "recommendation"]
-        return list(reversed(events[-limit:]))
+        return self.recent(limit, event_type="recommendation")
 
     def trading_signals(self, limit: int = 50) -> list[AuditEvent]:
-        events = [event for event in self.events if event.event_type == "trading_signal"]
-        return list(reversed(sorted(events, key=lambda event: signal_time(event.timestamp))[-limit:]))
+        return self.recent(limit, event_type="trading_signal")
 
     def signal_events(self, limit: int = 50) -> list[AuditEvent]:
         return list(reversed(select_signal_audit_events(self.events, limit=limit)))

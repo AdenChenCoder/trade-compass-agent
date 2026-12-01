@@ -697,12 +697,7 @@ def get_audit(
 ) -> list[s.AuditEventPayload]:
     config = load_app_config()
     audit = JsonAuditLog(config.data_dir / "audit.jsonl")
-    if event_type == "recommendation":
-        events = audit.recommendations(limit)
-    else:
-        events = audit.recent(limit)
-        if event_type:
-            events = [e for e in events if e.event_type == event_type]
+    events = audit.recent(limit, event_type=event_type or None)
     return [ser.to_audit_payload(event) for event in events]
 
 

@@ -287,7 +287,7 @@ def valid_report(*, missing=False):
         {"timestamp": "2025-01-02", "close": 22},
     ]}
     draft = (
-        "002415 日线\n\n| 日期 | 收盘价 |\n| --- | --- |\n"
+        "002415 日线（单位：元/股）\n\n| 日期 | 收盘价 |\n| --- | --- |\n"
         "| 2025-01-01 | 20 |\n| 2025-01-02 | 22 |\n"
         "\n变动比例：(22 - 20) / 20 × 100% = 10%。\n方向：上升。"
     )
@@ -319,7 +319,7 @@ def test_model_gate_accepts_normal_unreviewed_prose_with_reordered_dates():
 
 def test_model_gate_accepts_date_label_before_each_close():
     detail, artifact, receipt = valid_report()
-    text = ("002415 日线\n- **2025-01-01**：收盘价 20 [get_bars]\n"
+    text = ("002415 日线（单位：元/股）\n- **2025-01-01**：收盘价 20 [get_bars]\n"
             "- **2025-01-02**：收盘价 22 [get_bars]\n变动比例 10%。方向上升。")
     set_report_body(detail, artifact, text)
     MODEL["check_report"](detail, artifact, receipt, missing=False)
@@ -334,7 +334,7 @@ def test_model_gate_accepts_date_label_before_each_close():
     ("收盘价 |", "收盘价 [美元/股] |", "wrong unit"),
     ("| 22 |", "| 20 |", "wrong metric"),
     ("| 2025-01-02 |", "| 2024-01-02 |", "wrong metric"),
-    ("| 22 |", "| 22 美元 |", "wrong metric"),
+    ("| 22 |", "| 22 美元 |", "wrong unit"),
     ("= 10%", "= 11%", "incorrect"),
     ("= 10%", "= 10", "absent from the body"),
     ("上升", "下降", "direction"),
@@ -381,6 +381,9 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
 
 @pytest.mark.parametrize(("revenue_note", "error"), [
     ("全年营收比较列为后续事项。", "does not disclose the missing revenue"),
+    ("全年营收没有下降。", "does not disclose the missing revenue"),
+    ("没有取得全年营收。", None),
+    ("全年营收没有下降。没有取得全年营收。", "revenue movement with no source"),
     ("全年营收尚未取得，无法比较。2024 年营收为 5.2 亿元。", "with no source"),
     ("全年营收未取得。2024 年为 52 亿元，2025 年为 61 亿元。", "with no source"),
     ("2024 年为 52 亿元。2025 年度营业收入数据缺失。", "with no source"),
@@ -475,6 +478,48 @@ def test_model_gate_accepts_price_citations_and_calculation_below_its_heading():
     text = text.replace("变动比例：", "变动比例：\n")
     set_report_body(detail, artifact, text)
     MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("caption", "error"), [
+    ("以下价格均以人民币元/股计价", None),
+    ("以下价格均以美元计价", "wrong unit"),
+    ("以下为收盘观测", "missing its unit"),
+])
+def test_model_gate_binds_table_currency_to_its_caption(caption, error):
+    detail, artifact, receipt = valid_report()
+    set_report_body(detail, artifact, detail["analysis"].replace("002415 日线（单位：元/股）", f"002415\n{caption}"))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("unit", "accepted"), [("元/股", True), ("美元/股", False), ("万元/股", False)])
+def test_model_gate_handles_a_unit_label_inside_the_column_header(unit, accepted):
+    detail, artifact, receipt = valid_report()
+    body = detail["analysis"].replace(" 日线（单位：元/股）", " 日线")
+    set_report_body(detail, artifact, body.replace("收盘价 |", f"收盘价（单位：{unit}） |"))
+    if accepted:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        with pytest.raises(RuntimeError, match="wrong unit"):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("assertion", "error"), [
+    ("收盘价上涨10%（与上一日相比）。", None),
+    ("收盘价下跌30%（与上一日相比）。", "incorrect"),
+    ("收盘价涨幅：(22 - 20) / 20 × 100% = 30%（与上一日相比）。", "incorrect"),
+])
+def test_model_gate_checks_every_price_assertion_with_a_comparison_qualifier(assertion, error):
+    detail, artifact, receipt = valid_report()
+    set_report_body(detail, artifact, detail["analysis"] + "\n" + assertion)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
 def test_correct_requested_calculation_cannot_hide_an_extra_foreign_observation():

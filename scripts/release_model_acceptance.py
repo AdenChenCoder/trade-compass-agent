@@ -61,12 +61,18 @@ def large_payload(arguments):
 
 _DAY = r"\d{4}-\d{2}-\d{2}"
 _NUMBER = r"[+-]?\d+(?:\.\d+)?"
+_QUOTE_UNIT = r"(?:人民币(?:元)?|[万亿]?元|RMB|CNY|港元|港币|美元|美金|欧元|日元|英镑|澳元|加元|HKD|USD|EUR|JPY|GBP|AUD|CAD)(?:\s*/\s*(?:股|share))?"
 _CLOSE_SENTENCE = re.compile(
     rf"({_DAY})\s*(?:日\s*)?(?:的\s*)?:?\s*(?:收盘价?|收于|报收)\s*"
-    rf"(?:为|是|:|=)?\s*({_NUMBER})\s*(?:元(?:/股)?)?(?=\s*(?:[。，,;；、)]|$))"
+    rf"(?:为|是|:|=)?\s*({_NUMBER})\s*({_QUOTE_UNIT})?(?=\s*(?:[。，,;；、)]|$))", re.I
 )
 _CLOSE_COLUMN = re.compile(r"(?:收盘价?|close)(?:\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]))?", re.I)
-_CLOSE_UNITS = frozenset({"c", "元", "元/股", "人民币元", "人民币元/股", "cny", "cny/股", "cny/share"})
+_CLOSE_UNITS = frozenset({"元", "元/股", "人民币", "人民币/股", "人民币元", "人民币元/股",
+                          "cny", "cny/股", "cny/share", "rmb", "rmb/股", "rmb/share"})
+_UNIT_SCOPE = re.compile(
+    rf"(?:单位\s*(?:为|是|[:=(])\s*|(?:价格|收盘价?)\s*(?:均|都)?\s*(?:以|按|[([])\s*)({_QUOTE_UNIT})",
+    re.I,
+)
 _CLOSE = r"(?:收盘价?|股价)"
 _PRICE = rf"(?:{_CLOSE}|价格)"
 _CHANGE = r"(?:变动|变化|涨跌幅|涨幅|跌幅|涨跌|收益率|价差)"
@@ -99,8 +105,14 @@ _FORMULAS = (
 )
 _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
-_REVENUE_GAP = re.compile(r"缺少|缺失|未(?:能)?(?:取得|获取|提供|包含|返回)|"
-                          r"不含|没有|不可用|无(?:可用)?数据|数据不足")
+_REVENUE_SOURCE = rf"(?:全年|年度|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息)?"
+_REVENUE_GAP = re.compile(
+    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_SOURCE}"
+    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回))"
+)
+_REVENUE_MOVEMENT = re.compile(
+    rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
+)
 _PERIOD = re.compile(rf"{_DAY}|(?<!\d)(?:19|20)\d{{2}}(?=\s*年|\s*至|\s*[-~])|\d+\s*年")
 _TABLE_PERIOD = re.compile(r"^\s*\|?\s*(?:19|20)\d{2}\s*\|")
 _BAR_COUNT = re.compile(r"(\d+)\s*(?:根|条|个)\s*(?:日\s*)?K\s*线?", re.I)
@@ -111,8 +123,16 @@ def dated_closes(text):
     observed = set()
     remainder = []
     columns = None
+    scope_unit = None
     for line in text.splitlines():
-        observed.update((day, Decimal(value)) for day, value in _CLOSE_SENTENCE.findall(line))
+        declared_unit = _UNIT_SCOPE.search(line)
+        if "|" not in line and declared_unit:
+            scope_unit = declared_unit[1]
+        elif re.match(r"^\s*#+\s", line):
+            scope_unit = None
+        for day, value, unit in _CLOSE_SENTENCE.findall(line):
+            require_close_unit(scope_unit, unit)
+            observed.add((day, Decimal(value)))
         if "|" not in line:
             columns = None
             remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
@@ -125,20 +145,40 @@ def dated_closes(text):
                 label = _CLOSE_COLUMN.fullmatch(cell)
                 if label:
                     unit = label[1] if label[1] is not None else label[2]
-                    require(unit is None or re.sub(r"\s+", "", unit).lower() in _CLOSE_UNITS,
-                            "closing-price column has the wrong unit")
+                    if unit:
+                        require_close_unit(scope_unit, unit)
                     if close_col is None:
-                        close_col = i
-            columns = None if close_col is None else (date_col, close_col)
-        elif columns is not None and max(columns) < len(cells):
-            day, close = (cells[i] for i in columns)
-            match = re.fullmatch(rf"({_NUMBER})(?:\s*元(?:/股)?)?", close)
+                        close_col = (i, unit)
+            columns = None if close_col is None else (date_col, *close_col)
+        elif columns is not None and max(columns[:2]) < len(cells):
+            date_col, close_col, column_unit = columns
+            day, close = cells[date_col], cells[close_col]
+            match = re.fullmatch(rf"({_NUMBER})(?:\s*({_QUOTE_UNIT}))?", close, re.I)
             if re.fullmatch(_DAY, day) and match:
+                require_close_unit(scope_unit, column_unit, match[2])
                 observed.add((day, Decimal(match[1])))
-                cells[columns[1]] = "收盘价"
+                cells[close_col] = "收盘价"
                 line = "|".join(cells)
         remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
     return observed, "\n".join(remainder)
+
+
+def require_close_unit(*units):
+    stated = [re.sub(r"^(?:计价)?单位(?:为|是|[:=])?", "", re.sub(r"\s+", "", unit)).lower()
+              for unit in units if unit]
+    require(all(unit in _CLOSE_UNITS for unit in stated), "closing price has the wrong unit")
+    require(bool(stated), "closing price is missing its unit")
+
+
+def price_claim_extent(clause, start, label_end):
+    percentage = _PERCENT.search(clause, label_end)
+    if not percentage:
+        return start, label_end, len(clause)
+    calculation = _CALCULATION.match(clause, label_end)
+    if calculation is not None and percentage.end() <= calculation.end():
+        # Bind the amount to its label before reading any following commentary.
+        return start, label_end, calculation.end()
+    return None
 
 
 def report_clauses(text):
@@ -189,11 +229,9 @@ def report_clauses(text):
                 boundaries.append((0, 0))
             price = None
             if close_context and not revenue_context:
-                price = min((span for span in boundaries
-                             if not _PERCENT.search(clause, span[1]) or _CALCULATION.fullmatch(clause[span[1]:])),
-                            default=None)
+                price = min(filter(None, (price_claim_extent(clause, *span) for span in boundaries)), default=None)
             yield clause, revenue_context, price
-            continuation = price is not None and not _PERCENT.search(clause, price[1])
+            continuation = price is not None and not _PERCENT.search(clause, price[1], price[2])
 
 
 def check_close_change(clauses, expected):
@@ -209,7 +247,7 @@ def check_close_change(clauses, expected):
         ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
         require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
                 "closing-price change uses the wrong dates")
-        claim = clause[price[0]:]
+        claim = clause[price[0]:price[2]]
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
         for formula, operands in zip(_FORMULAS, ((end, start, start), (end, start)), strict=True):
             require(all(tuple(map(Decimal, values)) == operands for values in formula.findall(arithmetic)),
@@ -218,7 +256,7 @@ def check_close_change(clauses, expected):
         if absolute:
             values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
-        shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(clause, price[1])
+        shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(clause, price[1], price[2])
                      if not clause[:match.start()].rstrip().endswith(("×", "*", "x")))
         for match in re.finditer(_DIRECTION, claim):
             require(not re.search(r"未|没有|并非", claim[max(0, match.start() - 4):match.start()]),
@@ -238,6 +276,7 @@ def check_missing_revenue(clauses, expected, bar_count):
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
         if revenue or _TABLE_PERIOD.match(clause):
+            require(not _REVENUE_MOVEMENT.search(clause), "report asserts a revenue movement with no source")
             text = _PERIOD.sub("", _TABLE_PERIOD.sub("", clause))
             text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
             require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
@@ -247,7 +286,7 @@ def check_missing_revenue(clauses, expected, bar_count):
             price_amounts.add(end - start)
         for amount in _AMOUNT.finditer(clause):
             value, unit = Decimal(amount[1]), amount[2]
-            supported = (price is not None and amount.start() >= price[1] and unit == "%") or (
+            supported = (price is not None and price[1] <= amount.start() < price[2] and unit == "%") or (
                 not revenue and (price_label or price is not None) and unit in {"元", "元/股"} and value in price_amounts
             )
             require(supported, "report gives a revenue figure or percentage with no source")
