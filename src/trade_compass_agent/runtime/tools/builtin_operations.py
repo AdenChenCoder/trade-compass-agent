@@ -70,6 +70,7 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
             {
                 "标的": row["symbol"],
                 "入选线索": "盘中资金榜" if row["source"] == "intraday_flow" else "晨间筛选",
+                **({"L5 评级": row["l5_rating"]} if "l5_rating" in row else {}),
                 "行情": row.get("live_quote"),
                 "历史日线": row.get("daily_bars"),
                 "证据缺口": row.get("gaps", []),
@@ -79,9 +80,11 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
         candidate_prompt = (
             "\n以下为本轮短线股票账户的新建仓评估名单。榜单只提供发现线索，未给出行情时点。"
             "上一交易日日线用于判断历史结构，交易前须另行核验实时价。"
-            "逐只评估证据充足的股票。未下单时用候选评估记录工具提交判断和理由；"
+            "晨间候选按 L5 评级排列，先核验强买入和买入，再核验其余标的。逐只评估证据充足的股票。"
+            "盘中新发现的股票按同一套短线入场规则独立核验。"
+            "未下单时用候选评估记录工具逐只提交判断和理由，提交后再结束本轮；"
             "区分入场条件不满足与证据不足。已有下单回执时直接使用该回执。"
-            "名单之外的持仓继续按原流程管理；未轮到的晨间候选保持待复核。"
+            "名单之外的持仓继续按原流程管理。"
             "报告用中文写候选来源、判断和依据，并保留真实数据缺口。"
             "候选记录工具名称、参数和状态码只供调用，报告正文无需展示。\n"
             + json.dumps(rows, ensure_ascii=False) + "\n"

@@ -84,11 +84,11 @@ def _bars(day, *, source="tushare"):
     }
 
 
-@pytest.mark.parametrize(("timestamp", "leaders"), [
-    ("2026-11-27T13:05:30", ("300308", "002384")),
-    ("2026-11-30T14:05:20", ("603986", "600584")),
+@pytest.mark.parametrize(("timestamp", "leaders", "recover"), [
+    ("2026-11-27T13:05:30", ("300308", "002384"), False),
+    ("2026-11-30T14:05:20", ("603986", "600584"), True),
 ])
-def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypatch, timestamp, leaders):
+def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypatch, timestamp, leaders, recover):
     now = datetime.fromisoformat(timestamp)
     day = now.date()
     monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio._market_now", lambda: now)
@@ -106,6 +106,8 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
     from trade_compass_agent.runtime import loop
 
     tool_calls = []
+    completion_calls = []
+    missing_decision = "300750 放量不足，未达到入场条件。"
     real_execute = ToolRegistry.execute
     real_agent = builtin_operations.run_agent_step
 
@@ -128,12 +130,19 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
 
     class FrozenModel:
         def stream_complete(self, messages, *, tools=None, **_kwargs):
+            if tools is None:
+                completion_calls.append(json.loads(messages[-1].content))
+                return ChatCompletion(content=json.dumps({"decisions": [{
+                    "symbol": "300750", "outcome": "conditions_not_met", "reason": "放量不足",
+                    "line": 2 if recover else 1,
+                }]}))
             assert tools and [tool["function"]["name"] for tool in tools] == [short_stock_review.TOOL]
             receipts = [json.loads(message.content) for message in messages if message.role == "tool"]
             if receipts:
                 assert receipts[0]["outcome"] == "conditions_not_met"
                 assert all("error" in receipt for receipt in receipts[1:])
-                return ChatCompletion(content="当轮未形成可执行买单。record_short_stock_review 已记录 `conditions_not_met`。")
+                return ChatCompletion(content=f"当轮未形成可执行买单。\n{missing_decision}\n"
+                                              "record_short_stock_review 已记录 `conditions_not_met`。")
             return ChatCompletion(content="", tool_calls=[
                 ToolCall(str(i), short_stock_review.TOOL, json.dumps({
                     "symbol": symbol, "outcome": "conditions_not_met", "reason": "未站上前高",
@@ -146,7 +155,8 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
             assert leaders[0] in prompt and "候选评估记录工具" in prompt
             return await real_agent(ctx, prompt, job_id, tool_whitelist={short_stock_review.TOOL}, **kwargs)
         assert "未站上前高" not in prompt
-        assert "尚无入场判断 1 次" in ctx.report_appendix and "证据不足 1 次" in ctx.report_appendix
+        assert ("尚无入场判断 1 次" in ctx.report_appendix) is not recover
+        assert "证据不足 1 次" in ctx.report_appendix
         return StepOutput("ok", {"analysis": "当轮未形成可执行买单。" + ctx.report_appendix})
 
     monkeypatch.setattr(loop, "create_chat_client", lambda *_: FrozenModel())
@@ -158,7 +168,11 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
     assert set(rows) == {*leaders, "300750"}
     assert rows[leaders[0]]["outcome"] == "conditions_not_met"
     assert rows[leaders[1]]["outcome"] == "data_unavailable"
-    assert rows["300750"]["outcome"] == "decision_unrecorded"
+    assert [call["symbols"] for call in completion_calls] == [["300750"]]
+    assert rows["300750"]["outcome"] == ("conditions_not_met" if recover else "decision_unrecorded")
+    if recover:
+        assert rows["300750"]["decision_source"] == "report_completion"
+        assert rows["300750"]["decision_excerpt"] == missing_decision
     assert result["verification"]["data"] == "insufficient"
     assert "短线股票新建仓核对" in result["data"]["analysis"]
     assert "条件不满足。未站上前高" in result["data"]["analysis"]
@@ -179,13 +193,13 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
         monkeypatch.setattr(builtin_operations, name, no_op)
 
     eod = _run("eod_review", day, config, "eod")
-    assert "入场条件不满足 1 次" in eod["data"]["analysis"]
+    assert f"入场条件不满足 {1 + recover} 次" in eod["data"]["analysis"]
     assert eod["data"]["short_stock_daily_review"]["round_count"] == 1
     restored = read_short_stock_reviews(config.data_dir, day)
     assert restored["round_count"] == 1
-    assert restored["outcome_counts"] == {
+    assert restored["outcome_counts"] == ({"conditions_not_met": 2, "data_unavailable": 1} if recover else {
         "conditions_not_met": 1, "data_unavailable": 1, "decision_unrecorded": 1,
-    }
+    })
     assert not (config.data_dir / "paper_trades.jsonl").exists()
 
 
@@ -233,6 +247,51 @@ def test_previous_session_and_sample_data_cannot_be_reused_as_fresh(config):
         "workflow_id": "autonomous_trading", "as_of": str(day), "run_id": "legacy", "data": {"analysis": "旧报告"},
     }))
     assert read_short_stock_reviews(config.data_dir, day)["rounds"][0]["discovery_status"] == "unrecorded"
+
+
+@pytest.mark.parametrize("time", ["09:35:18", "11:05:14"])
+def test_all_morning_ratings_drive_intraday_order_and_bars_use_closed_sessions(config, time):
+    now = datetime.fromisoformat(f"2026-12-02T{time}")
+    day = now.date()
+    candidates = ["002298", "002026", "600186", "600619", "300755", "300925", "000716", "600520", "300873", "301316"]
+    l5 = {
+        "002298": "strong_sell", "600186": "buy", "600619": "buy", "300755": "hold", "300925": "hold",
+        "000716": "strong_buy", "600520": "hold", "300873": "buy", "301316": "hold",
+    }
+    plan = {"short_stock_candidates": {
+        "candidates": [{"symbol": symbol} for symbol in candidates],
+        "l5": {"top_signals": [{"symbol": symbol, "rating": rating} for symbol, rating in l5.items()]},
+    }}
+    leaders = ["000716", "002281", "000823", "600519"]
+    expected = ["000716", "600186", "600619", "300873", "300755", "300925",
+                "600520", "301316", "002298", "002026", "002281", "000823"]
+    bar_calls = []
+
+    def execute(tool, args):
+        if tool == "get_fund_flow":
+            return {"main_force_top": [{"symbol": symbol, "net_inflow_yi": 1} for symbol in leaders]}
+        symbols = args["symbols"].split(",")
+        if tool == "sina_realtime_quote":
+            assert symbols == expected
+            return {"quotes": [{"symbol": symbol, "price": 15, "date": str(day), "time": time} for symbol in symbols]}
+        assert tool == "batch_get_bars"
+        bar_calls.append((symbols, args["limit"]))
+        results = {symbol: _bars(day, source="tencent") for symbol in symbols}
+        if len(bar_calls) == 1:
+            partial = {"date": str(day), "O": 50, "H": 60, "L": 45, "C": 55, "V": 70000}
+            for symbol in leaders[1:3]:
+                results[symbol]["bars"].append(partial)
+            results["000823"]["bars"].pop(0)
+        return {"timeframe": "1d", "results": results}
+
+    review = short_stock_review.prepare_short_stock_review(config, plan, now=lambda: now, execute=execute).snapshot()
+    rows = review["candidates"]
+    assert [row["symbol"] for row in rows] == expected
+    assert all(row.get("l5_rating") == l5.get(row["symbol"]) for row in rows)
+    assert all(row["daily_bars"]["last_date"] == "2026-12-01" for row in rows)
+    assert all(row["daily_bars"]["ma20"] == 15.2 for row in rows)
+    assert all(row["outcome"] == "decision_unrecorded" for row in rows)
+    assert bar_calls == [(expected, 21), (["000823"], 30)]
 
 
 @pytest.mark.parametrize(("needs_recovery", "recovery_empty"), [(False, False), (True, False), (True, True)])
