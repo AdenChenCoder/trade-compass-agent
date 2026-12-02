@@ -11,6 +11,10 @@ overrides:
   "rimraf>glob": 14.0.6
   # In addition to GHSA-ghv9-86vm-4v8m, 7.1.2 restores PATH-resolved Gradle batch paths on Windows.
   "@ionic/utils-subprocess>cross-spawn": 7.1.2
+  # Patch the WebSocket dependency within jsdom's supported major.
+  "jsdom>ws": 8.23.1
+  # Capacitor already requires Node 22 and uses tar's CommonJS extract API.
+  "@capacitor/cli>tar": 8.0.4
 allowBuilds:
   esbuild: true
   sharp: true
