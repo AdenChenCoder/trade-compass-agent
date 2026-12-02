@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import datetime
+from datetime import date, datetime
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from uuid import uuid4
 
@@ -476,7 +477,6 @@ class AgentLoop:
         report_task: str | None = None,
         fresh_context: bool = False,
     ) -> TurnResponse:
-        from contextlib import nullcontext
         from trade_compass_agent.llm.native_session import native_session_guard
         from trade_compass_agent.llm.providers import llm_request_deadline
 
@@ -931,6 +931,7 @@ class AgentLoop:
 
                 try:
                     completion = None
+                    journal_prefetch = False
                     if (_round == 0 and not is_last_round and not attachments
                             and (self.prefetch_journal_portfolio or self.plan_scheduled_report_reads)
                             and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))):
@@ -938,7 +939,7 @@ class AgentLoop:
                         if (self.prefetch_journal_portfolio and "analyze_portfolio" not in existing_reads
                                 and any(schema.get("function", {}).get("name") == "analyze_portfolio"
                                         for schema in self._tools.schemas)):
-                            # The daily journal has a known, authorized input. Send its real receipt through the usual tool flow.
+                            journal_prefetch = True
                             completion = ChatCompletion(content=None, tool_calls=[
                                 ToolCall(id=uuid4().hex, name="analyze_portfolio", arguments="{}"),
                             ])
@@ -1005,14 +1006,21 @@ class AgentLoop:
                         ),
                     )
                     final_text = ""
-                    results_by_id = _execute_tool_calls(
-                        completion.tool_calls,
-                        self._tools,
-                        is_cancelled,
-                        tool_calls_log,
-                        self.report_date,
-                        memory_report,
-                    )
+                    ledger_scope = nullcontext()
+                    if journal_prefetch:
+                        from trade_compass_agent.runtime.tools.portfolio import journal_ledger_read
+
+                        as_of = date.fromisoformat(self.report_date) if self.report_date else date.today()
+                        ledger_scope = journal_ledger_read(as_of)
+                    with ledger_scope:
+                        results_by_id = _execute_tool_calls(
+                            completion.tool_calls,
+                            self._tools,
+                            is_cancelled,
+                            tool_calls_log,
+                            self.report_date,
+                            memory_report,
+                        )
                     tool_batch_timed_out = False
                     for tc in completion.tool_calls:
                         result = results_by_id[tc.id]
@@ -1043,7 +1051,7 @@ class AgentLoop:
                             ),
                         )
                         record_tool_effects(tc.name, tc.arguments, result)
-                    if tool_batch_timed_out:
+                    if tool_batch_timed_out and not journal_prefetch:
                         self._emit("status", {"text": "部分数据源超时，基于已有结果整理结论…"})
                         break
                     continue
@@ -1079,7 +1087,9 @@ class AgentLoop:
                         from trade_compass_agent.runtime.report_quality import report_portfolio_facts
                         force_prompt = ChatMessage(role="user", content=(
                             "你是执行报告整理器。仅依据已有上下文和真实工具结果生成最终报告。"
-                            "没有成交回执时必须明确本轮未成交，不得编造工具调用、交易或trade_id。"
+                            + ("仅按可用账本的对应日期成交记录写有无成交；账本不可用或覆盖不全时写未核实。"
+                               if self.prefetch_journal_portfolio else "没有成交回执时必须明确本轮未成交。")
+                            + "不得编造工具调用、交易或trade_id。"
                             "分别报告账户本金和当前可用现金；可用现金合计以portfolio_facts.total_available_cash为准，不得用本金额度替代。"
                             "该现金合计为null时须标注未确认，不能填零或其他确定金额。"
                             "数据不足则明确缺口；遵守原系统规则。\n"

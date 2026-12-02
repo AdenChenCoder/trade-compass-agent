@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, time
 import math
 from pathlib import Path
@@ -32,6 +34,17 @@ from trade_compass_agent.portfolio.trading_policy import (
 from trade_compass_agent.runtime.market_stack import MarketStack
 
 logger = logging.getLogger(__name__)
+_journal_ledger_day: ContextVar[date | None] = ContextVar("journal_ledger_day", default=None)
+
+
+@contextmanager
+def journal_ledger_read(day: date):
+    """Scope the journal's initial portfolio receipt to local sources."""
+    token = _journal_ledger_day.set(day)
+    try:
+        yield
+    finally:
+        _journal_ledger_day.reset(token)
 
 _EXECUTION_PRICE_SOURCES = {
     "market_quote",
@@ -177,9 +190,14 @@ def _fetch_exit_review_market_context(symbols: list[str]) -> dict[str, Any]:
 
 def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date | None = None) -> str:
     """Return comprehensive portfolio analysis: positions, P&L, and stats."""
+    journal_day = _journal_ledger_day.get()
+    ledger_path = stack.config.data_dir / "paper_trades.jsonl"
+    if journal_day is not None and not ledger_path.is_file():
+        return json.dumps({"error": "本地成交账本不可用，无法核实当日成交", "ledger_available": False},
+                          ensure_ascii=False)
     portfolio = _get_portfolio(stack)
     try:
-        positions = (portfolio.positions() if planning_reference_date else
+        positions = (portfolio.positions() if planning_reference_date or journal_day is not None else
                      portfolio.positions_with_market_prices(provider=stack.provider))
         if positions and not isinstance(positions[0].market_value, (int, float)):
             raise TypeError("non-numeric position data")
@@ -200,7 +218,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         is_min_lot = p.quantity <= rules.min_lot
         rebalance = suggest_rebalance_for_pnl(p.quantity, rules.min_lot, pnl_pct)
         exit_review = pnl_exit_review_candidate(pnl_pct)
-        if exit_review and not planning_reference_date:
+        if exit_review and not planning_reference_date and journal_day is None:
             review_symbols.append(p.symbol)
         entry = {
             "symbol": p.symbol,
@@ -224,9 +242,9 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
             entry["price_warning"] = "盘前参考价见 planning_reference（含日期）；last_price 和盈亏字段不代表实时估值，交易前须重新核验报价"
         if is_min_lot:
             entry["lot_note"] = f"持仓{p.quantity}股=最小手数，无法部分减仓，只能全部卖出或继续持有"
-        if rebalance and not planning_reference_date:
+        if rebalance and not planning_reference_date and journal_day is None:
             entry["rebalance_hint"] = rebalance
-        if exit_review and not planning_reference_date:
+        if exit_review and not planning_reference_date and journal_day is None:
             entry["exit_review"] = exit_review
             entry["exit_review_suggested"] = True
         position_data.append(entry)
@@ -345,6 +363,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
 
     return json.dumps(
         {
+            **_journal_ledger_facts(portfolio, journal_day, stack.config.scheduler.timezone),
             "positions": position_data,
             "account_summaries": summary_data,
             "recent_closed_trades": recent_closed,
@@ -364,6 +383,22 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         },
         ensure_ascii=False,
     )
+
+
+def _journal_ledger_facts(portfolio: JsonPaperPortfolio, day: date | None, timezone: str) -> dict:
+    if day is None:
+        return {}
+    zone = ZoneInfo(timezone)
+    trades = [
+        trade for trade in portfolio.trades
+        if (trade.timestamp.astimezone(zone) if trade.timestamp.tzinfo else trade.timestamp).date() == day
+    ]
+    return {
+        "ledger_available": True,
+        "ledger_date": day.isoformat(),
+        "day_trade_count": len(trades),
+        "valuation_scope": "仅用本地账本，当前行情估值未核实",
+    }
 
 
 def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:

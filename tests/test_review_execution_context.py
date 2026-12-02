@@ -92,6 +92,27 @@ def seed_journal_action_records(data_dir, day, *, with_records):
                      {"symbol": "000002", "previous_stop": 8, "new_stop": 9}, timestamp=stamp)
 
 
+def seed_journal_sell_receipt(data_dir, day):
+    from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
+
+    store = SessionStore(data_dir / "agent_sessions")
+    session = store.get_or_create("scheduler-autonomous_trading-execution-round-1-" + day.isoformat())
+    stamp = datetime.fromisoformat(day.isoformat() + "T14:00:00")
+    for identity, symbol, when, receipt in (
+        ("sell", "600001", stamp, {"trade_rejected": True, "error": "超过可卖股数"}),
+        ("yesterday", "600002", stamp - timedelta(days=1), {"trade_rejected": True, "error": "超过可卖股数"}),
+        ("unknown", "600003", stamp, {"execution_unconfirmed": True, "error": "结果待核对"}),
+    ):
+        args = json.dumps({"symbol": symbol, "side": "sell", "account": "mid_term"})
+        store.append(session, SessionMessageRecord(
+            "assistant", "", when, tool_calls=[{"id": identity, "type": "function",
+            "function": {"name": "place_paper_trade", "arguments": args}}],
+        ))
+        store.append(session, SessionMessageRecord(
+            "tool", json.dumps(receipt), when, name="place_paper_trade", tool_call_id=identity,
+        ))
+
+
 @pytest.mark.parametrize("with_records", [False, True])
 def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, with_records):
     from trade_compass_agent.config import LLMConfig
@@ -104,6 +125,8 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
                        llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
     day = date(2026, 11, 24)
     seed_journal_action_records(config.data_dir, day, with_records=with_records)
+    if with_records:
+        seed_journal_sell_receipt(config.data_dir, day)
     audit = config.data_dir / "audit.jsonl"
     with audit.open("ab") as log:
         log.write(b'{"event_type":')
@@ -119,7 +142,7 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
         prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
         assert "只有成交记录时只说明有无成交" in prompt and "不能据此判断正常观望" in prompt
         assert "正文不要断言这些动作发生或未发生" in prompt
-        assert ("模拟委托：已记录 000002 下单被拒" if with_records else "模拟委托：未核实") in prompt
+        assert ("600001 卖出 中线 下单被拒" if with_records else "模拟委托：未核实") in prompt
         return ChatCompletion(content="账本显示当日无成交。000001 原仓已平仓，随后建立新仓。完成一条反思。")
 
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
@@ -135,7 +158,8 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     assert "当日无成交" in body and "原仓已平仓，随后建立新仓" in body and "完成一条反思" in body
     assert "000005" not in body and audit.read_bytes() == audit_before
     if with_records:
-        assert "模拟委托：已记录 000002 下单被拒" in body
+        assert "600001 卖出 中线 下单被拒" in body and "600003 卖出 中线 下单结果待核对" in body
+        assert "000002 下单被拒" in body and "600002" not in body
         assert "止盈审查：000002 已完成" in body and "止损调整：000002 由 8 元调至 9 元" in body
     else:
         assert all(f"{label}：未核实" in body for label in ("模拟委托", "止盈审查", "止损调整"))
@@ -148,6 +172,101 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     records = next(row for row in artifact["receipts"] if row["tool"] == "journal_action_records")
     actions = json.loads(records["result"])
     assert all(bool(entries) is with_records for entries in actions.values())
+
+
+@pytest.mark.parametrize("ledger", ["valid", "missing", "corrupt"])
+def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkeypatch, ledger):
+    from trade_compass_agent.config import LLMConfig
+    from trade_compass_agent.llm.providers import ChatCompletion
+    from trade_compass_agent.runtime import loop
+    from trade_compass_agent.runtime.tools import portfolio as tools
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.domain import AccountKind, PaperTrade
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
+    path = config.data_dir / "paper_trades.jsonl"
+    if ledger == "valid":
+        storage = JsonPaperPortfolio(path)
+        storage.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side="buy",
+                                  quantity=100, price=10, reason="fixture", trade_id="old-a",
+                                  timestamp=datetime(2026, 11, 23, 10)))
+    if ledger == "corrupt":
+        path.parent.mkdir()
+        path.write_text('{"torn":')
+
+    def network(*_args, **_kwargs):
+        pytest.fail("Journal ledger prefetch touched external quotes or fund flow")
+
+    def complete(messages, **_):
+        assert messages[-1].name == "analyze_portfolio"
+        receipt = json.loads(messages[-1].content)
+        if ledger == "valid":
+            assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == 0
+            assert receipt["recent_trades"][0]["trade_id"] == "old-a"
+            assert receipt["positions"][0]["price_is_fresh"] is False
+            return ChatCompletion(content="经核对完整账本，当日无成交。")
+        assert receipt["error"] and "day_trade_count" not in receipt
+        return ChatCompletion(content="当日成交未核实。")
+
+    monkeypatch.setattr(tools, "_fetch_exit_review_market_context", network)
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", network)
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
+        name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *args, **kwargs: None)
+    output = asyncio.run(ops.agent_daily_journal(StepContext(
+        config=config, date=date(2026, 11, 24), step_timeout_seconds=240, run_id="offline-ledger",
+    )))
+    assert ("当日无成交" if ledger == "valid" else "当日成交未核实") in output.data["analysis"]
+
+
+@pytest.mark.parametrize("read_other_source", [True, False])
+def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
+    tmp_path, monkeypatch, read_other_source,
+):
+    from trade_compass_agent.config import AgentConfig, LLMConfig
+    from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
+    from trade_compass_agent.runtime import loop
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
+                       agent=AgentConfig(max_tool_rounds=3, llm_session_titles=False))
+    reads = []
+
+    def execute(calls, *_args):
+        tool, = calls
+        reads.append(tool.name)
+        return {tool.id: ('{"error":"本地账本读取超时","timed_out":true}' if tool.name == "analyze_portfolio"
+                          else '{"execution_trades":[{"trade_id":"read-1"}]}')}
+
+    def complete(messages, **_):
+        last = messages[-1]
+        if last.role == "tool" and last.name == "analyze_portfolio":
+            if read_other_source:
+                return ChatCompletion(content=None, tool_calls=[
+                    ToolCall("local-read", "search_decisions", '{"query":"000001"}'),
+                ])
+            return ChatCompletion(content=None)
+        if read_other_source:
+            assert last.name == "search_decisions"
+            return ChatCompletion(content="已取得成交明细。")
+        assert "账本不可用或覆盖不全时写未核实" in last.content
+        assert "必须明确本轮未成交" not in last.content
+        return ChatCompletion(content="当日成交未核实。")
+
+    monkeypatch.setattr(loop, "_execute_tool_calls", execute)
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
+        name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *args, **kwargs: None)
+    output = asyncio.run(ops.agent_daily_journal(StepContext(
+        config=config, date=date(2026, 11, 24), step_timeout_seconds=240, run_id="ledger-timeout",
+    )))
+    assert reads == (["analyze_portfolio", "search_decisions"] if read_other_source else ["analyze_portfolio"])
+    assert ("已取得成交明细" if read_other_source else "当日成交未核实") in output.data["analysis"]
 
 
 def test_run_owned_receipts_prove_partial_activity_but_legacy_traces_stay_unknown(tmp_path):

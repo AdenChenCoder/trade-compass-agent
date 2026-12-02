@@ -93,7 +93,7 @@ _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME}
 _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SUFFIX}")
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _PRICE_DELTA_LABEL_END = re.compile(r"(?:变动额?|变化额?|涨跌额?|价差)$")
-_PRICE_DELTA_VALUE = re.compile(rf"\s*(?:[:=]|为|是)?\s*({_NUMBER})\s*({_QUOTE_UNIT})(?![\w/])", re.I | re.ASCII)
+_PRICE_DELTA_VALUE = re.compile(rf"\s*(?:[:=]|为|是)?\s*({_NUMBER})\s*({_QUOTE_UNIT}(?:\s*[/每]\s*\w+)?)(?![\w/])", re.I)
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
 _PRICE_ASSERTION = re.compile(
@@ -320,7 +320,7 @@ def check_close_change(clauses, expected):
                 if scale := _PERCENT_SCALE.match(arithmetic, match.end()):
                     scale_spans.add(scale.span("value"))
         if delta := direct_price_delta(clause, price):
-            require_close_unit(delta[2])
+            require_close_unit(re.sub(r"每\s*股$", "/股", delta[2]))
             require(Decimal(delta[1]) == end - start, "closing-price change amount is incorrect")
         elif absolute := _ABSOLUTE_CHANGE.match(claim):
             values = re.findall(_NUMBER, claim[absolute.end():])
@@ -340,9 +340,9 @@ def check_close_change(clauses, expected):
 def check_missing_revenue(clauses, expected, bar_count, symbol):
     start, end = (price for _, price in expected)
     instrument = rf"(?<![\w.])(?:SH|SZ|BJ)?{re.escape(symbol)}(?:\.(?:SH|SZ|BJ))?(?![\w.])"
-    named_instrument = re.compile(rf"{instrument}\s*\({re.escape(INSTRUMENT_NAMES[symbol])}\)", re.I)
-    owner = re.compile(rf"{instrument}\s*的\s*(?=(?:全年|年度)?(?:{_REVENUE.pattern}))", re.I)
-    title = re.compile(rf"^(定时报告\s*[:=]\s*){instrument}(?=\s*(?:日\s*K线|日线))", re.I)
+    named_instrument = re.compile(rf"{instrument}\s*\({re.escape(INSTRUMENT_NAMES[symbol])}\)", re.I | re.ASCII)
+    owner = re.compile(rf"{instrument}\s*的\s*(?=(?:全年|年度)?(?:{_REVENUE.pattern}))", re.I | re.ASCII)
+    title = re.compile(rf"^(定时报告\s*[:=]\s*){instrument}(?=\s*(?:日\s*K线|日线))", re.I | re.ASCII)
 
     def without_scope_labels(clause):
         text = _ANNUAL_COMPARISON_PERIODS.sub("", _TABLE_PERIOD.sub("", clause))

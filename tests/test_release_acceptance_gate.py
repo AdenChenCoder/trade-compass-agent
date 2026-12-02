@@ -476,6 +476,9 @@ def test_model_gate_binds_absolute_price_change_even_with_a_revenue_gap(amount):
 @pytest.mark.parametrize(("change", "extra", "error"), [
     ("+2 元/股", "", None),
     ("+2 人民币元/股", "", None),
+    ("+2 元每股", "", None),
+    ("+2 元每手", "", "wrong unit"),
+    ("+2 元/手", "", "wrong unit"),
     ("+22 元/股", "", "change amount is incorrect"),
     ("-2 元/股", "", "change amount is incorrect"),
     ("+2 美元/股", "", "wrong unit"),
@@ -488,6 +491,21 @@ def test_report_binds_a_direct_price_delta_separately_from_missing_revenue(chang
         f"第二日收盘价相对第一日收盘价变动：{change}，变动比例 +10%，方向为上涨。"
         f"全年营业收入缺失。{extra}"
     ))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("note", "error"), [
+    ("证券代码002415（海康威视）全年营收数据缺失。", None),
+    ("证券代码002415（海康威视）全年营收数据缺失。营收为002415元。", "with no source"),
+    ("证券代码000001（平安银行）全年营收数据缺失。", "another instrument"),
+])
+def test_model_gate_recognizes_named_instrument_adjacent_to_chinese_text(note, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    set_report_body(detail, artifact, detail["analysis"] + "\n" + note)
     if error:
         with pytest.raises(RuntimeError, match=error):
             MODEL["check_report"](detail, artifact, receipt, missing=True)

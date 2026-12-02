@@ -10,6 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from trade_compass_agent.ops.autonomous_trading import JOB_ID
 from trade_compass_agent.ops.run_content import read_short_stock_reviews
 
 logger = logging.getLogger(__name__)
@@ -17,10 +18,12 @@ logger = logging.getLogger(__name__)
 _SYMBOL = re.compile(r"[0-9]{6}")
 _ORDER_RESULTS = {"executed": "已成交", "rejected": "下单被拒", "execution_unknown": "下单结果待核对"}
 _REVIEW_RESULTS = {"triggered": "已触发", "not_triggered": "该次核对未触发", "completed": "已完成"}
+_SIDES = {"buy": "买入", "sell": "卖出"}
+_ACCOUNTS = {"short_stock": "短线股票", "etf_rotation": "ETF 轮动", "mid_term": "中线", "long_term": "长线", "mixed": "混合"}
 
 
-def _risk_audit_events(path: Path):
-    # Reading the journal must not repair a torn tail or otherwise change audit history.
+def _journal_records(path: Path):
+    # Read complete rows without repairing or rewriting application history.
     try:
         with path.open("rb") as records:
             for record in records:
@@ -28,32 +31,105 @@ def _risk_audit_events(path: Path):
                     event = json.loads(record)
                 except (ValueError, UnicodeError):
                     continue
-                if isinstance(event, dict) and event.get("event_type") in ("take_profit_review", "stop_loss_adjustment"):
+                if isinstance(event, dict):
                     yield event
     except FileNotFoundError:
         return
     except OSError:
-        logger.warning("Could not read journal risk action records", exc_info=True)
+        logger.warning("Could not read journal records from %s", path.name, exc_info=True)
+
+
+def _local_timestamp(record: dict, zone: ZoneInfo) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(record["timestamp"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return stamp.astimezone(zone) if stamp.tzinfo else stamp
+
+
+def _payload(value: object) -> dict:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
+    from trade_compass_agent.llm.providers import check_execution_active
+
+    orders = []
+    executed_ids = set()
+    for path in sorted((data_dir / "agent_sessions").glob("*.jsonl")):
+        check_execution_active()
+        calls: dict[str, dict] = {}
+        for row in _journal_records(path):
+            if row.get("role") == "user":
+                calls.clear()
+            if row.get("role") == "assistant":
+                tool_calls = row.get("tool_calls")
+                for call in tool_calls if isinstance(tool_calls, list) else ():
+                    if not isinstance(call, dict) or not isinstance(call.get("id"), str):
+                        continue
+                    function = _payload(call.get("function"))
+                    if function.get("name") == "place_paper_trade":
+                        calls[call["id"]] = _payload(function.get("arguments"))
+                continue
+            if row.get("role") != "tool" or row.get("name") != "place_paper_trade":
+                continue
+            call_id = row.get("tool_call_id")
+            args = calls.pop(call_id, None) if isinstance(call_id, str) else None
+            when = _local_timestamp(row, zone)
+            if args is None or when is None or when.date() != day:
+                continue
+            receipt = _payload(row.get("content"))
+            symbol = receipt.get("symbol") or args.get("symbol")
+            side = receipt.get("side") or args.get("side")
+            account = receipt.get("account") or args.get("account") or "short_stock"
+            if not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol) or side not in ("buy", "sell"):
+                continue
+            if not isinstance(account, str) or account not in _ACCOUNTS:
+                continue
+            trade_id = receipt.get("trade_id")
+            if receipt.get("status") == "executed" and isinstance(trade_id, str) and trade_id and receipt.get("symbol") == symbol:
+                if trade_id in executed_ids:
+                    continue
+                executed_ids.add(trade_id)
+                outcome = "executed"
+            elif receipt.get("trade_rejected") is True and receipt.get("error"):
+                outcome = "rejected"
+            elif receipt.get("execution_unconfirmed") is True or receipt.get("timed_out") is True:
+                outcome = "execution_unknown"
+            else:
+                continue
+            orders.append({"session_id": path.stem, "tool_call_id": call_id, "time": when.isoformat(),
+                           "symbol": symbol, "side": side, "account": account, "outcome": outcome,
+                           **({"trade_id": trade_id} if outcome == "executed" else {})})
+    return orders
 
 
 def journal_actions(data_dir: Path, day: date, timezone: str) -> dict:
     """Read scoped execution outcomes and dated audit events, never signals or plans."""
+    zone = ZoneInfo(timezone)
+    orders = _session_orders(data_dir, day, zone)
+    recorded_buys = {(row["session_id"], row["symbol"]) for row in orders
+                     if row["side"] == "buy" and row["account"] == "short_stock"}
+    # Older candidate snapshots can supplement a missing transcript for that run.
     rounds = read_short_stock_reviews(data_dir, day)["rounds"]
-    orders = [
+    orders.extend(
         {"run_id": run["run_id"], "symbol": row["symbol"], "outcome": row["outcome"]}
         for run in rounds for row in run.get("candidates", [])
         if isinstance(row.get("symbol"), str) and _SYMBOL.fullmatch(row["symbol"])
         and isinstance(row.get("outcome"), str) and row["outcome"] in _ORDER_RESULTS
-    ]
+        and (f"scheduler-{JOB_ID}-execution-{run['run_id']}-{day.isoformat()}", row["symbol"]) not in recorded_buys
+    )
     actions = {"orders": orders, "take_profit_reviews": [], "stop_loss_adjustments": []}
-    zone = ZoneInfo(timezone)
-    for event in _risk_audit_events(data_dir / "audit.jsonl"):
-        try:
-            stamp = datetime.fromisoformat(event["timestamp"])
-        except (KeyError, TypeError, ValueError):
+    for event in _journal_records(data_dir / "audit.jsonl"):
+        if event.get("event_type") not in ("take_profit_review", "stop_loss_adjustment"):
             continue
-        when = stamp.astimezone(zone) if stamp.tzinfo else stamp
-        if when.date() != day:
+        when = _local_timestamp(event, zone)
+        if when is None or when.date() != day:
             continue
         data, event_id = event.get("payload"), event.get("id")
         symbol = data.get("symbol") if isinstance(data, dict) else None
@@ -72,7 +148,11 @@ def journal_actions(data_dir: Path, day: date, timezone: str) -> dict:
 
 
 def render_journal_actions(actions: dict) -> str:
-    orders = [f"{row['symbol']} {_ORDER_RESULTS[row['outcome']]}" for row in actions["orders"]]
+    orders = [
+        " ".join(part for part in (row["symbol"], _SIDES.get(row.get("side")), _ACCOUNTS.get(row.get("account")),
+                                  _ORDER_RESULTS[row["outcome"]]) if part)
+        for row in actions["orders"]
+    ]
     reviews = [f"{row['symbol']} {_REVIEW_RESULTS[row['outcome']]}" for row in actions["take_profit_reviews"]]
     adjustments = [
         f"{row['symbol']} 由 {row['previous_stop']} 元调至 {row['new_stop']} 元"
