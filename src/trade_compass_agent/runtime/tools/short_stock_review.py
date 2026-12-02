@@ -4,13 +4,15 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from trade_compass_agent.data.network import run_with_timeout
-from trade_compass_agent.llm.providers import LLMExecutionCancelled, _remaining_request_time, check_execution_active
-from trade_compass_agent.ops.autonomous_trading import RUN_TIMES
+from trade_compass_agent.llm.providers import (
+    LLMExecutionCancelled, _remaining_request_time, check_execution_active, llm_maintenance_mode,
+)
 from trade_compass_agent.ops.trading_calendar import prev_trading_day
 from trade_compass_agent.portfolio.trading_policy import TradeRejected
 
@@ -78,8 +80,20 @@ def daily_stock_review_text(review: dict) -> str:
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _STOCK_CODE = re.compile(r"(?:000|001|002|003|300|301|600|601|603|605|688)\d{3}")
-_PER_SOURCE = 2
+_FLOW_LIMIT = 2
 _HISTORY = 20
+_RATING_PRIORITY = {rating: rank for rank, rating in enumerate(("strong_buy", "buy", "hold", "sell", "strong_sell"))}
+_COMPLETION_SCHEMA = {
+    "type": "object",
+    "properties": {"decisions": {"type": "array", "items": {
+        "type": "object",
+        "properties": {**SCHEMA["function"]["parameters"]["properties"], "line": {"type": "integer"}},
+        "required": ["symbol", "outcome", "reason", "line"],
+        "additionalProperties": False,
+    }}},
+    "required": ["decisions"],
+    "additionalProperties": False,
+}
 
 
 def _payload(raw: object) -> dict:
@@ -108,6 +122,30 @@ def _dated_quote(row: dict, now: datetime) -> bool:
     except (KeyError, ValueError, TradeRejected):
         return False
     return True
+
+
+def _completed_daily_bars(result: dict, previous: date, session: date) -> dict | None:
+    series = result.get("bars")
+    if (not isinstance(series, list)
+            or _payload(result.get("_meta")).get("is_sample") is not False
+            or result.get("source") in (None, "", "sample", "synthetic", "mock")):
+        return None
+    try:
+        dates = [date.fromisoformat(row["date"]) for row in series]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (any(left >= right for left, right in zip(dates, dates[1:]))
+            or any(day > previous and day != session for day in dates)):
+        return None
+    closed = [row for row, day in zip(series, dates) if day <= previous][-_HISTORY:]
+    if (len(closed) != _HISTORY or closed[-1]["date"] != previous.isoformat()
+            or any(not _positive(row.get(key)) for row in closed for key in ("O", "H", "L", "C"))):
+        return None
+    return {
+        "first_date": closed[0]["date"], "last_date": closed[-1]["date"], "source": result["source"],
+        "adjusted": result.get("adjusted"), "recent": closed[-5:],
+        "ma20": round(math.fsum(row["C"] for row in closed) / _HISTORY, 4),
+    }
 
 
 @dataclass
@@ -151,6 +189,45 @@ class ShortStockReview:
         else:
             self.orders[symbol] = {"outcome": "execution_unknown"}
 
+    def complete_from_draft(self, draft: str, call) -> None:
+        missing = {
+            symbol for symbol, row in self.candidates.items()
+            if row["evidence_status"] == "ready" and symbol not in self.decisions and symbol not in self.orders
+            and re.search(rf"(?<!\d){symbol}(?!\d)", draft)
+        }
+        if not missing:
+            return
+        # A report may already contain a justified decision despite skipping the tool.
+        # The extraction call has no tools and cannot adjudicate a new trade.
+        lines = draft.splitlines()
+        with llm_maintenance_mode(max_tokens=4096, response_schema=_COMPLETION_SCHEMA):
+            raw = call(
+                "从盘中报告逐只提取已明确作出的判断，只输出 JSON 对象，键 decisions 对应数组。"
+                "每项包含 symbol、outcome、reason、line。outcome 只能是 conditions_not_met（有具体不买依据）"
+                "或 data_unavailable（明确缺少的证据）。line 是含该股票代码和判断依据的原文行号。"
+                "仅处理指定股票。没有明确逐只判断、仅写观望/无成交、或报告认为应买时，省略该项。"
+                "reason 逐字摘录该行中一小段具体依据，无需复制整行，也不要换词或改数值。",
+                json.dumps({"symbols": [symbol for symbol in self.candidates if symbol in missing],
+                            "lines": {i: line for i, line in enumerate(lines, 1) if line.strip()}},
+                           ensure_ascii=False),
+            )
+        rows = _payload(raw).get("decisions")
+        if not isinstance(rows, list):
+            return
+        rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get("symbol"), str)]
+        counts = Counter(row["symbol"] for row in rows)
+        for row in rows:
+            symbol, number, reason = row["symbol"], row.get("line"), row.get("reason")
+            if symbol not in missing or counts[symbol] != 1 or type(number) is not int or not 1 <= number <= len(lines):
+                continue
+            excerpt = lines[number - 1]
+            if (not isinstance(reason, str) or not reason.strip() or reason.strip() not in excerpt
+                    or not re.search(rf"(?<!\d){symbol}(?!\d)", excerpt)):
+                continue
+            if "error" not in self.record(row):
+                self.decisions[symbol]["decision_source"] = "report_completion"
+                self.decisions[symbol]["decision_excerpt"] = excerpt
+
     def snapshot(self) -> dict:
         return {
             "discovery_status": self.discovery_status,
@@ -193,7 +270,7 @@ class ShortStockReview:
 
 
 def prepare_short_stock_review(config, plan: dict, *, now, execute=None) -> ShortStockReview:
-    """Acquire current clues and validate a bounded shortlist before the model starts."""
+    """Review the entire morning list in rating order and add leading intraday discoveries."""
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.runtime.market_stack import MarketStack
     from trade_compass_agent.runtime.tools.registry import ToolRegistry
@@ -205,11 +282,15 @@ def prepare_short_stock_review(config, plan: dict, *, now, execute=None) -> Shor
     held = {position.symbol for position in portfolio.positions() if position.account == "short_stock"}
     clock = now()
     plan_data = _payload(plan.get("short_stock_candidates"))
-    candidate_rows = plan_data.get("candidates") or []
-    morning = [row.get("symbol") for row in candidate_rows if isinstance(row, dict)]
-    slot = sum(clock.time() >= clock.replace(hour=h, minute=m, second=0, microsecond=0).time() for h, m in RUN_TIMES)
-    offset = (max(slot - 1, 0) * _PER_SOURCE) % max(len(morning), 1)
-    morning = morning[offset:] + morning[:offset]
+    candidate_rows = (plan_data.get("candidates") or [])[:10]
+    morning = [row.get("symbol") for row in candidate_rows
+               if isinstance(row, dict) and isinstance(row.get("symbol"), str)]
+    ratings = {
+        row["symbol"]: row["rating"] for row in (_payload(plan_data.get("l5")).get("top_signals") or [])
+        if isinstance(row, dict) and isinstance(row.get("symbol"), str)
+        and isinstance(row.get("rating"), str) and row["rating"] in _RATING_PRIORITY
+    }
+    morning.sort(key=lambda symbol: _RATING_PRIORITY.get(ratings.get(symbol), len(_RATING_PRIORITY)))
     evidence = []
 
     def read(tool: str, arguments: dict, seconds: float) -> dict:
@@ -240,7 +321,7 @@ def prepare_short_stock_review(config, plan: dict, *, now, execute=None) -> Shor
                               evidence=evidence, observed_at=clock.isoformat())
     seen = set(held)
     selected = {}
-    for source, symbols in (("intraday_flow", market), ("morning_screening", morning)):
+    for source, symbols, limit in (("morning_screening", morning, len(morning)), ("intraday_flow", market, _FLOW_LIMIT)):
         added = 0
         for symbol in symbols:
             if not isinstance(symbol, str) or not _STOCK_CODE.fullmatch(symbol) or symbol in seen:
@@ -248,49 +329,49 @@ def prepare_short_stock_review(config, plan: dict, *, now, execute=None) -> Shor
             seen.add(symbol)
             selected[symbol] = source
             added += 1
-            if added == _PER_SOURCE:
+            if added == limit:
                 break
     if not selected:
         return review
 
-    symbols = ",".join(selected)
-    bars = read("batch_get_bars", {"symbols": symbols, "timeframe": "1d", "limit": _HISTORY, "summary_only": False}, 23.0)
-    quotes = read("sina_realtime_quote", {"symbols": symbols}, 6.0)
+    previous, session = prev_trading_day(clock.date()), clock.date()
+
+    def get_completed_bars(symbols, limit: int, seconds: float) -> dict:
+        batch = read("batch_get_bars", {"symbols": ",".join(symbols), "timeframe": "1d",
+                                      "limit": limit, "summary_only": False}, seconds)
+        if batch.get("timeframe") != "1d":
+            return {}
+        results = _payload(batch.get("results"))
+        return {symbol: result for symbol in symbols
+                if (result := _completed_daily_bars(_payload(results.get(symbol)), previous, session)) is not None}
+
+    # Some providers include today's partial bar. Request room for it and use
+    # only closes through the previous session. Retry only unresolved symbols.
+    completed = get_completed_bars(selected, _HISTORY + 1, 23.0)
+    if missing := [symbol for symbol in selected if symbol not in completed]:
+        completed.update(get_completed_bars(missing, _HISTORY + 10, 12.0))
+    quotes = read("sina_realtime_quote", {"symbols": ",".join(selected)}, 6.0)
     observed_at = now()
     review.observed_at = observed_at.isoformat()
-    previous = prev_trading_day(clock.date()).isoformat()
     quote_by_symbol = {row["symbol"]: row for row in quotes.get("quotes") or []
                        if isinstance(row, dict) and isinstance(row.get("symbol"), str)}
-    results = _payload(bars.get("results"))
     for symbol, source in selected.items():
-        bar_result = _payload(results.get(symbol))
-        series = bar_result.get("bars") or []
-        meta = _payload(bar_result.get("_meta"))
+        daily = completed.get(symbol)
         quote = quote_by_symbol.get(symbol, {})
-        valid_bars = (
-            bars.get("timeframe") == "1d" and len(series) >= _HISTORY
-            and meta.get("is_sample") is False and bar_result.get("source") not in (None, "", "sample", "synthetic", "mock")
-            and all(isinstance(bar, dict) and isinstance(bar.get("date"), str)
-                    and all(_positive(bar.get(key)) for key in ("O", "H", "L", "C")) for bar in series)
-            and series[-1]["date"] == previous
-            and all(left.get("date", "") < right.get("date", "") for left, right in zip(series, series[1:]))
-        )
         valid_quote = (
             not _payload(quotes.get("_meta")).get("is_sample")
             and observed_at.date() == clock.date()
             and _dated_quote(quote, observed_at)
         )
-        gaps = [label for missing, label in ((not valid_bars, "上一交易日有效日线"),
+        gaps = [label for missing, label in ((daily is None, "上一交易日有效日线"),
                                                (not valid_quote, "当轮有效实时行情")) if missing]
         candidate = {"symbol": symbol, "source": source, "evidence_status": "unavailable" if gaps else "ready"}
+        if source == "morning_screening" and symbol in ratings:
+            candidate["l5_rating"] = ratings[symbol]
         if gaps:
             candidate["gaps"] = gaps
-        if valid_bars:
-            candidate["daily_bars"] = {
-                "first_date": series[0]["date"], "last_date": previous, "source": bar_result["source"],
-                "adjusted": bar_result.get("adjusted"), "recent": series[-5:],
-                "ma20": round(math.fsum(bar["C"] for bar in series[-_HISTORY:]) / _HISTORY, 4),
-            }
+        if daily is not None:
+            candidate["daily_bars"] = daily
         if valid_quote:
             candidate["live_quote"] = quote
         review.candidates[symbol] = candidate
