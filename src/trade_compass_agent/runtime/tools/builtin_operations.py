@@ -1437,7 +1437,7 @@ def _review_execution_section(ctx: StepContext, *, days: int) -> str:
 
 async def agent_daily_journal(ctx: StepContext) -> StepOutput:
     """Agent operation: write a reflective daily trading journal."""
-    from trade_compass_agent.ops.journal_actions import journal_actions, render_journal_actions
+    from trade_compass_agent.ops.journal_actions import JOURNAL_WRITER_FORMAT, journal_actions, render_journal_actions
 
     audit = ctx.upstream.get("audit_summary", StepOutput.empty())
     reflection = ctx.upstream.get("reflection", StepOutput.empty())
@@ -1464,8 +1464,7 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
         "你的部分只写持仓、历史成交和反思，不写全日活动概览。零成交不能据此判断没有操作、正常观望或检查正常。"
         "区分历史原仓平仓与后续新仓，不用当前持仓改写已保存的反思。账本估值未核实时不要写成当前行情。"
         "金额注明所属账户或合计；运行记录或决策轨迹不足时，保留判断。\n\n"
-        '最终只输出一个 JSON 对象，含两个非空字符串字段：{"review":"持仓、历史成交与已保存的反思",'
-        '"lessons":"具体教训与资料缺口"}。不输出标题、结论、代码围栏或额外字段。'
+        + JOURNAL_WRITER_FORMAT
     )
     return await run_agent_step(ctx, prompt, "postmarket", step_id=f"agent_daily_journal-{ctx.run_id or uuid4().hex}",
                                 tool_whitelist=_REVIEW_TOOL_WHITELIST)

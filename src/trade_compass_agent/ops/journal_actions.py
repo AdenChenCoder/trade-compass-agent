@@ -21,6 +21,13 @@ _ORDER_RESULTS = {"executed": "已成交", "rejected": "下单被拒", "executio
 _REVIEW_RESULTS = {"triggered": "已触发", "not_triggered": "该次核对未触发", "completed": "已完成"}
 _SIDES = {"buy": "买入", "sell": "卖出"}
 _ACCOUNTS = {"short_stock": "短线股票", "etf_rotation": "ETF 轮动", "mid_term": "中线", "long_term": "长线", "mixed": "混合"}
+_JOURNAL_REVIEW = "持仓与复盘"
+_JOURNAL_LESSONS = "教训与待核实"
+JOURNAL_WRITER_FORMAT = (
+    f"只写两个 Markdown 小节「## {_JOURNAL_REVIEW}」和「## {_JOURNAL_LESSONS}」，"
+    "各一小段，共约 200–400 字。第一节概括持仓、历史成交和已保存的反思，第二节写具体教训及尚未核实的资料。"
+    "日记标题、当日成交及操作状态由程序生成。"
+)
 
 
 def _journal_records(path: Path):
@@ -190,16 +197,12 @@ def render_journal_body(draft: str, tool_results: list[tuple[str, str]], day: st
         activity = f"本地账本记录当日成交 {trade_count} 笔。" if trade_count else "本地账本记录当日无成交。"
     body = f"# 交易日记 {day}\n\n## 当日成交\n\n{activity}"
 
-    fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", draft.strip(), flags=re.DOTALL)
-    try:
-        sections = json.loads(fenced.group(1) if fenced else draft)
-    except (ValueError, RecursionError):
-        sections = None
-    if (not isinstance(sections, dict) or set(sections) != {"review", "lessons"}
-            or not all(isinstance(text, str) and text.strip() for text in sections.values())):
+    sections = re.split(r"(?m)^ {0,3}#{1,6}[ \t]+([^\n]+)$", draft.strip())
+    if (len(sections) != 5 or sections[0].strip() or sections[1].strip() != _JOURNAL_REVIEW
+            or sections[3].strip() != _JOURNAL_LESSONS or not sections[2].strip() or not sections[4].strip()):
         message = "持仓与复盘正文未完成。"
         findings.append(Finding("report", "journal_review_incomplete", message))
         return f"{body}\n\n{message}", findings
 
-    return (f"{body}\n\n## 持仓与复盘\n\n{sections['review'].strip()}"
-            f"\n\n## 教训与待核实\n\n{sections['lessons'].strip()}"), findings
+    return (f"{body}\n\n## {_JOURNAL_REVIEW}\n\n{sections[2].strip()}"
+            f"\n\n## {_JOURNAL_LESSONS}\n\n{sections[4].strip()}"), findings

@@ -1062,10 +1062,11 @@ class AgentLoop:
             if not final_text:
                 _check_cancelled()
                 self._emit("status", {"text": "整理已有工具结果…"})
-                journal_instruction = (
-                    "按任务的 JSON 格式输出 review 和 lessons。程序负责当日成交及操作记录，"
-                    "你的部分只写持仓、历史成交、反思和教训。"
-                )
+                journal_instruction = ""
+                if self.prefetch_journal_portfolio:
+                    from trade_compass_agent.ops.journal_actions import JOURNAL_WRITER_FORMAT
+
+                    journal_instruction = JOURNAL_WRITER_FORMAT
                 force_prompt = ChatMessage(
                     role="user",
                     content=(

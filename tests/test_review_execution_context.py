@@ -139,10 +139,10 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
         {"symbol": "000001", "side": "sell", "quantity": 100, "price": 11,
          "timestamp": "2026-11-21T10:00:00", "trade_id": "close-a"},
     ]})
-    draft = (f"# 交易日记\n\n## 结论\n{unsupported_overview}" if unsupported_overview else json.dumps({
-        "review": "000001 原仓已平仓，随后建立新仓。完成一条反思。",
-        "lessons": "不能用零成交推断未发生委托，仍需核对回执。",
-    }, ensure_ascii=False))
+    draft = ("## 持仓与复盘\n000001 原仓已平仓，随后建立新仓。完成一条反思。\n\n"
+             "## 教训与待核实\n不能用零成交推断未发生委托，仍需核对回执。")
+    if unsupported_overview:
+        draft += f"\n\n## 结论\n{unsupported_overview}"
 
     def complete(messages, **_):
         assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
@@ -222,7 +222,7 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
             assert receipt["positions"][0]["price_is_fresh"] is False
         else:
             assert receipt["error"] and "day_trade_count" not in receipt
-        return ChatCompletion(content='{"review":"持仓按账本核对。","lessons":"估值等待有效行情。"}')
+        return ChatCompletion(content="## 持仓与复盘\n持仓按账本核对。\n\n## 教训与待核实\n估值等待有效行情。")
 
     monkeypatch.setattr(tools, "_fetch_exit_review_market_context", network)
     monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", network)
@@ -267,10 +267,10 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
             return ChatCompletion(content=None)
         if read_other_source:
             assert last.name == "search_decisions"
-            return ChatCompletion(content='{"review":"已取得成交明细。","lessons":"完整账本待核对。"}')
-        assert "程序负责当日成交及操作记录" in last.content
+            return ChatCompletion(content="## 持仓与复盘\n已取得成交明细。\n\n## 教训与待核实\n完整账本待核对。")
+        assert "当日成交及操作状态由程序生成" in last.content
         assert "必须明确本轮未成交" not in last.content
-        return ChatCompletion(content='{"review":"持仓未核实。","lessons":"完整账本待核对。"}')
+        return ChatCompletion(content="## 持仓与复盘\n持仓未核实。\n\n## 教训与待核实\n完整账本待核对。")
 
     monkeypatch.setattr(loop, "_execute_tool_calls", execute)
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
