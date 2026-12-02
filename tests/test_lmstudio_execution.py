@@ -86,7 +86,7 @@ def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, 
             assert not kwargs.get("tools")
             return ChatCompletion(content='{"call":{"name":"get_bars","arguments_json":"{\\"symbol\\":\\"002415\\"}"}}')
         assert messages[-1].role == "tool" and messages[-1].content == receipt
-        return ChatCompletion(content="行情已查询。",
+        return ChatCompletion(content='{"review":"行情已查询。","lessons":"区分历史和当前数据。"}' if journal else "行情已查询。",
                               reasoning_content="private final reasoning")
 
     def execute(_, name, args):

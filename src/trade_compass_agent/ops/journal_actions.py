@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from trade_compass_agent.ops.autonomous_trading import JOB_ID
 from trade_compass_agent.ops.run_content import read_short_stock_reviews
+from trade_compass_agent.runtime.report_contract import Finding
 
 logger = logging.getLogger(__name__)
 
@@ -164,3 +165,41 @@ def render_journal_actions(actions: dict) -> str:
         f"- 止盈审查：{'；'.join(reviews) if reviews else '未核实'}。\n"
         f"- 止损调整：{'；'.join(adjustments) if adjustments else '未核实'}。"
     )
+
+
+def render_journal_body(draft: str, tool_results: list[tuple[str, str]], day: str) -> tuple[str, list[Finding]]:
+    """Compose the day's outcome from local receipts and the writer's review sections."""
+    trade_count = None
+    for tool, raw in tool_results:
+        if tool != "analyze_portfolio":
+            continue
+        try:
+            receipt = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(receipt, dict) and receipt.get("ledger_available") is True and receipt.get("ledger_date") == day:
+            count = receipt.get("day_trade_count")
+            if type(count) is int and count >= 0:
+                trade_count = count
+
+    findings = []
+    if trade_count is None:
+        activity = "当日成交未核实。"
+        findings.append(Finding("data", "journal_ledger_unconfirmed", activity))
+    else:
+        activity = f"本地账本记录当日成交 {trade_count} 笔。" if trade_count else "本地账本记录当日无成交。"
+    body = f"# 交易日记 {day}\n\n## 当日成交\n\n{activity}"
+
+    fenced = re.fullmatch(r"```(?:json)?[ \t]*\n(.*)\n```", draft.strip(), flags=re.DOTALL)
+    try:
+        sections = json.loads(fenced.group(1) if fenced else draft)
+    except (ValueError, RecursionError):
+        sections = None
+    if (not isinstance(sections, dict) or set(sections) != {"review", "lessons"}
+            or not all(isinstance(text, str) and text.strip() for text in sections.values())):
+        message = "持仓与复盘正文未完成。"
+        findings.append(Finding("report", "journal_review_incomplete", message))
+        return f"{body}\n\n{message}", findings
+
+    return (f"{body}\n\n## 持仓与复盘\n\n{sections['review'].strip()}"
+            f"\n\n## 教训与待核实\n\n{sections['lessons'].strip()}"), findings

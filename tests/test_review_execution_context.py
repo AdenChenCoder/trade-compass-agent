@@ -114,7 +114,9 @@ def seed_journal_sell_receipt(data_dir, day):
 
 
 @pytest.mark.parametrize("with_records", [False, True])
-def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, with_records):
+@pytest.mark.parametrize("unsupported_overview", [None, "今日零对话、零成交，账户维持原持仓，无任何操作。",
+                                                   "各账户全天均未采取任何交易或风控行动。"])
+def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, with_records, unsupported_overview):
     from trade_compass_agent.config import LLMConfig
     from trade_compass_agent.llm.providers import ChatCompletion
     from trade_compass_agent.runtime import loop
@@ -132,18 +134,23 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
         log.write(b'{"event_type":')
     audit_before = audit.read_bytes()
 
-    receipt = json.dumps({"positions": [], "total_trade_count": 1, "recent_trades": [
+    receipt = json.dumps({"positions": [], "ledger_available": True, "ledger_date": day.isoformat(),
+                          "day_trade_count": 0, "total_trade_count": 1, "recent_trades": [
         {"symbol": "000001", "side": "sell", "quantity": 100, "price": 11,
          "timestamp": "2026-11-21T10:00:00", "trade_id": "close-a"},
     ]})
+    draft = (f"# 交易日记\n\n## 结论\n{unsupported_overview}" if unsupported_overview else json.dumps({
+        "review": "000001 原仓已平仓，随后建立新仓。完成一条反思。",
+        "lessons": "不能用零成交推断未发生委托，仍需核对回执。",
+    }, ensure_ascii=False))
 
     def complete(messages, **_):
         assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
         prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
-        assert "只有成交记录时只说明有无成交" in prompt and "不能据此判断正常观望" in prompt
-        assert "正文不要断言这些动作发生或未发生" in prompt
-        assert ("600001 卖出 中线 下单被拒" if with_records else "模拟委托：未核实") in prompt
-        return ChatCompletion(content="账本显示当日无成交。000001 原仓已平仓，随后建立新仓。完成一条反思。")
+        assert "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成" in prompt
+        assert "零成交不能据此判断没有操作、正常观望或检查正常" in prompt
+        assert "600001 卖出 中线 下单被拒" not in prompt
+        return ChatCompletion(content=draft)
 
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
         name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
@@ -155,7 +162,13 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
                       upstream={"reflection": StepOutput("完成一条反思", {"lessons": ["原仓平仓与新仓独立"]})})
     output = asyncio.run(ops.agent_daily_journal(ctx))
     body = output.data["analysis"]
-    assert "当日无成交" in body and "原仓已平仓，随后建立新仓" in body and "完成一条反思" in body
+    assert "本地账本记录当日无成交" in body
+    if unsupported_overview:
+        assert unsupported_overview not in body and "持仓与复盘正文未完成" in body
+        assert output.data["degraded"] is True
+    else:
+        assert "原仓已平仓，随后建立新仓" in body and "完成一条反思" in body
+        assert "不能用零成交推断未发生委托" in body
     assert "000005" not in body and audit.read_bytes() == audit_before
     if with_records:
         assert "600001 卖出 中线 下单被拒" in body and "600003 卖出 中线 下单结果待核对" in body
@@ -169,12 +182,14 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     verification = output.data["verification"]
     artifact = json.loads((config.data_dir / "report_artifacts" / f"{verification['artifact_id']}.json").read_text())
     assert artifact["published_text"] == body
+    assert artifact["composition_input"]["draft"] == draft
+    assert (verification["report"] == "partial") is bool(unsupported_overview)
     records = next(row for row in artifact["receipts"] if row["tool"] == "journal_action_records")
     actions = json.loads(records["result"])
     assert all(bool(entries) is with_records for entries in actions.values())
 
 
-@pytest.mark.parametrize("ledger", ["valid", "missing", "corrupt"])
+@pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt"])
 def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkeypatch, ledger):
     from trade_compass_agent.config import LLMConfig
     from trade_compass_agent.llm.providers import ChatCompletion
@@ -186,11 +201,11 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
     path = config.data_dir / "paper_trades.jsonl"
-    if ledger == "valid":
+    if ledger in {"valid", "filled"}:
         storage = JsonPaperPortfolio(path)
         storage.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side="buy",
                                   quantity=100, price=10, reason="fixture", trade_id="old-a",
-                                  timestamp=datetime(2026, 11, 23, 10)))
+                                  timestamp=datetime(2026, 11, 24 if ledger == "filled" else 23, 10)))
     if ledger == "corrupt":
         path.parent.mkdir()
         path.write_text('{"torn":')
@@ -201,13 +216,13 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     def complete(messages, **_):
         assert messages[-1].name == "analyze_portfolio"
         receipt = json.loads(messages[-1].content)
-        if ledger == "valid":
-            assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == 0
+        if ledger in {"valid", "filled"}:
+            assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == (ledger == "filled")
             assert receipt["recent_trades"][0]["trade_id"] == "old-a"
             assert receipt["positions"][0]["price_is_fresh"] is False
-            return ChatCompletion(content="经核对完整账本，当日无成交。")
-        assert receipt["error"] and "day_trade_count" not in receipt
-        return ChatCompletion(content="当日成交未核实。")
+        else:
+            assert receipt["error"] and "day_trade_count" not in receipt
+        return ChatCompletion(content='{"review":"持仓按账本核对。","lessons":"估值等待有效行情。"}')
 
     monkeypatch.setattr(tools, "_fetch_exit_review_market_context", network)
     monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", network)
@@ -219,7 +234,8 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     output = asyncio.run(ops.agent_daily_journal(StepContext(
         config=config, date=date(2026, 11, 24), step_timeout_seconds=240, run_id="offline-ledger",
     )))
-    assert ("当日无成交" if ledger == "valid" else "当日成交未核实") in output.data["analysis"]
+    expected = {"valid": "当日无成交", "filled": "当日成交 1 笔"}
+    assert expected.get(ledger, "当日成交未核实") in output.data["analysis"]
 
 
 @pytest.mark.parametrize("read_other_source", [True, False])
@@ -251,10 +267,10 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
             return ChatCompletion(content=None)
         if read_other_source:
             assert last.name == "search_decisions"
-            return ChatCompletion(content="已取得成交明细。")
-        assert "账本不可用或覆盖不全时写未核实" in last.content
+            return ChatCompletion(content='{"review":"已取得成交明细。","lessons":"完整账本待核对。"}')
+        assert "程序负责当日成交及操作记录" in last.content
         assert "必须明确本轮未成交" not in last.content
-        return ChatCompletion(content="当日成交未核实。")
+        return ChatCompletion(content='{"review":"持仓未核实。","lessons":"完整账本待核对。"}')
 
     monkeypatch.setattr(loop, "_execute_tool_calls", execute)
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
@@ -266,7 +282,8 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
         config=config, date=date(2026, 11, 24), step_timeout_seconds=240, run_id="ledger-timeout",
     )))
     assert reads == (["analyze_portfolio", "search_decisions"] if read_other_source else ["analyze_portfolio"])
-    assert ("已取得成交明细" if read_other_source else "当日成交未核实") in output.data["analysis"]
+    assert "当日成交未核实" in output.data["analysis"]
+    assert ("已取得成交明细" in output.data["analysis"]) is read_other_source
 
 
 def test_run_owned_receipts_prove_partial_activity_but_legacy_traces_stay_unknown(tmp_path):

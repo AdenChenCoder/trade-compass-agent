@@ -840,6 +840,16 @@ class AgentLoop:
         validate_durable_memory._accepts_scope = True  # type: ignore[attr-defined]
         memory_report = validate_durable_memory if self.memory_actor == "scheduler" else None
 
+        def execute_turn_tools(calls):
+            ledger_scope = nullcontext()
+            if self.prefetch_journal_portfolio and any(call.name == "analyze_portfolio" for call in calls):
+                from trade_compass_agent.runtime.tools.portfolio import journal_ledger_read
+
+                as_of = date.fromisoformat(self.report_date) if self.report_date else date.today()
+                ledger_scope = journal_ledger_read(as_of)
+            with ledger_scope:
+                return _execute_tool_calls(calls, self._tools, is_cancelled, tool_calls_log, self.report_date, memory_report)
+
         def native_tool_result(tc, result):
             self._emit("tool_end", build_tool_end_payload(tc.name, native_tool_started.pop(tc.id), result))
             tool_calls_log.append((tc.name, result))
@@ -860,7 +870,7 @@ class AgentLoop:
             self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
             native_tool_started[tc.id] = time.monotonic()
             try:
-                result = _execute_tool_calls([tc], self._tools, is_cancelled, tool_calls_log, self.report_date, memory_report)[tc.id]
+                result = execute_turn_tools([tc])[tc.id]
             except (TimeoutError, LLMExecutionCancelled):
                 if tc.name == "place_paper_trade" and not (is_cancelled and is_cancelled()):
                     reconciled = self._tools.reconcile_interrupted_trade()
@@ -1006,21 +1016,7 @@ class AgentLoop:
                         ),
                     )
                     final_text = ""
-                    ledger_scope = nullcontext()
-                    if journal_prefetch:
-                        from trade_compass_agent.runtime.tools.portfolio import journal_ledger_read
-
-                        as_of = date.fromisoformat(self.report_date) if self.report_date else date.today()
-                        ledger_scope = journal_ledger_read(as_of)
-                    with ledger_scope:
-                        results_by_id = _execute_tool_calls(
-                            completion.tool_calls,
-                            self._tools,
-                            is_cancelled,
-                            tool_calls_log,
-                            self.report_date,
-                            memory_report,
-                        )
+                    results_by_id = execute_turn_tools(completion.tool_calls)
                     tool_batch_timed_out = False
                     for tc in completion.tool_calls:
                         result = results_by_id[tc.id]
@@ -1066,12 +1062,17 @@ class AgentLoop:
             if not final_text:
                 _check_cancelled()
                 self._emit("status", {"text": "整理已有工具结果…"})
+                journal_instruction = (
+                    "按任务的 JSON 格式输出 review 和 lessons。程序负责当日成交及操作记录，"
+                    "你的部分只写持仓、历史成交、反思和教训。"
+                )
                 force_prompt = ChatMessage(
                     role="user",
                     content=(
                         "本轮工具阶段已经结束。不要再调用工具。"
                         "请只基于本轮用户问题、已有上下文和上方所有 tool 结果，直接输出最终结论。"
-                        "必须给出可读的总结，不要写“请查看上方工具输出”。"
+                        + (journal_instruction if self.prefetch_journal_portfolio
+                           else "必须给出可读的总结，不要写“请查看上方工具输出”。")
                     ),
                 )
                 forced_text = ""
@@ -1087,7 +1088,7 @@ class AgentLoop:
                         from trade_compass_agent.runtime.report_quality import report_portfolio_facts
                         force_prompt = ChatMessage(role="user", content=(
                             "你是执行报告整理器。仅依据已有上下文和真实工具结果生成最终报告。"
-                            + ("仅按可用账本的对应日期成交记录写有无成交；账本不可用或覆盖不全时写未核实。"
+                            + (journal_instruction
                                if self.prefetch_journal_portfolio else "没有成交回执时必须明确本轮未成交。")
                             + "不得编造工具调用、交易或trade_id。"
                             "分别报告账户本金和当前可用现金；可用现金合计以portfolio_facts.total_available_cash为准，不得用本金额度替代。"
@@ -1133,6 +1134,13 @@ class AgentLoop:
                 from trade_compass_agent.runtime.tools.short_stock_review import short_stock_report_text
 
                 final_text = short_stock_report_text(final_text)
+            journal_draft = None
+            journal_findings = []
+            if self.prefetch_journal_portfolio and self.report_date:
+                from trade_compass_agent.ops.journal_actions import render_journal_body
+
+                journal_draft = final_text
+                final_text, journal_findings = render_journal_body(journal_draft, tool_calls_log, self.report_date)
             publication = publish_task_report(
                 task=message if report_task is None else report_task,
                 draft=final_text, tool_results=[*self.initial_evidence, *tool_calls_log],
@@ -1142,6 +1150,8 @@ class AgentLoop:
                 reference_timezone=self.config.scheduler.timezone,
                 capture_completion=self.capture_task_report_completion,
             )
+            if journal_draft is not None:
+                publication.artifact["composition_input"]["draft"] = journal_draft
             final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)
             verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
@@ -1166,21 +1176,22 @@ class AgentLoop:
             if stock_review is not None:
                 stock_section, stock_findings = stock_review.report_section()
                 final_text += stock_section
+            domain_findings = [*stock_findings, *journal_findings]
             if publication is not None:
                 from trade_compass_agent.runtime.report_contract import Finding, incomplete, verification_result
                 findings = [*verification["findings"], *self.initial_findings]
                 findings.extend(quality.findings)
-                findings.extend(asdict(finding) for finding in stock_findings)
+                findings.extend(asdict(finding) for finding in domain_findings)
                 if incomplete_reason:
                     findings.append(asdict(Finding("execution", "execution_incomplete", incomplete_reason)))
                 verification = verification_result(
                     findings,
-                    report="partial" if any(f.category == "report" for f in stock_findings) else verification["report"],
+                    report="partial" if any(f.category == "report" for f in domain_findings) else verification["report"],
                     review_status=verification["review_status"],
-                    execution="incomplete" if incomplete_reason or any(f.category == "execution" for f in stock_findings)
+                    execution="incomplete" if incomplete_reason or any(f.category == "execution" for f in domain_findings)
                     else verification["execution"],
                     data="insufficient" if quality.degraded or verification["data"] != "available"
-                    or any(f.category == "data" for f in stock_findings) else "available",
+                    or any(f.category == "data" for f in domain_findings) else "available",
                 )
                 quality.degraded |= incomplete(verification)
                 publication.verification = verification

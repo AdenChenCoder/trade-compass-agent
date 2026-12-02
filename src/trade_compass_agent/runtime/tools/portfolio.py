@@ -39,7 +39,7 @@ _journal_ledger_day: ContextVar[date | None] = ContextVar("journal_ledger_day", 
 
 @contextmanager
 def journal_ledger_read(day: date):
-    """Scope the journal's initial portfolio receipt to local sources."""
+    """Scope journal portfolio receipts to local sources."""
     token = _journal_ledger_day.set(day)
     try:
         yield
