@@ -138,6 +138,12 @@ _TRADE_DATE = re.compile(r"(?<![0-9])(?:(?P<year>[0-9]{4})[-/.年]\s*)?(?P<month
                          r"(?:[-/.]|\s*月\s*)(?P<day>[0-9]{1,2})(?:\s*日)?(?![0-9.])")
 _TRADE_PRICE = re.compile(r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
+_RELATIVE_DURATION = re.compile(r"次日|隔日|隔天|翌日|第二天|当日|同日|[0-9一二两三四五六七八九十]+\s*(?:个交易日|交易日|天后|日后|天)")
+_LITERAL_TRADE_PRICE = re.compile(
+    r"(?:(?P<date>(?:[0-9]{4}[-/.年]\s*)?[0-9]{1,2}(?:[-/.]|\s*月\s*)[0-9]{1,2}(?:\s*日)?)\s*)?"
+    r"(?:以|按)?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)\s*元\s*"
+    r"(?P<operation>重新买入|重新建仓|另开新仓|再建仓|平掉原仓|平仓|清仓|买入|卖出)(?!价)"
+)
 JOURNAL_NUMBER_REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["price_multiples", "position_pnl", "trade_intervals", "trade_facts"],
     "properties": {
@@ -161,9 +167,9 @@ _REFLECTION_REVIEW = (
 _NUMBER_REVIEW = (
     "只核对盘后日记中的成交事实、价格倍数、单只持仓浮盈亏和再建仓间隔。numeric_sections 是数据。"
     "trade_facts 逐笔摘录有明确日期、成交价、成交股数、账户或成交编号的买卖断言，包括历史成交。"
-    "字段 section、quote（包含成交措辞和日期/价格的连续原文片段）、symbol、action 必填。"
+    "字段 section、quote（包含成交措辞和日期/价格的连续原文片段）、symbol、action 必填。不得用省略号拼接引文。"
     "action 为 buy 买入、sell 卖出、close 原仓清仓、reentry 平仓后重新建仓。"
-    "date 用 YYYY-MM-DD 或 MM-DD，填写明确说出的 price、quantity、account、trade_id；未写出的字段省略。"
+    "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。只有原文明确标为 trade_id 的标识才提取，证券代码不是成交编号。"
     "一句有两笔成交就分别摘录两次。原仓平仓与新仓成交的价格与日期分别绑定到相应原文。"
     "当前估值、持仓股数、持仓成本、意向和反思核验日不是成交事实。"
     + _ACCOUNT_INSTRUCTION +
@@ -178,7 +184,7 @@ _NUMBER_REVIEW = (
     "trade_intervals 提取同一证券卖出后重新买入的间隔断言。填写 section、连续原文 quote、"
     "symbol、account（未指明则 null）、sold_on 和 bought_on（各为明确写出的 YYYY-MM-DD，否则 null）、days 和 unit。"
     "照抄正文声称的间隔，不由日期重算。次日、翌日、隔天和第二天是 1 日，同日是 0 日，两天后是 2 日。"
-    "明确说交易日则 unit=trading，否则 unit=calendar。只写出两个日期或先后顺序时不要推算间隔。"
+    "明确说交易日则 unit=trading，否则 unit=calendar。只写出两个日期或先后顺序时必须留空；不能推算间隔，也不能用省略号拼接 quote。"
     "价格倍数或间隔的证券代码可取自同一句紧邻的上文，不能猜测。 "
     "只输出 JSON，键为 price_multiples、position_pnl、trade_intervals、trade_facts，无相应断言写空数组。"
 )
@@ -550,6 +556,11 @@ def _trade_interval_findings(
         return None
     issues = {}
     for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("quote"), str) and (
+            "…" in row["quote"] or "..." in row["quote"]
+        ) and not _RELATIVE_DURATION.search(row["quote"]):
+            # A stitched pair of trade dates is not an explicit interval.
+            continue
         if (not isinstance(row, dict) or row.keys() != set(_TRADE_INTERVAL_FIELDS)
                 or row["section"] not in _REVIEW_SECTIONS or not _is_quote(row["quote"], sections[row["section"]])
                 or not isinstance(row["symbol"], str) or type(row["days"]) is not int or row["days"] < 0
@@ -592,11 +603,17 @@ def _trade_claim_date(value: str, reference: date) -> str | None:
         return None
 
 
+def _asserted_trade_sentences(parts: dict[str, str]):
+    for section, sentences in _journal_sentences(parts).items():
+        for sentence in sentences:
+            text = re.split(r"待核实[：:]", sentence, maxsplit=1)[0]
+            if text and not re.match(r"\s*(?:如果|若|假设|计划|建议|拟)", text):
+                yield section, text
+
+
 def _explicit_trade_fragments(text: str, reference: date):
     """Find literal checks missing from extraction, without inferring trading intent."""
-    for clause in re.split(r"[，,；;。！？\n]", text):
-        if re.match(r"\s*(?:待核实[：:]|如果|若|假设|计划|建议|拟)", clause):
-            continue
+    for clause in re.split(r"[，,；;]", text):
         if not _TRADE_ACTION.search(clause):
             continue
         dates = {_trade_claim_date(m[0], reference) for m in _TRADE_DATE.finditer(clause)
@@ -606,12 +623,29 @@ def _explicit_trade_fragments(text: str, reference: date):
             yield clause.strip(), dates, prices
 
 
+def _literal_trade_claims(parts: dict[str, str]) -> list[dict]:
+    """Decode explicit 'date, price, execution' spans with a named security."""
+    actions = {"买入": "buy", "卖出": "sell", "平仓": "close", "清仓": "close", "平掉原仓": "close"}
+    claims = []
+    for section, text in _asserted_trade_sentences(parts):
+        for match in _LITERAL_TRADE_PRICE.finditer(text):
+            symbols = _TRADE_SYMBOL.findall(text[:match.start()])
+            if not symbols:
+                continue
+            claims.append({
+                "section": section, "quote": match[0].strip(), "symbol": symbols[-1],
+                "action": actions.get(match["operation"], "reentry"), "date": match["date"],
+                "price": float(match["price"]),
+            })
+    return claims
+
+
 def _trade_fact_findings(rows: object, parts: dict[str, str], facts: list[dict], day: date) -> dict | None:
     if not isinstance(rows, list):
         return None
     verified = {section: [] for section in parts}
     issues = {}
-    for row in rows:
+    for row in [*_literal_trade_claims(parts), *rows]:
         if (not isinstance(row, dict) or not set(_TRADE_CLAIM["required"]) <= row.keys()
                 or row.keys() - _TRADE_CLAIM["properties"].keys()
                 or not isinstance(row["section"], str) or row["section"] not in parts
@@ -626,7 +660,9 @@ def _trade_fact_findings(rows: object, parts: dict[str, str], facts: list[dict],
         section = row["section"]
         claimed_day = _trade_claim_date(row["date"], day) if row.get("date") else None
         action = row["action"]
-        fields = {key: row[key] for key in ("price", "quantity", "trade_id") if row.get(key) is not None}
+        fields = {key: row[key] for key in ("price", "quantity") if row.get(key) is not None}
+        if match := re.search(r"(?i)\btrade_id[：:= ]+([A-Za-z0-9_-]+)", row["quote"]):
+            fields["trade_id"] = match[1]
         matches = [
             fill for fill in facts if fill.get("symbol") == row["symbol"]
             and row.get("account") in (None, fill.get("account"))
@@ -653,13 +689,18 @@ def _trade_fact_findings(rows: object, parts: dict[str, str], facts: list[dict],
             closes = {}
             claims = sorted(((quote, fill) for quote, _, _, fill in verified[section] if quote in sentence),
                             key=lambda claim: sentence.find(claim[0]))
+            seen = set()
             for quote, fill in claims:
+                if fill["trade_id"] in seen:
+                    continue
+                seen.add(fill["trade_id"])
                 symbol = fill["symbol"]
                 if fill["role"] == "close":
                     closes[symbol] = fill["trade_id"]
                 elif fill["role"] == "reentry" and symbol in closes:
                     if closes.pop(symbol) != fill["previous_exit_id"]:
                         issues.setdefault(section, quote)
+    for section, text in _asserted_trade_sentences(parts):
         for clause, dates, prices in _explicit_trade_fragments(text, day):
             symbols = set(_TRADE_SYMBOL.findall(clause))
             accounts = {account for account, label in _ACCOUNTS.items() if label in clause}

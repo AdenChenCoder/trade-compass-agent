@@ -11,7 +11,7 @@ from dataclasses import replace
 
 import pytest
 
-from trade_compass_agent.config import AppConfig, load_app_config
+from trade_compass_agent.config import AppConfig
 from trade_compass_agent.ops.reflection import JobReflection, PendingReflection
 from trade_compass_agent.ops.reflection_resolver import (
     extract_alerts,
@@ -27,8 +27,10 @@ def config(tmp_path: Path) -> AppConfig:
     memory_dir = tmp_path / "memory_vault"
     data_dir.mkdir(parents=True)
     memory_dir.mkdir(parents=True)
-    cfg = load_app_config()
-    return replace(cfg, data_dir=data_dir, memory_dir=memory_dir)
+    cfg = AppConfig(data_dir=data_dir, memory_dir=memory_dir, data_provider="sample")
+    return replace(cfg, memory=replace(cfg.memory, governance=replace(
+        cfg.memory.governance, outcome_advisor_enabled=False,
+    )))
 
 
 class TestExtractHelpers:
