@@ -115,6 +115,8 @@ _FORMULA_LABEL = re.compile(r"(?:^|(?<=\())计算(?:式|方式|如下)?\s*:\s*(?
 _PERCENT_SCALE = re.compile(r"\s*\)*\s*(?:×|\*|\\times|\\cdot)\s*(?P<value>100(?:\.0+)?\s*%)")
 _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
+_DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:变动额?|变化额?|涨跌额?|价差)\s*$")
+_DIRECT_PRICE_CHANGE_AMOUNT = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?{_AMOUNT.pattern}")
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
@@ -207,6 +209,13 @@ def price_claim_extent(clause, start, label_end):
     return None
 
 
+def direct_price_change_amount(clause, price):
+    if price is None or not _DIRECT_PRICE_CHANGE_LABEL.search(clause, price[0], price[1]):
+        return None
+    amount = _DIRECT_PRICE_CHANGE_AMOUNT.match(clause, price[1], price[2])
+    return amount if amount and amount[2] in {"元", "元/股"} else None
+
+
 def report_clauses(text):
     """Track heading scopes and return the boundaries of each price claim."""
     revenue_context = False
@@ -294,6 +303,8 @@ def check_close_change(clauses, expected):
         if absolute:
             values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
+        if stated_amount := direct_price_change_amount(clause, price):
+            require(Decimal(stated_amount[1]) == end - start, "closing-price change amount is incorrect")
         shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(arithmetic)
                      if match.span() not in scale_spans)
         for match in re.finditer(_DIRECTION, claim):
@@ -324,11 +335,14 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
         price_amounts = {start, end}
         if price is not None and _ABSOLUTE_CHANGE.match(clause[price[0]:]):
             price_amounts.add(end - start)
+        stated_amount = direct_price_change_amount(clause, price)
         for amount in _AMOUNT.finditer(clause):
             value, unit = Decimal(amount[1]), amount[2]
             supported = (price is not None and price[1] <= amount.start() < price[2] and unit == "%") or (
                 not revenue and (price_label or price is not None) and unit in {"元", "元/股"} and value in price_amounts
             )
+            supported = supported or (stated_amount is not None and stated_amount.span(1) == amount.span(1)
+                                      and value == end - start)
             require(supported, "report gives a revenue figure or percentage with no source")
 
 

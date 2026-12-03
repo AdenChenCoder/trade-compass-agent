@@ -468,6 +468,24 @@ def test_model_gate_binds_absolute_price_change_even_with_a_revenue_gap(amount):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
+@pytest.mark.parametrize(("amount_note", "error"), [
+    ("变动：+2 元/股。", None),
+    ("变动：+9 元/股。", "change amount is incorrect"),
+    ("变动：+22 元/股。", "change amount is incorrect"),
+    ("变动比例：+2 元/股。", "with no source"),
+    ("变动：+2 元/股。全年营收为 2 元。", "with no source"),
+])
+def test_model_gate_reads_direct_price_amount_separately_from_missing_revenue(amount_note, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"] + "\n第二日（2025-01-02）收盘价相对第一日（2025-01-01）收盘价" + amount_note
+    set_report_body(detail, artifact, body + "回执不含全年营收数据。")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
 @pytest.mark.parametrize("completion_unknown", [False, True])
 def test_disclosed_revenue_gap_must_also_be_recorded_in_completion_state(completion_unknown):
     detail, artifact, receipt = valid_report()
