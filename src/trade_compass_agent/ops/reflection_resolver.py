@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 import math
@@ -84,6 +85,10 @@ def extract_alerts(predictions: dict[str, Any]) -> list[str]:
     return alerts
 
 
+def _local_today(zone: ZoneInfo) -> date:
+    return datetime.now(zone).date()
+
+
 def resolve_pending_with_market(
     pending: PendingReflection,
     config: AppConfig,
@@ -94,7 +99,12 @@ def resolve_pending_with_market(
 
     Returns None to keep pending when run_date is today or later (need elapsed time).
     """
-    today = as_of or datetime.now(ZoneInfo(config.scheduler.timezone)).date()
+    zone = ZoneInfo(config.scheduler.timezone)
+    local_today = _local_today(zone)
+    today = as_of or local_today
+    if today > local_today:
+        return None
+    historical = today < local_today
     try:
         run_date = date.fromisoformat(pending.run_date)
     except ValueError:
@@ -128,17 +138,43 @@ def resolve_pending_with_market(
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.runtime.market_stack import MarketStack
 
-    portfolio = JsonPaperPortfolio(
-        config.data_dir / "paper_trades.jsonl",
-        costs=config.trading_costs,
-    )
-    stack = MarketStack.from_config(config)
-    current_positions = portfolio.positions_with_market_prices(stack.provider)
+    ledger = config.data_dir / "paper_trades.jsonl"
+    ledger_available = not historical or ledger.is_file()
+    portfolio = JsonPaperPortfolio(ledger, costs=config.trading_costs)
+    if historical:
+        from trade_compass_agent.portfolio.planning import dated_close_references
+
+        cutoff_trades = []
+        for trade in portfolio.trades:
+            stamp = trade.timestamp
+            local = stamp.astimezone(zone).replace(tzinfo=None) if stamp.tzinfo else stamp
+            if local.date() <= today:
+                cutoff_trades.append(replace(trade, timestamp=local))
+        portfolio.trades = cutoff_trades
+        current_positions = portfolio.positions()
+        closed_lots = portfolio.realized_trades()
+        symbols = {snap["symbol"] for _, snap in eligible_snapshots}
+        held_symbols = {position.symbol for position in current_positions} & symbols
+        if held_symbols:
+            quotes = dated_close_references(
+                MarketStack.from_config(config).provider, held_symbols, today, timezone=zone,
+                limit=(local_today - today).days + 1, unadjusted_only=True,
+            )
+            current_positions = [
+                replace(position, last_price=quotes[position.symbol]["close"], price_is_fresh=True)
+                if position.symbol in quotes else position
+                for position in current_positions
+            ]
+    else:
+        current_positions = portfolio.positions_with_market_prices(MarketStack.from_config(config).provider)
 
     comparisons: list[str] = []
-    actuals: dict[str, Any] = {"positions": [], "alerts": extract_alerts(predictions)}
-    observations = dict(pending.deferred.get("observations", {}))
-    entry_trade_ids = dict(pending.deferred.get("entry_trade_ids", {}))
+    actuals: dict[str, Any] = {"positions": [], "alerts": extract_alerts(predictions),
+                               "observation_cutoff": today.isoformat()}
+    # A replay reconstructs its own position observations. A checkpoint from
+    # a later day cannot establish a past fact or past lot identity.
+    observations = {} if historical else dict(pending.deferred.get("observations", {}))
+    entry_trade_ids = {} if historical else dict(pending.deferred.get("entry_trade_ids", {}))
 
     for key, snap in eligible_snapshots:
         if key in observations:
@@ -150,6 +186,9 @@ def resolve_pending_with_market(
         symbol = snap["symbol"]
         predicted_pnl = float(snap["pnl_pct"])
         acct_filter = snap.get("account")
+        if not ledger_available:
+            unresolved.append({"symbol": symbol, "account": acct_filter, "reason": "ledger_unavailable"})
+            continue
         matches = [
             p for p in current_positions
             if p.symbol == symbol
@@ -169,6 +208,16 @@ def resolve_pending_with_market(
                 continue
         if current_ids and not original_ids:
             entry_trade_ids[key] = sorted(current_ids)
+        if held is None and historical:
+            closed = [lot for lot in closed_lots if lot.symbol == symbol
+                      and (not acct_filter or _position_account(lot) == acct_filter)
+                      and lot.opened_at.date() <= run_date <= lot.closed_at.date()]
+            proved_closed = bool(closed)
+            if original_ids:
+                proved_closed = original_ids <= {lot.entry_trade_id for lot in closed}
+            if not proved_closed:
+                unresolved.append({"symbol": symbol, "account": acct_filter, "reason": "historical_lot_unverified"})
+                continue
         if held is None:
             entry = {
                 "symbol": symbol,
@@ -178,7 +227,8 @@ def resolve_pending_with_market(
             }
             comparison = f"{symbol} 预测{predicted_pnl:+.1f}%→已平仓"
         elif getattr(held, "price_is_fresh", True) is False:
-            unresolved.append({"symbol": symbol, "account": _position_account(held), "reason": "stale_quote"})
+            reason = "historical_quote_unavailable" if historical else "stale_quote"
+            unresolved.append({"symbol": symbol, "account": _position_account(held), "reason": reason})
             continue
         else:
             actual_pnl = (held.last_price / held.avg_cost - 1) * 100 if held.avg_cost > 0 else 0.0

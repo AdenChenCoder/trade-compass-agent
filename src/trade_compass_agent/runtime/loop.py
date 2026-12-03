@@ -1254,9 +1254,12 @@ class AgentLoop:
 
                 def journal_review_call(system, user, schema):
                     try:
-                        deadline = time.monotonic() + 25 if schema is JOURNAL_NUMBER_REVIEW_SCHEMA else review_deadline
+                        numeric = schema is JOURNAL_NUMBER_REVIEW_SCHEMA
+                        # Multiple positions can require several fill claims. Keep
+                        # their complete structured output within the parent budget.
+                        deadline = time.monotonic() + 50 if numeric else review_deadline
                         with llm_request_deadline(deadline), llm_maintenance_mode(
-                            max_tokens=512, response_schema=schema,
+                            max_tokens=1536 if numeric else 512, response_schema=schema,
                         ):
                             return read_only_report_call(system, user)
                     except TurnInterruptedError:
@@ -1311,6 +1314,7 @@ class AgentLoop:
                 publication.artifact["journal_reflection_issues"] = journal_issues["reflection"] if journal_issues is not None else None
                 publication.artifact["journal_price_multiple_issues"] = journal_issues["price_multiples"] if journal_issues is not None else None
                 publication.artifact["journal_position_pnl_issues"] = journal_issues["position_pnl"] if journal_issues is not None else None
+                publication.artifact["journal_trade_fact_issues"] = journal_issues["trade_facts"] if journal_issues is not None else None
                 publication.artifact["journal_trade_interval_issues"] = journal_issues["trade_intervals"] if journal_issues is not None else None
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}

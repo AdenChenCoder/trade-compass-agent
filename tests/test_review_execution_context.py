@@ -15,7 +15,7 @@ def journal_review_response(issue=None, *, payload, numbers=None):
     if "reflection_source" in payload:
         return json.dumps({"review": [], "lessons": [], "sources": []})
     if "numeric_sections" in payload:
-        return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": [], **(numbers or {})})
+        return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": [], "trade_facts": [], **(numbers or {})})
     response = {section: [[] for sentence in sentences] for section, sentences in payload["sentences"].items()}
     if issue:
         for index, sentence in enumerate(payload["sentences"]["review"]):
@@ -431,14 +431,25 @@ def test_journal_checks_reentry_interval_using_local_fill_days(
             "section": "review", "quote": claim, "symbol": "000001", "account": None,
             "sold_on": "2026-11-21", "bought_on": None, "days": days, "unit": "calendar",
         }]
-        return journal_review_response(payload=payload, numbers={"trade_intervals": intervals})
+        close_claim = {
+            "section": "review", "quote": claim.split("，", 1)[0],
+            "symbol": "000001", "action": "close", "date": "2026-11-21",
+        }
+        trades = [close_claim]
+        if days is None:
+            trades.append({"section": "review", "quote": phrase, "symbol": "000001",
+                           "action": "reentry", "date": "2026-11-23"})
+        return journal_review_response(payload=payload, numbers={"trade_intervals": intervals, "trade_facts": trades})
 
     body, findings, issues = render_journal_body(
         draft, receipts, day, timezone="Asia/Shanghai", actions={}, reflections={}, review_call=review,
     )
     assert (claim in body) is supported
     assert "分别核算原仓与新仓" in body
-    assert [finding.code for finding in findings] == ([] if supported else ["journal_trade_interval_unsupported"])
+    assert {finding.code for finding in findings} == (
+        set() if supported else {"journal_trade_interval_unsupported"}
+        | ({"journal_trade_fact_unsupported"} if sold_quantity < 200 else set())
+    )
     assert issues["trade_intervals"] == ({} if supported else {"review": claim.rstrip("。")})
 
 
@@ -849,3 +860,53 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
     assert len(attempts) == 2 and attempts[0] < attempts[1]
     assert "本地账本记录当日无成交" in output.data["analysis"]
     assert "000001 持仓 100 股，当前行情未核实" in output.data["analysis"]
+
+
+@pytest.mark.parametrize("mode", ["correct", "wrong_date", "wrong_price", "wrong_account", "wrong_identity_extraction", "omitted"])
+def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
+    from trade_compass_agent.domain import AccountKind, PaperTrade
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime.market_stack import MarketStack
+    from trade_compass_agent.runtime.tools.portfolio import journal_ledger_read, tool_analyze_portfolio
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for symbol, account, side, timestamp, price, trade_id in [
+        ("000001", AccountKind.SHORT_STOCK, "buy", "2026-11-20", 10, "old"),
+        ("000001", AccountKind.SHORT_STOCK, "sell", "2026-11-21", 11, "exit"),
+        ("000001", AccountKind.SHORT_STOCK, "buy", "2026-11-23", 20, "new"),
+        ("000002", AccountKind.SHORT_STOCK, "buy", "2026-11-20", 10, "other-old"),
+        ("000002", AccountKind.SHORT_STOCK, "sell", "2026-11-22", 19, "other-exit"),
+        ("000002", AccountKind.SHORT_STOCK, "buy", "2026-11-24", 21, "other-new"),
+    ]:
+        ledger.record(PaperTrade(symbol=symbol, account=account, side=side, quantity=100,
+                                 price=price, timestamp=datetime.fromisoformat(timestamp),
+                                 reason="fixture", trade_id=trade_id))
+    day = "2026-11-24"
+    close_day = "2026-11-22" if mode in ("wrong_date", "wrong_identity_extraction", "omitted") else "2026-11-21"
+    sell_price = 19 if mode in ("wrong_price", "wrong_identity_extraction", "omitted") else 11
+    label = "ETF 轮动" if mode == "wrong_account" else "短线股票"
+    old = f"{label} 000001 在 {close_day} 以 {sell_price} 元平仓"
+    new = "在 2026-11-23 按 20 元另开新仓"
+    draft = f"## 持仓与复盘\n{old}，{new}。\n\n## 教训与待核实\n分别核算原仓和新仓。"
+    with journal_ledger_read(date.fromisoformat(day)):
+        receipt = tool_analyze_portfolio(MarketStack.from_config(config))
+    claims = [
+        {"section": "review", "quote": old, "symbol": "000002" if mode == "wrong_identity_extraction" else "000001", "action": "close",
+         "date": close_day, "price": sell_price, "account": "etf_rotation" if mode == "wrong_account" else "short_stock"},
+        {"section": "review", "quote": new, "symbol": "000001", "action": "reentry",
+         "date": "2026-11-23", "price": 20},
+    ]
+
+    def review(_system, message, _schema):
+        payload = json.loads(message)
+        return journal_review_response(payload=payload, numbers={"trade_facts": [] if mode == "omitted" else claims})
+
+    body, findings, _ = render_journal_body(
+        draft, [("analyze_portfolio", receipt)], day, timezone=config.scheduler.timezone,
+        actions={}, reflections={}, review_call=review,
+    )
+    assert "分别核算原仓和新仓" in body
+    assert (old in body and new in body) is (mode == "correct")
+    assert [finding.code for finding in findings] == ([] if mode == "correct" else ["journal_trade_fact_unsupported"])

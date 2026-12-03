@@ -386,6 +386,7 @@ def test_workflow_step_snapshots_resolve_deferred_reflection_and_historical_migr
         },
         summary="close_check: 收盘分析",
     )
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 11, 27))
     resolved = resolve_pending_with_market(pending, config, as_of=date(2026, 11, 27))
     assert resolved is not None
     actuals, lesson = resolved
@@ -1063,6 +1064,8 @@ def test_postmarket_keeps_deferred_quote_and_original_closure(tmp_path, monkeypa
                         last_price=(17 if p.symbol == "000001" else 10)) for p in self.positions()]
 
     monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", quotes)
+    clock = [date(2026, 11, 23)]
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: clock[0])
     ctx = StepContext(config=config, date=date(2026, 11, 23), run_id="journal-first")
     waiting = asyncio.run(builtin_operations.resolve_reflections(ctx))
     assert waiting.data["resolved_count"] == 0 and waiting.data["lessons"] == []
@@ -1082,6 +1085,7 @@ def test_postmarket_keeps_deferred_quote_and_original_closure(tmp_path, monkeypa
     if reopen_when == "between-runs":
         trade("000001", "new-a", 20, 3)
     fresh = True
+    clock[0] = date(2026, 11, 24)
     final = asyncio.run(builtin_operations.resolve_reflections(replace(ctx, date=date(2026, 11, 24))))
     assert final.data["resolved_count"] == 1 and final.data["pending_count"] == 0
     result = json.loads((config.memory_dir / "reflections/close/resolved.jsonl").read_text())
@@ -1115,10 +1119,13 @@ def test_reflection_retries_partial_quotes_after_restart(tmp_path, monkeypatch, 
                 for symbol in ("000001", "000002")]
 
     monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", positions)
+    clock = [date(2026, 11, 23)]
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: clock[0])
     assert reflection.resolve_pending("close", make_market_resolve_fn(config, as_of=date(2026, 11, 23))) == []
     assert reflection.pending_count("close") == 1
     fresh = price_recovers
     next_run = date(2026, 11, 24) if price_recovers else date(2026, 11, 27)
+    clock[0] = next_run
     reopened = JobReflection(config.memory_dir)
     (result,) = reopened.resolve_pending("close", make_market_resolve_fn(config, as_of=next_run))
     assert reopened.pending_count("close") == 0

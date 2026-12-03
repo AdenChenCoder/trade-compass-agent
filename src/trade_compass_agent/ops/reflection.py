@@ -135,20 +135,28 @@ class JobReflection:
                 logger.warning("Ignoring incomplete resolved reflection for %s", job_id)
         return records
 
+    @staticmethod
+    def _evidence_day(row: ResolvedReflection, zone: ZoneInfo) -> str | None:
+        try:
+            stamp = datetime.fromisoformat(row.resolved_at)
+            saved_day = (stamp.astimezone(zone) if stamp.tzinfo else stamp).date().isoformat()
+        except (TypeError, ValueError):
+            saved_day = None
+        effective = row.resolved_for or saved_day
+        if (row.actuals.get("positions") and saved_day and effective != saved_day
+                and row.actuals.get("observation_cutoff") != effective):
+            # Legacy backdated records did not prove that their position evidence
+            # belonged to the report date. Retain the record but don't attest it.
+            return None
+        return effective
+
     def resolved_on(self, job_ids: tuple[str, ...], day: date, timezone: str) -> list[ResolvedReflection]:
         """Read durable results belonging to a report day, including earlier attempts."""
         zone = ZoneInfo(timezone)
         records = {}
         for job_id in job_ids:
             for row in self._resolved_records(job_id):
-                effective = row.resolved_for
-                if not effective:
-                    try:
-                        stamp = datetime.fromisoformat(row.resolved_at)
-                    except (TypeError, ValueError):
-                        continue
-                    effective = (stamp.astimezone(zone) if stamp.tzinfo else stamp).date().isoformat()
-                if effective == day.isoformat():
+                if self._evidence_day(row, zone) == day.isoformat():
                     records.setdefault((row.job_id, row.run_id), row)
         return list(records.values())
 
@@ -160,7 +168,8 @@ class JobReflection:
 
         resolved_list: list[ResolvedReflection] = []
         remaining: list[str] = []
-        committed = {record.run_id for record in self._resolved_records(job_id)}
+        committed = {record.run_id: record for record in self._resolved_records(job_id)}
+        indexed_lines = []
 
         _pending_fields = {f.name for f in PendingReflection.__dataclass_fields__.values()}
         for line in lines:
@@ -170,6 +179,7 @@ class JobReflection:
             filtered = {k: v for k, v in raw.items() if k in _pending_fields}
             pending = PendingReflection(**filtered)
             if pending.run_id in committed:
+                indexed_lines.append(line)
                 continue
 
             if resolve_fn:
@@ -228,6 +238,8 @@ class JobReflection:
 
                 apply_outcome_feedback(pending, feedback_actuals, lesson, mem_store, config)
             resolved_list.append(resolved)
+            committed[pending.run_id] = resolved
+            indexed_lines.append(line)
 
         # Write resolved and index to chunks.db for search_memory
         from trade_compass_agent.llm.providers import check_execution_active
@@ -237,7 +249,10 @@ class JobReflection:
             with open(resolved_path, "a", encoding="utf-8") as f:
                 for r in resolved_list:
                     f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
-            self._index_resolved(job_id, resolved_list)
+        if indexed_lines and not self._index_resolved(job_id, list(committed.values())):
+            # Keep a retry marker until the derived index commits. The durable
+            # run IDs above prevent replay of resolution and outcome feedback.
+            remaining.extend(indexed_lines)
 
         # Update pending (keep unresolved)
         with file_transaction(pending_path.with_suffix(".lock")):
@@ -248,27 +263,27 @@ class JobReflection:
         logger.info("Resolved %d reflections for %s (%d still pending)", len(resolved_list), job_id, len(remaining))
         return resolved_list
 
-    def get_context(self, job_id: str, *, limit: int = 5, sanitize: bool = True) -> str:
+    def get_context(
+        self, job_id: str, *, limit: int = 5, sanitize: bool = True,
+        as_of: date | None = None, timezone: str = "Asia/Shanghai",
+    ) -> str:
         """Get recent resolved reflections as a text context for Agent injection."""
-        resolved_path = self._job_dir(job_id) / "resolved.jsonl"
-        if not resolved_path.exists():
+        records = self._resolved_records(job_id)
+        if as_of:
+            zone = ZoneInfo(timezone)
+            records = [row for row in records if (day := self._evidence_day(row, zone))
+                       and day <= as_of.isoformat()]
+        if not records:
             return ""
 
-        lines = resolved_path.read_text(encoding="utf-8").strip().splitlines()
-        if not lines:
-            return ""
-
-        recent = lines[-limit:]
         parts = []
         prefix = "[历史-待验证] " if sanitize else ""
-        for line in recent:
-            r = json.loads(line)
-            lesson = r.get("lesson", "")
-            entry = f"[{r['run_date']}] {prefix}{lesson}"
-            if r.get("predictions"):
-                entry += f" | 预测: {json.dumps(r['predictions'], ensure_ascii=False)}"
-            if r.get("actuals"):
-                entry += f" | 实际: {json.dumps(r['actuals'], ensure_ascii=False)}"
+        for row in records[-limit:]:
+            entry = f"[{row.run_date}] {prefix}{row.lesson}"
+            if row.predictions:
+                entry += f" | 预测: {json.dumps(row.predictions, ensure_ascii=False)}"
+            if row.actuals:
+                entry += f" | 实际: {json.dumps(row.actuals, ensure_ascii=False)}"
             parts.append(entry)
 
         return "\n".join(parts) + (
@@ -277,19 +292,19 @@ class JobReflection:
             "执行前须查 analyze_portfolio.rebalance_hint（止损）或 exit_review（止盈审查）验证可执行股数]"
         )
 
-    def _index_resolved(self, job_id: str, resolved: list[ResolvedReflection]) -> None:
-        """Index resolved reflection lessons into chunks.db for search_memory."""
+    def _index_resolved(self, job_id: str, resolved: list[ResolvedReflection]) -> bool:
+        """Rebuild the index from committed lessons, without repeating feedback."""
         try:
             from trade_compass_agent.memory.tree.search import MemorySearchIndex
+
             index = MemorySearchIndex(self.base_dir.parent / "tree" / "chunks.db")
-            for r in resolved:
-                if not r.lesson:
-                    continue
-                content = f"[{r.run_date}] {r.lesson}"
-                path = self._job_dir(job_id) / "resolved.jsonl"
-                index.index_file(f"reflection-{job_id}", content, path)
+            path = self.base_dir / job_id / "resolved.jsonl"
+            contents = [f"[{r.run_date}] {r.lesson}" for r in resolved if r.lesson]
+            index.index_chunks(f"reflection-{job_id}", contents, path)
+            return True
         except Exception as exc:
-            logger.debug("Failed to index reflections to chunks.db: %s", exc)
+            logger.warning("Failed to index reflections for %s: %s", job_id, exc)
+            return False
 
     def pending_count(self, job_id: str) -> int:
         path = self._job_dir(job_id) / "pending.jsonl"

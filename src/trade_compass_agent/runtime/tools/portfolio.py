@@ -216,7 +216,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         positions = portfolio.positions()
     summaries = portfolio.account_summaries(positions)
     realized = portfolio.realized_trades()
-    journal_facts = {"reentry_records": _journal_reentries(portfolio, realized, ZoneInfo(timezone))} if read_scope else {}
+    journal_facts = _journal_trade_facts(portfolio, realized, ZoneInfo(timezone)) if read_scope else {}
     references = {}
     if planning_reference_date:
         from trade_compass_agent.portfolio.planning import planning_close_references
@@ -418,11 +418,12 @@ def _trade_day(trade: PaperTrade, zone: ZoneInfo) -> date:
     return (stamp.astimezone(zone) if stamp.tzinfo else stamp).date()
 
 
-def _journal_reentries(portfolio: JsonPaperPortfolio, realized: list, zone: ZoneInfo) -> list[dict]:
+def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: ZoneInfo) -> dict:
     """Project full-close/reopen pairs from fills in the same symbol and account."""
     quantities = {}
     exits = {}
     result = []
+    facts = []
     settled = {}
     for row in realized:
         if row.exit_trade_id:
@@ -434,24 +435,38 @@ def _journal_reentries(portfolio: JsonPaperPortfolio, realized: list, zone: Zone
     for trade in sorted(portfolio.trades, key=instant):
         key = (trade.symbol, trade.account)
         before = quantities.get(key, 0)
+        role = trade.side
+        previous_exit_id = None
         if trade.side == "sell":
             quantities[key] = max(0, before - trade.quantity)
             if trade.quantity == before and trade.trade_id:
                 exits[key] = trade
+                role = "close"
         elif trade.side == "buy":
             quantities[key] = before + trade.quantity
-            if before != 0 or (exit_trade := exits.pop(key, None)) is None or not trade.trade_id:
-                continue
-            lots = settled.get(exit_trade.trade_id, [])
-            cost = (round(sum(lot.entry_price * lot.quantity for lot in lots) / exit_trade.quantity, 3)
-                    if sum(lot.quantity for lot in lots) == exit_trade.quantity else None)
-            result.append({
-                "symbol": trade.symbol, "account": trade.account.value,
-                "sold_on": _trade_day(exit_trade, zone).isoformat(), "bought_on": _trade_day(trade, zone).isoformat(),
-                "exit_trade_id": exit_trade.trade_id, "entry_trade_id": trade.trade_id,
-                "exit_price": exit_trade.price, "entry_price": trade.price, "prior_cost": cost,
-            })
-    return result[-20:]
+            exit_trade = exits.pop(key, None) if before == 0 else None
+            if exit_trade is not None and trade.trade_id:
+                role = "reentry"
+                previous_exit_id = exit_trade.trade_id
+                lots = settled.get(exit_trade.trade_id, [])
+                cost = (round(sum(lot.entry_price * lot.quantity for lot in lots) / exit_trade.quantity, 3)
+                        if sum(lot.quantity for lot in lots) == exit_trade.quantity else None)
+                result.append({
+                    "symbol": trade.symbol, "account": trade.account.value,
+                    "sold_on": _trade_day(exit_trade, zone).isoformat(), "bought_on": _trade_day(trade, zone).isoformat(),
+                    "exit_trade_id": exit_trade.trade_id, "entry_trade_id": trade.trade_id,
+                    "exit_price": exit_trade.price, "entry_price": trade.price, "prior_cost": cost,
+                })
+        facts.append({"symbol": trade.symbol, "account": trade.account.value,
+                      "date": _trade_day(trade, zone).isoformat(), "side": trade.side, "role": role,
+                      "price": trade.price, "quantity": trade.quantity, "trade_id": trade.trade_id,
+                      "previous_exit_id": previous_exit_id})
+    pairs = result[-20:]
+    endpoints = {pair[key] for pair in pairs for key in ("exit_trade_id", "entry_trade_id")}
+    recent = {row["trade_id"] for row in facts[-20:]}
+    return {"reentry_records": pairs, "journal_trade_facts": [
+        row for row in facts if row["trade_id"] in endpoints or row["trade_id"] in recent
+    ]}
 
 
 def _journal_ledger_facts(portfolio: JsonPaperPortfolio, day: date | None, timezone: str) -> dict:

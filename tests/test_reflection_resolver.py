@@ -89,6 +89,7 @@ class TestResolvePendingWithMarket:
             summary="收盘检查",
         )
 
+        monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 6, 10))
         pos_600183 = MagicMock(symbol="600183", avg_cost=100.0, last_price=125.0)
 
         monkeypatch.setattr(
@@ -148,3 +149,114 @@ class TestResolveAllJobReflections:
         assert reflection.pending_count("eod_review") == 0
         assert reflection.get_context("close")
         assert reflection.get_context("eod_review")
+
+
+@pytest.mark.parametrize("exact_quote", [True, False])
+def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monkeypatch, exact_quote):
+    from types import SimpleNamespace
+
+    from trade_compass_agent.domain import AccountKind, Bar, PaperTrade
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime.market_stack import MarketStack
+
+    cutoff = date(2026, 11, 25)
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 12, 4))
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for symbol, side, day, trade_id in [
+        ("000001", "buy", 20, "original"),
+        ("000002", "buy", 20, "held-before-close"),
+        ("000002", "sell", 24, "closed-before-cutoff"),
+        ("000001", "sell", 28, "future-exit"),
+    ]:
+        ledger.record(PaperTrade(symbol=symbol, side=side, account=AccountKind.SHORT_STOCK,
+                                 quantity=100, price=10, timestamp=datetime(2026, 11, day, 10),
+                                 trade_id=trade_id, reason="fixture"))
+
+    def bars(symbol, *, timeframe, limit):
+        assert (symbol, timeframe) == ("000001", "1d")
+        stamps = [("2026-11-24T15:00:00+08:00", 13), ("2026-11-26T15:00:00+08:00", 55)]
+        if exact_quote:
+            stamps.insert(1, ("2026-11-25T07:00:00+00:00", 11))
+        return [Bar(symbol, datetime.fromisoformat(stamp), price, price, price, price, 100, source="fixture")
+                for stamp, price in stamps]
+
+    def no_live_quote(*args, **kwargs):
+        pytest.fail("historical reflection queried live market prices")
+
+    monkeypatch.setattr(MarketStack, "from_config", lambda _: SimpleNamespace(provider=SimpleNamespace(get_bars=bars)))
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", no_live_quote)
+    pending = PendingReflection(
+        "close", "cutoff", "2026-11-21",
+        predictions={"mark_to_market": {"positions": [
+            {"symbol": "000001", "account": "short_stock", "pnl_pct": 0, "entry_trade_ids": ["original"]},
+            {"symbol": "000002", "account": "short_stock", "pnl_pct": 0, "entry_trade_ids": ["held-before-close"]},
+        ]}},
+        deferred={"observations": {"0": {
+            "position": {"symbol": "000001", "status": "closed", "observed_on": "2026-11-28"},
+            "comparison": "future close",
+        }}},
+    )
+    reflection = JobReflection(config.memory_dir)
+    reflection.store_pending(pending.job_id, pending.run_id, predictions=pending.predictions,
+                             summary=pending.summary, run_date=date.fromisoformat(pending.run_date))
+    (committed,) = reflection.resolve_pending(
+        "close", lambda _: resolve_pending_with_market(pending, config, as_of=cutoff), as_of=cutoff,
+    )
+    (archived,) = JobReflection(config.memory_dir).resolved_on(("close",), cutoff, config.scheduler.timezone)
+    assert archived == committed
+    actuals, lesson = archived.actuals, archived.lesson
+    positions = {row["symbol"]: row for row in actuals["positions"]}
+    assert positions["000002"]["status"] == "closed"
+    assert positions["000002"]["observed_on"] == cutoff.isoformat()
+    assert "future close" not in lesson
+    if exact_quote:
+        assert positions["000001"]["actual_pnl_pct"] == 10
+        assert positions["000001"]["observed_on"] == cutoff.isoformat()
+    else:
+        assert "000001" not in positions
+        assert actuals["unresolved_positions"] == [
+            {"symbol": "000001", "account": "short_stock", "reason": "historical_quote_unavailable"}
+        ]
+
+
+def test_restart_repairs_committed_reflection_search_without_replaying_feedback(config, monkeypatch):
+    from trade_compass_agent.memory.memory_store import MemoryStore
+    from trade_compass_agent.memory.tree.search import reindex_memory_vault, search_memory_chunks
+    from trade_compass_agent.ops import outcome_feedback
+
+    config = replace(config, memory=replace(config.memory, governance=replace(
+        config.memory.governance, outcome_advisor_enabled=False,
+    )))
+    resolver = JobReflection(config.memory_dir)
+    applied = []
+    monkeypatch.setattr(outcome_feedback, "apply_outcome_feedback", lambda pending, *_: applied.append(pending.run_id))
+    store = MemoryStore(config.memory_dir)
+    resolver.store_pending("close", "older", summary="第一条已提交旧反思", run_date=date(2026, 11, 18))
+    resolver.resolve_pending("close", mem_store=store, config=config)
+    resolver.store_pending("close", "interrupted", summary="第二条重启应恢复", run_date=date(2026, 11, 19))
+
+    class Interrupted(BaseException):
+        pass
+
+    def crash(*_):
+        raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobReflection, "_index_resolved", crash)
+        with pytest.raises(Interrupted):
+            resolver.resolve_pending("close", mem_store=store, config=config)
+
+    reopened = JobReflection(config.memory_dir)
+    assert reopened.pending_count("close") == 1
+    assert not search_memory_chunks(config.memory_dir, "第二条重启应恢复")
+    assert reopened.resolve_pending("close", mem_store=store, config=config) == []
+    assert applied == ["older", "interrupted"]
+    assert reopened.pending_count("close") == 0
+    assert reopened.resolve_pending("close", mem_store=store, config=config) == []
+
+    for rebuild in (False, True):
+        if rebuild:
+            reindex_memory_vault(config.memory_dir)
+        for phrase in ("第一条已提交旧反思", "第二条重启应恢复"):
+            (hit,) = search_memory_chunks(config.memory_dir, phrase)
+            assert phrase in hit.content and hit.path.endswith("close/resolved.jsonl")

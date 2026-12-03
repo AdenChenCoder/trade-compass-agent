@@ -89,7 +89,7 @@ def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, 
             assert not kwargs.get("tools")
             packet = json.loads(messages[-1].content)
             if "numeric_sections" in packet:
-                content = '{"price_multiples":[],"position_pnl":[],"trade_intervals":[]}'
+                content = '{"price_multiples":[],"position_pnl":[],"trade_intervals":[],"trade_facts":[]}'
             elif "reflection_source" in packet:
                 content = '{"review":[],"lessons":[],"sources":[]}'
             else:

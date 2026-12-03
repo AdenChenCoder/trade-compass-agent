@@ -21,24 +21,32 @@ def premarket_reference_date(run_date: date, *, now: datetime | None = None) -> 
 
 def planning_close_references(provider, symbols, reference_date: date, *, timeout: float = 8.0) -> dict:
     """Require the exact previous trading session and real provider provenance."""
+    return {symbol: {**quote, "purpose": "planning_only"}
+            for symbol, quote in dated_close_references(provider, symbols, reference_date, timeout=timeout).items()}
+
+
+def dated_close_references(
+    provider, symbols, reference_date: date, *, timezone: ZoneInfo = _SHANGHAI,
+    limit: int = 3, unadjusted_only: bool = False, timeout: float = 8.0,
+) -> dict:
+    """Return a daily close only when its symbol, date and provenance match."""
     symbols = set(symbols)
     if not symbols:
         return {}
 
     def fetch(symbol):
         try:
-            bars = provider.get_bars(symbol, timeframe="1d", limit=3)
+            bars = provider.get_bars(symbol, timeframe="1d", limit=limit)
             for bar in reversed(bars):
                 observed = bar.timestamp
                 if observed.tzinfo is not None:
-                    observed = observed.astimezone(_SHANGHAI)
+                    observed = observed.astimezone(timezone)
                 if (bar.symbol != symbol or observed.date() != reference_date
                         or not bar.source or bar.source.lower() in {"sample", "synthetic", "mock"}
-                        or not math.isfinite(bar.close) or bar.close <= 0):
+                        or (unadjusted_only and bar.adjusted) or not math.isfinite(bar.close) or bar.close <= 0):
                     continue
                 return {"date": reference_date.isoformat(), "close": bar.close,
-                        "source": bar.source, "adjusted": bar.adjusted,
-                        "purpose": "planning_only"}
+                        "source": bar.source, "adjusted": bar.adjusted}
         except Exception:
             return None
         return None

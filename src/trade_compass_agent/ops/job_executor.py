@@ -89,8 +89,8 @@ class JobExecutor:
             def resolve_reflections():
                 with llm_request_deadline(deadline, is_cancelled=stopped.is_set):
                     self.reflection.resolve_pending(
-                        job.id, resolve_fn=make_market_resolve_fn(self.config),
-                        mem_store=mem_store, config=self.config,
+                        job.id, resolve_fn=make_market_resolve_fn(self.config, as_of=as_of),
+                        mem_store=mem_store, config=self.config, as_of=as_of,
                     )
 
             def bounded_reflections():
@@ -116,6 +116,7 @@ class JobExecutor:
                     job.id,
                     limit=5,
                     sanitize=self.config.memory.recall.sanitize_reflections,
+                    as_of=as_of, timezone=self.config.scheduler.timezone,
                 ) or None
 
         ctx = StepContext(

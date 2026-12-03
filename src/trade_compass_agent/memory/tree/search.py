@@ -93,11 +93,15 @@ class MemorySearchIndex:
             conn.commit()
 
     def index_file(self, scope: str, content: str, path: Path) -> None:
+        self.index_chunks(scope, [content], path)
+
+    def index_chunks(self, scope: str, contents: list[str], path: Path) -> None:
+        """Atomically replace the searchable projection of one durable source."""
         with self._connect() as conn:
             conn.execute("DELETE FROM chunks_fts WHERE path = ?", (str(path),))
-            conn.execute(
+            conn.executemany(
                 "INSERT INTO chunks_fts(scope, content, path) VALUES (?, ?, ?)",
-                (scope, content, str(path)),
+                ((scope, content, str(path)) for content in contents),
             )
             conn.commit()
 
@@ -153,8 +157,9 @@ class MemorySearchIndex:
                     seen = set()
                     combined = []
                     for row in [*exact, *partial, *rows]:
-                        if row["path"] not in seen:
-                            seen.add(row["path"])
+                        key = (row["path"], row["content"])
+                        if key not in seen:
+                            seen.add(key)
                             combined.append(row)
                     rows = combined
                     if limit >= 0:
@@ -202,6 +207,16 @@ def reindex_memory_vault(memory_dir: Path, *, index_knowledge: bool = False) -> 
             scope = f"reflection-{stem.split('-')[0]}" if "-" in stem else "reflection"
             index.index_file(scope, path.read_text(encoding="utf-8"), path)
             count += 1
+
+    if reflections_root.is_dir():
+        from trade_compass_agent.concurrency import file_transaction
+        from trade_compass_agent.ops.reflection import JobReflection
+
+        reflection = JobReflection(memory_dir)
+        for path in sorted(reflections_root.glob("*/resolved.jsonl")):
+            with file_transaction(path.with_name("pending.resolve.lock")):
+                if reflection._index_resolved(path.parent.name, reflection._resolved_records(path.parent.name)):
+                    count += 1
 
     for filename, scope in (("DREAM_DIARY.md", "dream-diary"),):
         path = memory_dir / filename
