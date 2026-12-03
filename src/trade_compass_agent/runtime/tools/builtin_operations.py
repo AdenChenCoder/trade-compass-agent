@@ -64,6 +64,8 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
     review = None
     if now.date() == ctx.date:
         review = await asyncio.to_thread(prepare_short_stock_review, ctx.config, morning_plan, now=_market_now)
+        if ctx.run_id:
+            review.persist(ctx.config.data_dir, ctx.date, ctx.run_id)
         ctx.short_stock_review = review
         ctx.report_evidence.extend(review.evidence)
         rows = [
@@ -83,9 +85,10 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
             "晨间候选按 L5 评级排列，先核验强买入和买入，再核验其余标的。逐只评估证据充足的股票。"
             "盘中新发现的股票按同一套短线入场规则独立核验。"
             "未下单时用候选评估记录工具逐只提交判断和理由，提交后再结束本轮；"
+            "已经核验的多只股票可以在同一轮发出各自的记录调用，无需逐只等待前一条回执。"
             "区分入场条件不满足与证据不足。已有下单回执时直接使用该回执。"
             "名单之外的持仓继续按原流程管理。"
-            "报告用中文写候选来源、判断和依据，并保留真实数据缺口。"
+            "报告用中文写候选来源、已提交的判断和依据，未提交的保留待判断，并保留真实数据缺口。"
             "候选记录工具名称、参数和状态码只供调用，报告正文无需展示。\n"
             + json.dumps(rows, ensure_ascii=False) + "\n"
         )

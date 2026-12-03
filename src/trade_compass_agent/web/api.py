@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 from datetime import date
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -1456,6 +1457,29 @@ def get_run_detail(run_id: str):
     from trade_compass_agent.ops.delivery_store import DeliveryStore
     payload["deliveries"] = DeliveryStore(config.data_dir / "scheduler.db").for_run(run_id)
     analysis = _analysis_from_steps()
+    if run.job_id == "autonomous_trading" and run.started_at:
+        from trade_compass_agent.ops.stock_review_store import merge_reviews, read_saved_review
+        from trade_compass_agent.runtime.tools.short_stock_review import stock_review_run_analysis
+
+        review_day = run.started_at.date()
+        if run.artifact:
+            try:
+                review_day = date.fromisoformat(Path(run.artifact).stem)
+            except ValueError:
+                pass
+        finalized_data = next((data for step in reversed(payload["step_runs"])
+                               if isinstance(data := step.get("data"), dict)
+                               and isinstance(data.get("short_stock_review"), dict)), None)
+        finalized = finalized_data["short_stock_review"] if finalized_data is not None else None
+        if saved := merge_reviews(finalized, read_saved_review(config.data_dir, review_day, run.id)):
+            payload["short_stock_review"] = saved
+            if analysis or run.finished_at:
+                analysis = stock_review_run_analysis(analysis, finalized, saved)
+            if finalized_data is not None:
+                step_analysis = finalized_data.get("analysis")
+                if isinstance(step_analysis, str) and step_analysis:
+                    finalized_data["analysis"] = stock_review_run_analysis(step_analysis, finalized, saved)
+                finalized_data["short_stock_review"] = saved
     if analysis:
         if run.job_id in {"eod_review", "weekly"}:
             from trade_compass_agent.ops.review_correction import with_review_correction

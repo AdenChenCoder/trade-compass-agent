@@ -106,7 +106,7 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
     from trade_compass_agent.runtime import loop
 
     tool_calls = []
-    completion_calls = []
+    submissions = []
     missing_decision = "300750 放量不足，未达到入场条件。"
     real_execute = ToolRegistry.execute
     real_agent = builtin_operations.run_agent_step
@@ -130,13 +130,14 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
 
     class FrozenModel:
         def stream_complete(self, messages, *, tools=None, **_kwargs):
-            if tools is None:
-                completion_calls.append(json.loads(messages[-1].content))
-                return ChatCompletion(content=json.dumps({"decisions": [{
-                    "symbol": "300750", "outcome": "conditions_not_met", "reason": "放量不足",
-                    "line": 2 if recover else 1,
-                }]}))
             assert tools and [tool["function"]["name"] for tool in tools] == [short_stock_review.TOOL]
+            if messages[-1].content.startswith("本轮候选仍缺少已接受的判断"):
+                submissions.append(messages[-1].content)
+                return ChatCompletion(content=missing_decision, tool_calls=[
+                    ToolCall("submission", short_stock_review.TOOL, json.dumps({
+                        "symbol": "300750", "outcome": "conditions_not_met", "reason": "放量不足",
+                    })),
+                ] if recover else [])
             receipts = [json.loads(message.content) for message in messages if message.role == "tool"]
             if receipts:
                 assert receipts[0]["outcome"] == "conditions_not_met"
@@ -168,11 +169,13 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
     assert set(rows) == {*leaders, "300750"}
     assert rows[leaders[0]]["outcome"] == "conditions_not_met"
     assert rows[leaders[1]]["outcome"] == "data_unavailable"
-    assert [call["symbols"] for call in completion_calls] == [["300750"]]
+    assert len(submissions) == 1 and "300750" in submissions[0]
+    assert all(symbol not in submissions[0] for symbol in leaders)
     assert rows["300750"]["outcome"] == ("conditions_not_met" if recover else "decision_unrecorded")
     if recover:
-        assert rows["300750"]["decision_source"] == "report_completion"
-        assert rows["300750"]["decision_excerpt"] == missing_decision
+        assert rows["300750"]["decision"] == {
+            "outcome": "conditions_not_met", "decision_source": "agent_submission", "reason": "放量不足",
+        }
     assert result["verification"]["data"] == "insufficient"
     assert "短线股票新建仓核对" in result["data"]["analysis"]
     assert "条件不满足。未站上前高" in result["data"]["analysis"]
@@ -376,3 +379,369 @@ def test_candidate_outcome_uses_real_simulator_receipt(config, monkeypatch, age,
     else:
         assert receipt["code"] == "stale_quote"
         assert not ledger.trades
+
+
+@pytest.mark.parametrize(("before", "delay", "quote_age", "error"), [
+    ("13:05:00", 1, 119, None),
+    ("13:05:00", 2, 119, "stale_quote"),
+    ("11:29:59", 2, 5, "market_closed"),
+])
+def test_market_quote_revalidated_after_candidate_journal_write(config, monkeypatch, before, delay, quote_age, error):
+    from types import SimpleNamespace
+
+    from trade_compass_agent.domain import Bar
+    from trade_compass_agent.ops.stock_review_store import read_saved_review
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+
+    now = datetime.fromisoformat(f"2026-11-27T{before}")
+    clock = [now]
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio._market_now", lambda: clock[0])
+    AutonomousTradingStore(config.data_dir).set_enabled(True)
+    symbol = "300308"
+    bar = Bar(symbol=symbol, timestamp=now - timedelta(seconds=quote_age), open=10, high=10,
+              low=10, close=10, volume=1000, source="tencent")
+    provider = SimpleNamespace(get_bars=lambda *_args, **_kwargs: [bar])
+    review = short_stock_review.ShortStockReview("available", {
+        symbol: {"symbol": symbol, "evidence_status": "ready"}
+    })
+    review.persist(config.data_dir, now.date(), "quote-commit")
+    write_link = review.before_trade_commit
+
+    def write_link_then_advance_clock(trade):
+        write_link(trade)
+        clock[0] += timedelta(seconds=delay)
+
+    monkeypatch.setattr(review, "before_trade_commit", write_link_then_advance_clock)
+    registry = ToolRegistry(SimpleNamespace(config=config, provider=provider), memory_actor="scheduler")
+    registry.short_stock_review = review
+    receipt = json.loads(registry.execute("place_paper_trade", {
+        "symbol": symbol, "side": "buy", "quantity": 100, "account": "short_stock", "price_source": "market_quote",
+    }))
+    candidate, = read_saved_review(config.data_dir, now.date(), "quote-commit")["candidates"]
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    assert clock[0] == now + timedelta(seconds=delay)
+    if error:
+        assert receipt.get("code") == error, receipt
+        assert candidate["outcome"] == "rejected"
+        assert not ledger.trades
+    else:
+        assert candidate["outcome"] == receipt["status"] == "executed"
+        trade, = ledger.trades
+        assert candidate["trade_id"] == receipt["trade_id"] == trade.trade_id
+
+
+def _freeze_intraday_candidates(config, monkeypatch, now, quotes, *, plan, morning_count=10):
+    symbols = list(quotes)
+    day = now.date()
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio._market_now", lambda: now)
+    AutonomousTradingStore(config.data_dir).set_enabled(True)
+    plan_path = config.data_dir / f"workflows/morning_plan/{day}.jsonl"
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_text(json.dumps({
+        "workflow_id": "morning_plan", "as_of": str(day),
+        "data": {"analysis": plan,
+                 "short_stock_candidates": {"candidates": [{"symbol": symbol} for symbol in symbols[:morning_count]]}},
+    }))
+    real_execute = ToolRegistry.execute
+
+    def market(self, name, args):
+        if name == "get_fund_flow":
+            return {"main_force_top": [{"symbol": symbol, "net_inflow_yi": 1} for symbol in symbols[morning_count:]]}
+        if name == "batch_get_bars":
+            return {"timeframe": "1d", "results": {symbol: _bars(day) for symbol in args["symbols"].split(",")}}
+        if name == "sina_realtime_quote":
+            return {"quotes": [{"symbol": symbol, "price": quotes[symbol] + 0.1, "low": quotes[symbol],
+                                "date": str(day), "time": now.time().isoformat()}
+                               for symbol in args["symbols"].split(",")]}
+        return real_execute(self, name, args)
+
+    monkeypatch.setattr(ToolRegistry, "execute", market)
+
+
+@pytest.mark.parametrize("commit_receipt_delivered", [True, False])
+def test_interrupted_first_round_keeps_partial_review_at_user_boundaries(
+    config, client, monkeypatch, commit_receipt_delivered,
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    from trade_compass_agent.domain import Bar
+    from trade_compass_agent.llm.providers import check_execution_active
+    from trade_compass_agent.ops.tick_scheduler import TickScheduler
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+
+    now = datetime(2026, 12, 3, 9, 35)
+
+    class RunClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.replace(tzinfo=tz)
+
+    day = now.date()
+    symbols = ["603312", "600520", "000716", "300579", "002371", "300750", "300308",
+               "002384", "603986", "600584", "300755", "300925"]
+    _freeze_intraday_candidates(config, monkeypatch, now, dict.fromkeys(symbols, 10), plan="用当轮行情核验入场条件。")
+    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda: True)
+    monkeypatch.setattr("trade_compass_agent.ops.run_store.datetime", RunClock)
+    monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
+
+    def get_bars(symbol, *_args, **_kwargs):
+        return [Bar(symbol=symbol, timestamp=now, open=10, high=10, low=10,
+                    close=10, volume=1000, source="tencent")]
+
+    async def interrupted_agent(ctx, *_args, **_kwargs):
+        review = ctx.short_stock_review
+        registry = ToolRegistry(SimpleNamespace(config=config, provider=SimpleNamespace(get_bars=get_bars)),
+                                memory_actor="scheduler")
+        registry.short_stock_review = review
+        registry.trade_execution_guard = check_execution_active
+        for symbol in symbols[2:5]:
+            result = registry.execute(short_stock_review.TOOL, {
+                "symbol": symbol, "outcome": "conditions_not_met", "reason": "未回踩计划区间",
+            })
+            assert json.loads(result)["outcome"] == "conditions_not_met"
+        earlier = registry.execute(short_stock_review.TOOL, {
+            "symbol": symbols[0], "outcome": "conditions_not_met", "reason": "首次核验未回踩计划区间",
+        })
+        assert json.loads(earlier)["decision_source"] == "agent_submission"
+        if not commit_receipt_delivered:
+            monkeypatch.setattr(review, "record_order", lambda *_args, **_kwargs: None)
+            # There is an association but no matching ledger entry for this attempt.
+            review.before_trade_commit(SimpleNamespace(symbol=symbols[-1], account="short_stock", side="buy",
+                                                       trade_id="unconfirmed", timestamp=now))
+        for symbol in symbols[:2]:
+            result = registry.execute("place_paper_trade", {
+                "symbol": symbol, "side": "buy", "quantity": 100, "account": "short_stock",
+                "price_source": "market_quote", "reason": "隔离环境回归验证",
+            })
+            assert json.loads(result)["status"] == "executed"
+        raise TimeoutError("Scheduled agent reached its limit before writing the report")
+
+    monkeypatch.setattr(builtin_operations, "run_agent_step", interrupted_agent)
+    scheduler = TickScheduler(config, reap_on_init=False)
+    job = next(job for job in scheduler.list_jobs() if job.id == "autonomous_trading")
+    run = asyncio.run(scheduler.executor.execute(job, trigger="scheduler", as_of=day))
+    assert run.status != "completed"
+    assert "Scheduled agent reached its limit" in (run.error or ""), run
+
+    restarted = TickScheduler(config, reap_on_init=False)
+    assert restarted.run_store.get_run(run.id).status == run.status
+    detail = client.get(f"/api/jobs/runs/{run.id}")
+    assert detail.status_code == 200
+    assert detail.json()["status"] == run.status
+    assert "尚无入场判断" in detail.json()["analysis"]
+    api_rows = detail.json()["short_stock_review"]["candidates"]
+    assert [row["symbol"] for row in api_rows] == symbols
+    expected = {"executed": 2, "conditions_not_met": 3,
+                "decision_unrecorded": 7 if commit_receipt_delivered else 6}
+    if not commit_receipt_delivered:
+        expected["execution_unknown"] = 1
+        assert "下单结果待核对" in detail.json()["analysis"]
+    restored = read_short_stock_reviews(config.data_dir, day)
+    assert restored["round_count"] == 1
+    assert restored["outcome_counts"] == expected
+    fills = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades
+    ids = {trade.symbol: trade.trade_id for trade in fills}
+    assert len(fills) == len(ids) == 2
+    for rows in (api_rows, restored["rounds"][0]["candidates"]):
+        assert {row["symbol"]: row["trade_id"] for row in rows if row["outcome"] == "executed"} == ids
+        assert rows[0]["execution"]["trade_id"] == ids[symbols[0]]
+        assert rows[0]["decision"]["reason"] == "首次核验未回踩计划区间"
+
+
+def test_finalized_rejection_survives_an_older_candidate_journal(config, client, monkeypatch):
+    import asyncio
+    from trade_compass_agent.ops.stock_review_store import read_saved_review
+    from trade_compass_agent.ops.tick_scheduler import TickScheduler
+
+    now = datetime(2026, 12, 3, 9, 35)
+    day = now.date()
+    _freeze_intraday_candidates(config, monkeypatch, now, {"000716": 5.92}, plan="核验实时入场条件。")
+    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda: True)
+    monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
+
+    async def run_agent(ctx, *_args, **_kwargs):
+        review = ctx.short_stock_review
+
+        def unavailable():
+            raise OSError("Journal write unavailable")
+
+        monkeypatch.setattr(review, "_save", unavailable)
+        review.record_order({"symbol": "000716"}, '{"trade_rejected":true,"error":"可用现金不足"}')
+        return StepOutput("ok", {"analysis": "000716 的买入请求被拒，可用现金不足。"})
+
+    monkeypatch.setattr(builtin_operations, "run_agent_step", run_agent)
+    scheduler = TickScheduler(config, reap_on_init=False)
+    job = next(job for job in scheduler.list_jobs() if job.id == "autonomous_trading")
+    run = asyncio.run(scheduler.executor.execute(job, trigger="scheduler", as_of=day))
+    journal = read_saved_review(config.data_dir, day, run.id)
+    assert journal["candidates"][0]["outcome"] == "decision_unrecorded"
+    restored = read_short_stock_reviews(config.data_dir, day)
+    assert restored["outcome_counts"] == {"rejected": 1}
+    response = client.get(f"/api/jobs/runs/{run.id}")
+    assert response.status_code == 200
+    for row in (response.json()["short_stock_review"]["candidates"][0], restored["rounds"][0]["candidates"][0]):
+        assert row["outcome"] == "rejected"
+        assert row["execution"]["reason"] == "可用现金不足"
+
+
+def test_run_details_render_reconciled_trade_while_preserving_archived_report(config, client, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from trade_compass_agent.domain import Bar
+    from trade_compass_agent.llm.providers import ChatCompletion
+    from trade_compass_agent.ops.run_content import extract_analysis_from_artifact
+    from trade_compass_agent.ops.tick_scheduler import TickScheduler
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime import loop
+
+    now = datetime(2026, 12, 3, 9, 35)
+    day = now.date()
+    _freeze_intraday_candidates(config, monkeypatch, now, {"000716": 5.92, "600520": 9.36}, plan="核验实时入场条件。")
+    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda: True)
+    monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+
+    class FrozenModel:
+        def stream_complete(self, *_args, **_kwargs):
+            return ChatCompletion(content="本轮已保存原始分析。")
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: FrozenModel())
+    real_agent = builtin_operations.run_agent_step
+
+    def get_bars(symbol, *_args, **_kwargs):
+        return [Bar(symbol=symbol, timestamp=now, open=10, high=10, low=10, close=10, volume=1000, source="tencent")]
+
+    async def agent(ctx, prompt, job_id, **kwargs):
+        review = ctx.short_stock_review
+        monkeypatch.setattr(review, "record_order", lambda *_args, **_kwargs: None)
+        review.before_trade_commit(SimpleNamespace(symbol="600520", account="short_stock", side="buy",
+                                                   trade_id="unconfirmed", timestamp=now))
+        registry = ToolRegistry(SimpleNamespace(config=config, provider=SimpleNamespace(get_bars=get_bars)),
+                                memory_actor="scheduler")
+        registry.short_stock_review = review
+        receipt = registry.execute("place_paper_trade", {
+            "symbol": "000716", "side": "buy", "quantity": 100, "account": "short_stock", "price_source": "market_quote",
+        })
+        assert json.loads(receipt)["status"] == "executed"
+        return await real_agent(ctx, prompt, job_id, tool_whitelist=set(), **kwargs)
+
+    monkeypatch.setattr(builtin_operations, "run_agent_step", agent)
+    scheduler = TickScheduler(config, reap_on_init=False)
+    job = next(job for job in scheduler.list_jobs() if job.id == "autonomous_trading")
+    run = asyncio.run(scheduler.executor.execute(job, trigger="scheduler", as_of=day))
+    archived = extract_analysis_from_artifact(run.artifact, run_id=run.id)
+    assert archived and "000716 · 下单结果待核对" in archived
+    assert "600520 · 下单结果待核对" in archived
+    ledger_path = config.data_dir / "paper_trades.jsonl"
+    ledger_before = ledger_path.read_bytes()
+    fill, = JsonPaperPortfolio(ledger_path).trades
+    TickScheduler(config, reap_on_init=False)
+
+    response = client.get(f"/api/jobs/runs/{run.id}")
+    assert response.status_code == 200
+    detail = response.json()
+    assert "本轮已保存原始分析" in detail["analysis"]
+    assert f"000716 · 已成交。{fill.trade_id}" in detail["analysis"]
+    assert "000716 · 下单结果待核对" not in detail["analysis"]
+    assert "600520 · 下单结果待核对" in detail["analysis"]
+    assert detail["status"] == run.status
+    step_data, = [step["data"] for step in detail["step_runs"] if (step.get("data") or {}).get("short_stock_review")]
+    assert step_data["analysis"] == detail["analysis"]
+    assert step_data["short_stock_review"] == detail["short_stock_review"]
+    assert extract_analysis_from_artifact(run.artifact, run_id=run.id) == archived
+    assert ledger_path.read_bytes() == ledger_before
+
+    restored = read_short_stock_reviews(config.data_dir, day)
+    assert restored["outcome_counts"] == {"executed": 1, "execution_unknown": 1}
+    for rows in (detail["short_stock_review"]["candidates"], restored["rounds"][0]["candidates"]):
+        assert rows[0]["execution"] == {"outcome": "executed", "trade_id": fill.trade_id, "source": "paper_ledger"}
+        assert rows[1]["outcome"] == "execution_unknown"
+
+
+def test_reconciled_trade_is_displayed_above_legacy_report_without_editing_it():
+    archived = "000716 的下单结果待核对。"
+    current = {"discovery_status": "available", "candidates": [{
+        "symbol": "000716", "outcome": "executed", "trade_id": "fill-1",
+        "execution": {"outcome": "executed", "trade_id": "fill-1", "source": "paper_ledger"},
+    }]}
+    analysis = short_stock_review.stock_review_run_analysis(archived, None, current)
+    assert analysis.startswith("## 短线股票新建仓核对\n\n- 000716 · 已成交。fill-1")
+    assert analysis.endswith("\n\n## 归档报告\n\n" + archived)
+
+
+@pytest.mark.parametrize(
+    "submission_outcome",
+    ["not_authorized", "prose_only", "child_expired", "parent_stopped", "native_submitted", "native_child_expired"],
+)
+def test_final_report_keeps_unsubmitted_candidates_pending(config, monkeypatch, submission_outcome):
+    from trade_compass_agent.llm.native import NativeAgentClient
+    from trade_compass_agent.llm.providers import ChatCompletion, LLMExecutionCancelled, ToolCall
+    from trade_compass_agent.runtime import loop
+
+    now = datetime(2026, 12, 3, 10, 5)
+    day = now.date()
+    _freeze_intraday_candidates(
+        config, monkeypatch, now, {"000716": 5.92, "600520": 9.36},
+        plan="000716 必须回踩 5.80 至 5.90 元。\n600520 最新价不低于 9.30 元才考虑买入。",
+    )
+    real_agent = builtin_operations.run_agent_step
+    submissions = []
+
+    class FrozenModel:
+        def stream_complete(self, messages, *, tools=None, **_kwargs):
+            if messages[-1].content.startswith("本轮候选仍缺少已接受的判断"):
+                submissions.append(messages[-1].content)
+                assert [schema["function"]["name"] for schema in tools] == [short_stock_review.TOOL]
+                if submission_outcome in {"child_expired", "native_child_expired"}:
+                    raise LLMExecutionCancelled("Review continuation reached its local deadline")
+                if submission_outcome == "parent_stopped":
+                    AutonomousTradingStore(config.data_dir).set_enabled(False)
+                    raise LLMExecutionCancelled("Parent task stopped")
+                return ChatCompletion(content="两个标的均不满足入场条件。", tool_calls=[
+                    ToolCall("unexpected", "place_paper_trade", '{"symbol":"000716","side":"buy"}'),
+                ])
+            return ChatCompletion(content="当轮未形成可执行买单。")
+
+    class FrozenNativeModel(NativeAgentClient):
+        def __init__(self):
+            self.name, self.model = "codex", "frozen"
+
+        def run_agent(self, messages, *, tools, execute_tool, **_kwargs):
+            if not messages[-1].content.startswith("本轮候选仍缺少已接受的判断"):
+                return ChatCompletion(content="当轮未形成可执行买单。")
+            submissions.append(messages[-1].content)
+            assert set(schema["function"]["name"] for schema in tools) == {short_stock_review.TOOL}
+            if submission_outcome == "native_child_expired":
+                raise LLMExecutionCancelled("Native continuation reached its local deadline")
+            result = execute_tool(ToolCall("native-review", short_stock_review.TOOL, json.dumps({
+                "symbol": "000716", "outcome": "conditions_not_met", "reason": "当轮未回踩计划区间",
+            })))
+            assert json.loads(result)["decision_source"] == "agent_submission"
+            return ChatCompletion(content="已提交候选判断。")
+
+    async def agent(ctx, prompt, job_id, **kwargs):
+        whitelist = set() if submission_outcome == "not_authorized" else {short_stock_review.TOOL}
+        return await real_agent(ctx, prompt, job_id, tool_whitelist=whitelist, **kwargs)
+
+    model = FrozenNativeModel if submission_outcome.startswith("native_") else FrozenModel
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: model())
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    monkeypatch.setattr(builtin_operations, "run_agent_step", agent)
+    result = _run("autonomous_trading", day, config, submission_outcome)
+    assert len(submissions) == (0 if submission_outcome == "not_authorized" else 1)
+    restored = read_short_stock_reviews(config.data_dir, day)
+    if submission_outcome == "native_submitted":
+        assert restored["outcome_counts"] == {"conditions_not_met": 1, "decision_unrecorded": 1}
+        assert restored["rounds"][0]["candidates"][0]["decision"]["reason"] == "当轮未回踩计划区间"
+    else:
+        assert restored["outcome_counts"] == {"decision_unrecorded": 2}
+        assert all("decision" not in row for row in restored["rounds"][0]["candidates"])
+    assert not (config.data_dir / "paper_trades.jsonl").exists()
+    if submission_outcome == "parent_stopped":
+        assert not result.get("data", {}).get("analysis")
+    else:
+        assert "当轮未形成可执行买单" in result["data"]["analysis"]
+        assert "600520 · 尚无入场判断" in result["data"]["analysis"]
+        assert result["degraded"]

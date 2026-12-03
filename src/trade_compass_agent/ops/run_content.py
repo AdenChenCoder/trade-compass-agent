@@ -52,18 +52,22 @@ def read_morning_plan(data_dir: Path, as_of: str, *, cutoff: datetime | None = N
 def read_short_stock_reviews(data_dir: Path, day: date) -> dict:
     """Summarize run-owned candidate observations without inventing legacy coverage."""
     from collections import Counter
+    from trade_compass_agent.ops.stock_review_store import load_review, merge_reviews, review_directory
 
     path = data_dir / "workflows" / "autonomous_trading" / f"{day.isoformat()}.jsonl"
+    read_status = "available"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        return {"status": "missing", "rounds": []}
+        lines, read_status = [], "missing"
     except (OSError, UnicodeError):
-        return {"status": "unavailable", "rounds": []}
+        lines, read_status = [], "unavailable"
 
     outcomes: Counter = Counter()
     rounds = {}
+    reviews = {}
     unreadable = 0
+
     for line in lines:
         if not line.strip():
             continue
@@ -79,18 +83,39 @@ def read_short_stock_reviews(data_dir: Path, day: date) -> dict:
         review = data.get("short_stock_review") if isinstance(data, dict) else None
         entry = {"run_id": run["run_id"], "created_at": run.get("created_at")}
         if isinstance(review, dict):
-            rows = review.get("candidates")
-            candidates = [{k: row[k] for k in ("symbol", "source", "outcome", "reason", "gaps", "trade_id") if k in row}
-                          for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict)]
-            entry.update(discovery_status=review.get("discovery_status"), candidates=candidates)
+            reviews[run["run_id"]] = review
         else:
             entry["discovery_status"] = "unrecorded"
         rounds[run["run_id"]] = entry
-    for entry in rounds.values():
+    try:
+        journals = sorted(review_directory(data_dir, day).glob("*.json"))
+    except OSError:
+        journals, unreadable = [], unreadable + 1
+    for journal in journals:
+        try:
+            review = load_review(data_dir, journal)
+        except (OSError, ValueError):
+            unreadable += 1
+            continue
+        rounds.setdefault(journal.stem, {"run_id": journal.stem, "created_at": review.get("observed_at")})
+        reviews[journal.stem] = merge_reviews(reviews.get(journal.stem), review)
+    if not rounds and not unreadable and read_status != "available":
+        return {"status": read_status, "rounds": []}
+    for run_id, entry in rounds.items():
+        if review := reviews.get(run_id):
+            keys = ("symbol", "source", "evidence_status", "outcome", "reason", "gaps", "trade_id",
+                    "decision", "execution", "decision_source", "decision_excerpt", "decision_basis")
+            rows = review.get("candidates")
+            entry.update(
+                discovery_status=review.get("discovery_status"), observed_at=review.get("observed_at"),
+                candidates=[{k: row[k] for k in keys if k in row}
+                            for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict)],
+            )
         for row in entry.get("candidates", []):
             outcome = row.get("outcome")
             outcomes[outcome if isinstance(outcome, str) else "unknown"] += 1
-    return {"status": "partial" if unreadable else "available", "unreadable_rows": unreadable,
+    return {"status": "partial" if unreadable or read_status == "unavailable" else "available",
+            "unreadable_rows": unreadable,
             "round_count": len(rounds), "outcome_counts": dict(outcomes), "rounds": list(rounds.values())}
 
 

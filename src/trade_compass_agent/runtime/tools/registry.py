@@ -1102,7 +1102,7 @@ class ToolRegistry:
             payload["user_authorization"] = self._trade_authorization
             reconciled = json.dumps(payload, ensure_ascii=False)
         if self.short_stock_review is not None:
-            self.short_stock_review.record_order({}, reconciled)
+            self.short_stock_review.record_order({}, reconciled, attempt_id=trade_id)
         return record_receipt("place_paper_trade", reconciled)
 
     def _is_autonomous_trade(self, args: dict, *, importing: bool = False) -> bool:
@@ -1161,9 +1161,13 @@ class ToolRegistry:
 
     def execute(self, name: str, arguments: str | dict | None) -> str:
         from trade_compass_agent.runtime.tool_receipts import record_receipt
+        review = self.short_stock_review if name == "place_paper_trade" else None
+        attempt_id = None
+        if review is not None:
+            arguments, attempt_id = review.order_arguments(arguments)
         result = self._execute_with_errors(name, arguments)
-        if name == "place_paper_trade" and self.short_stock_review is not None:
-            self.short_stock_review.record_order(arguments, result)
+        if review is not None:
+            review.record_order(arguments, result, attempt_id=attempt_id)
         return record_receipt(name, result)
 
     def _execute_with_errors(self, name: str, arguments: str | dict | None) -> str:
@@ -1514,6 +1518,7 @@ class ToolRegistry:
                     _autonomous=autonomous,
                     _loaded_skills=list(self._loaded_skills),
                     _execution_guard=self.trade_execution_guard,
+                    _before_trade_commit=self.short_stock_review.before_trade_commit if self.short_stock_review else None,
                     _user_authorization_guard=self._authorize_user_order if not autonomous else None,
                     price=args.get("price"),
                     price_source=args.get("price_source", "market_quote"),
