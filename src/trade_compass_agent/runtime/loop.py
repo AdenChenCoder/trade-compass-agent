@@ -1217,6 +1217,8 @@ class AgentLoop:
                 )
                 publication.artifact["journal_activity_issues"] = activity_issues
                 publication.artifact["journal_reflection_issues"] = journal_issues["reflection"] if journal_issues is not None else None
+                publication.artifact["journal_price_multiple_issues"] = journal_issues["price_multiples"] if journal_issues is not None else None
+                publication.artifact["journal_position_pnl_issues"] = journal_issues["position_pnl"] if journal_issues is not None else None
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
             final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)

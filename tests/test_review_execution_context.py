@@ -11,8 +11,10 @@ from trade_compass_agent.ops.run_store import SqliteRunStore
 from trade_compass_agent.runtime.tools import builtin_operations as ops
 
 
-def journal_review_response(issue=None, *, reflection=False):
-    if reflection:
+def journal_review_response(issue=None, *, payload=None):
+    if payload and "numeric_sections" in payload:
+        return json.dumps({"price_multiples": [], "position_pnl": []})
+    if payload and "reflection_source" in payload:
         return json.dumps({"review": [], "lessons": [], "sources": []})
     return json.dumps({"review": issue, "lessons": None})
 
@@ -156,8 +158,8 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
         if messages[-1].name is None and messages[0].content.startswith("只核对盘后日记"):
             assert kwargs["tools"] is None
             payload = json.loads(messages[-1].content)
-            if "reflection_source" in payload:
-                return ChatCompletion(content=journal_review_response(reflection=True))
+            if "reflection_source" in payload or "numeric_sections" in payload:
+                return ChatCompletion(content=journal_review_response(payload=payload))
             assert payload["date"] == day.isoformat() and payload["day_trade_count"] == 0
             assert all(bool(entries) is with_records for entries in payload["action_records"].values())
             assert payload["sections"]["lessons"] == "不能用零成交推断未发生委托，仍需核对回执。"
@@ -220,15 +222,18 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     assert all(bool(entries) is with_records for entries in actions.values())
 
 
-@pytest.mark.parametrize(("claim", "recorded_return", "unsupported"), [
-    ("000002 核验时的持仓浮盈率为 +10%。", "", False),
-    ("反思记录记载 000002 单日涨幅为 10%。", "", True),
-    ("反思记录记载 000002 单日涨幅为 10%。", "000002 在 2026-11-23 的单日股价涨幅为 10%。", False),
-    ("反思记录记载 000002 单日涨幅为 10%。", "000003 在 2026-11-23 的单日股价涨幅为 10%。", True),
-    ("反思记录记载 000002 单日涨幅为 10%。", "000002 截至 2026-11-23 的本周股价涨幅为 10%。", True),
+@pytest.mark.parametrize(("claim", "recorded_return", "multiple", "unsupported"), [
+    ("000002 核验时的持仓浮盈率为 +10%。", "", None, False),
+    ("反思记录记载 000002 单日涨幅为 10%。", "", None, True),
+    ("反思记录记载 000002 单日涨幅为 10%。", "000002 在 2026-11-23 的单日股价涨幅为 10%。", None, False),
+    ("反思记录记载 000002 单日涨幅为 10%。", "000003 在 2026-11-23 的单日股价涨幅为 10%。", None, True),
+    ("反思记录记载 000002 单日涨幅为 10%。", "000002 截至 2026-11-23 的本周股价涨幅为 10%。", None, True),
+    ("000001 新仓成本20元是原仓卖出价11元的两倍。", "", 2, True),
+    ("000001 新仓成本20元约为原仓卖出价11元的1.82倍。", "", 1.82, False),
+    ("000001 原仓卖出价11元，新仓成本20元。", "", None, False),
 ])
 def test_journal_preserves_observation_scope_from_reflection_to_publication(
-    tmp_path, monkeypatch, claim, recorded_return, unsupported,
+    tmp_path, monkeypatch, claim, recorded_return, multiple, unsupported,
 ):
     from trade_compass_agent.config import AgentConfig, LLMConfig
     from trade_compass_agent.llm.providers import ChatCompletion
@@ -264,6 +269,11 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
             assert kwargs["tools"] is None
             payload = json.loads(messages[-1].content)
             review_requests.append(payload)
+            if "numeric_sections" in payload:
+                comparisons = [{"quote": claim, "section": "review", "price": 20, "base_price": 11, "multiple": multiple}]
+                return ChatCompletion(content=json.dumps({
+                    "price_multiples": comparisons if multiple is not None else [], "position_pnl": [],
+                }))
             if "reflection_source" not in payload:
                 return ChatCompletion(content=journal_review_response())
             claims = [{"quote": claim, "symbol": "000002", "percent": 10, "window": "day", "through": None}]
@@ -283,7 +293,7 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
     ))
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
     result = asyncio.run(ops.agent_daily_journal(ctx)).data
-    assert len(review_requests) == 2
+    assert len(review_requests) == 3
     records = {"position_observations": expected_observations, "lessons": [saved.lesson],
                "historical_context": recorded_return}
     assert "reflection_source" not in review_requests[0] and "action_records" not in review_requests[1]
@@ -299,10 +309,54 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
     assert persisted.messages[-1].content == body
     artifact = json.loads((config.data_dir / "report_artifacts" / f"{result['verification']['artifact_id']}.json").read_text())
     assert artifact["composition_input"]["draft"] == draft
-    assert artifact["journal_reflection_issues"] == {"review": claim if unsupported else None, "lessons": None}
+    assert artifact["journal_reflection_issues"] == {"review": claim if unsupported and multiple is None else None, "lessons": None}
+    assert artifact["journal_price_multiple_issues"] == ({"review": claim} if unsupported and multiple is not None else {})
     assert artifact["journal_activity_review"] == {"review": True, "lessons": True}
     receipt = next(row for row in artifact["receipts"] if row["tool"] == "journal_reflection_records")
     assert json.loads(receipt["result"]) == records
+
+
+@pytest.mark.parametrize("claimed", [20, 40])
+def test_journal_checks_individual_pnl_even_when_total_is_right(claimed):
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    claim = f"000001 浮盈 {claimed} 元，000002 浮盈 20 元，合计 60 元。"
+    draft = f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n分别看持仓与账户合计。"
+    receipts = [("analyze_portfolio", json.dumps({
+        "ledger_available": True, "ledger_date": day, "day_trade_count": 0,
+        "positions": [
+            {"symbol": "000001", "account": "short_stock", "price_is_fresh": True, "unrealized_pnl": 40},
+            {"symbol": "000002", "account": "short_stock", "price_is_fresh": True, "unrealized_pnl": 20},
+        ],
+    }))]
+    call_count = 0
+
+    def review(_system, user, _schema):
+        nonlocal call_count
+        call_count += 1
+        payload = json.loads(user)
+        if "numeric_sections" not in payload:
+            return journal_review_response(payload=payload)
+        return json.dumps({
+            "price_multiples": [],
+            "position_pnl": [
+                {"quote": f"000001 浮盈 {claimed} 元", "section": "review", "symbol": "000001", "account": None, "amount": claimed},
+                {"quote": "000002 浮盈 20 元", "section": "review", "symbol": "000002", "account": None, "amount": 20},
+            ],
+        })
+
+    body, findings, issues = render_journal_body(
+        draft, receipts, day, timezone="Asia/Shanghai", actions={}, reflections={}, review_call=review,
+    )
+    assert call_count == 3
+    assert "分别看持仓与账户合计" in body
+    if claimed == 40:
+        assert claim in body and not findings and issues["position_pnl"] == {}
+    else:
+        assert claim not in body
+        assert [finding.code for finding in findings] == ["journal_position_pnl_unsupported"]
+        assert issues["position_pnl"] == {"review": "000001 浮盈 20 元"}
 
 
 @pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt", "recovered"])
@@ -341,7 +395,7 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
 
     def complete(messages, **kwargs):
         if messages[0].content.startswith("只核对盘后日记"):
-            return ChatCompletion(content=journal_review_response(reflection="reflection_source" in messages[-1].content))
+            return ChatCompletion(content=journal_review_response(payload=json.loads(messages[-1].content)))
         if messages[-1].name == "journal_final_sources":
             assert ledger == "recovered" and kwargs["tools"] is None
             assert all(not row.tool_calls and row.role != "tool" for row in messages)
@@ -414,7 +468,7 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
 
     def complete(messages, **kwargs):
         if messages[0].content.startswith("只核对盘后日记"):
-            return ChatCompletion(content=journal_review_response(reflection="reflection_source" in messages[-1].content))
+            return ChatCompletion(content=journal_review_response(payload=json.loads(messages[-1].content)))
         last = messages[-1]
         if last.role == "tool" and last.name == "analyze_portfolio":
             if read_other_source:
