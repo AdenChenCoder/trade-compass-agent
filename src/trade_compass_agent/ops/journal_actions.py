@@ -140,9 +140,9 @@ _TRADE_PRICE = re.compile(r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
 _RELATIVE_DURATION = re.compile(r"次日|隔日|隔天|翌日|第二天|当日|同日|[0-9一二两三四五六七八九十]+\s*(?:个交易日|交易日|天后|日后|天)")
 _LITERAL_TRADE_PRICE = re.compile(
-    r"(?:(?P<date>(?:[0-9]{4}[-/.年]\s*)?[0-9]{1,2}(?:[-/.]|\s*月\s*)[0-9]{1,2}(?:\s*日)?)"
-    r"(?:\s*[以按]\s*|\s+))?"
-    r"(?:以|按)?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)\s*元\s*"
+    r"(?<![0-9.])(?:(?P<date>(?:[0-9]{4}[-/.年]\s*)?[0-9]{1,2}(?:[-/.]|\s*月\s*)[0-9]{1,2}(?:\s*日)?)"
+    r"(?=[以按\s])\s*)?"
+    r"(?P<intro>[以按])?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)\s*(?P<currency>元)?\s*"
     r"(?P<operation>重新买入|重新建仓|另开新仓|再建仓|平掉原仓|平仓|清仓|买入|卖出)(?!价)"
 )
 JOURNAL_NUMBER_REVIEW_SCHEMA = {
@@ -241,31 +241,33 @@ def _payload(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _dated_trade_count(receipt: dict, day: str) -> int | None:
+    count = receipt.get("day_trade_count")
+    if (not receipt.get("error") and receipt.get("ledger_available") is True and receipt.get("ledger_date") == day
+            and type(count) is int and count >= 0):
+        return count
+    return None
+
+
 def journal_writer_context(messages: list[ChatMessage]) -> list[ChatMessage]:
-    """Keep the dated count and the fresh snapshot without duplicating unchanged ledger detail."""
+    """Expose fills and positions from the same latest dated receipt to the writer."""
     receipts = [(index, _payload(message.content)) for index, message in enumerate(messages)
                 if message.role == "tool" and message.name == "analyze_portfolio"]
     if len(receipts) < 2:
         return messages
-    (ledger_index, ledger), (_, refreshed) = receipts[0], receipts[-1]
-    count = ledger.get("day_trade_count")
-    if (ledger.get("ledger_available") is not True or not isinstance(ledger.get("ledger_date"), str)
-            or type(count) is not int or count < 0 or "ledger_available" in refreshed or refreshed.get("error")
-            or not refreshed.get("positions") or not all(row.get("price_is_fresh") is True for row in refreshed["positions"])):
+    _, refreshed = receipts[-1]
+    day = refreshed.get("ledger_date")
+    if not isinstance(day, str) or (current_count := _dated_trade_count(refreshed, day)) is None:
         return messages
 
-    unchanged = ("recent_trades", "recent_closed_trades", "total_trade_count", "trade_history_truncated",
-                 "account_balances", "total_available_cash", "total_account_capital", "autonomous_trading_enabled")
-    identity = ("symbol", "account", "quantity", "avg_cost")
-    if (any(field not in refreshed or field not in ledger or ledger[field] != refreshed[field] for field in unchanged)
-            or [tuple(row.get(field) for field in identity) for row in ledger.get("positions", [])]
-            != [tuple(row.get(field) for field in identity) for row in refreshed["positions"]]):
-        return messages
-
-    view = {field: ledger[field] for field in ("ledger_available", "ledger_date", "day_trade_count")}
-    view["valuation_scope"] = "持仓、成交明细及估值见本轮后续 analyze_portfolio 完整回执。"
     visible = messages.copy()
-    visible[ledger_index] = replace(messages[ledger_index], content=json.dumps(view, ensure_ascii=False))
+    for index, ledger in receipts[:-1]:
+        if (count := _dated_trade_count(ledger, day)) is None:
+            continue
+        view = {"valuation_scope": "持仓、成交明细及估值以本轮后续 analyze_portfolio 完整回执为准。"}
+        if count == current_count:
+            view.update(ledger_available=True, ledger_date=day, day_trade_count=count)
+        visible[index] = replace(messages[index], content=json.dumps(view, ensure_ascii=False))
     return visible
 
 
@@ -620,8 +622,13 @@ def _explicit_trade_fragments(text: str, reference: date):
         dates = {_trade_claim_date(m[0], reference) for m in _TRADE_DATE.finditer(clause)
                  if m["year"] or "-" in m[0] or "月" in m[0]}
         prices = {float(value) for value in _TRADE_PRICE.findall(clause)}
+        prices.update(float(match["price"]) for match in _priced_executions(clause))
         if dates or prices:
             yield clause.strip(), dates, prices
+
+
+def _priced_executions(text: str):
+    return (match for match in _LITERAL_TRADE_PRICE.finditer(text) if match["intro"] or match["currency"])
 
 
 def _literal_trade_claims(parts: dict[str, str]) -> list[dict]:
@@ -629,7 +636,7 @@ def _literal_trade_claims(parts: dict[str, str]) -> list[dict]:
     actions = {"买入": "buy", "卖出": "sell", "平仓": "close", "清仓": "close", "平掉原仓": "close"}
     claims = []
     for section, text in _asserted_trade_sentences(parts):
-        for match in _LITERAL_TRADE_PRICE.finditer(text):
+        for match in _priced_executions(text):
             symbols = _TRADE_SYMBOL.findall(text[:match.start()])
             if not symbols:
                 continue
@@ -802,23 +809,22 @@ def render_journal_body(
             receipt = json.loads(raw)
         except (ValueError, RecursionError):
             continue
-        if not isinstance(receipt, dict):
+        if not isinstance(receipt, dict) or receipt.get("error"):
             continue
-        if isinstance(receipt.get("journal_trade_facts"), list):
-            trade_facts = [row for row in receipt["journal_trade_facts"] if isinstance(row, dict)
-                           and isinstance(row.get("date"), str) and row["date"] <= day]
-        if isinstance(receipt.get("reentry_records"), list):
-            reentries = [row for row in receipt["reentry_records"] if isinstance(row, dict)]
-        if isinstance(receipt.get("positions"), list):
-            positions = [row for row in receipt["positions"] if isinstance(row, dict)]
-        if receipt.get("ledger_available") is True and receipt.get("ledger_date") == day:
-            count = receipt.get("day_trade_count")
-            if type(count) is int and count >= 0:
-                trade_count = count
-                day_fills = [
-                    row for row in (receipt.get("recent_trades") or [])
-                    if isinstance(row, dict) and (stamp := _local_timestamp(row, zone)) is not None and stamp.date() == report_day
-                ]
+        count = _dated_trade_count(receipt, day)
+        if count is None:
+            if trade_count is None and "ledger_available" not in receipt and isinstance(receipt.get("positions"), list):
+                positions = [row for row in receipt["positions"] if isinstance(row, dict)]
+            continue
+        trade_count = count
+        day_fills = [
+            row for row in (receipt.get("recent_trades") or [])
+            if isinstance(row, dict) and (stamp := _local_timestamp(row, zone)) is not None and stamp.date() == report_day
+        ]
+        positions = [row for row in (receipt.get("positions") or []) if isinstance(row, dict)]
+        reentries = [row for row in (receipt.get("reentry_records") or []) if isinstance(row, dict)]
+        trade_facts = [row for row in (receipt.get("journal_trade_facts") or []) if isinstance(row, dict)
+                       and isinstance(row.get("date"), str) and row["date"] <= day]
 
     findings = []
     if trade_count is None:

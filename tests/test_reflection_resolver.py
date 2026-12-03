@@ -153,8 +153,8 @@ class TestResolveAllJobReflections:
         assert reflection.get_context("eod_review")
 
 
-@pytest.mark.parametrize("exact_quote", [True, False])
-def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monkeypatch, exact_quote):
+@pytest.mark.parametrize("variant", ["exact", "missing", "legacy_reopened", "legacy_ambiguous"])
+def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monkeypatch, variant):
     from types import SimpleNamespace
 
     from trade_compass_agent.domain import AccountKind, Bar, PaperTrade
@@ -164,20 +164,25 @@ def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monk
     cutoff = date(2026, 11, 25)
     monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 12, 4))
     ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
-    for symbol, side, day, trade_id in [
+    trades = [
         ("000001", "buy", 20, "original"),
         ("000002", "buy", 20, "held-before-close"),
         ("000002", "sell", 24, "closed-before-cutoff"),
         ("000001", "sell", 28, "future-exit"),
-    ]:
+    ]
+    if variant.startswith("legacy"):
+        trades.extend([("000002", "buy", 25, "different-entry")])
+    if variant == "legacy_ambiguous":
+        trades.extend([("000002", "buy", 21, "ambiguous-entry")])
+    for symbol, side, day, trade_id in sorted(trades, key=lambda trade: trade[2]):
         ledger.record(PaperTrade(symbol=symbol, side=side, account=AccountKind.SHORT_STOCK,
                                  quantity=100, price=10, timestamp=datetime(2026, 11, day, 10),
                                  trade_id=trade_id, reason="fixture"))
 
     def bars(symbol, *, timeframe, limit):
-        assert (symbol, timeframe) == ("000001", "1d")
+        assert timeframe == "1d" and symbol in {"000001", "000002"}
         stamps = [("2026-11-24T15:00:00+08:00", 13), ("2026-11-26T15:00:00+08:00", 55)]
-        if exact_quote:
+        if variant != "missing":
             stamps.insert(1, ("2026-11-25T07:00:00+00:00", 11))
         return [Bar(symbol, datetime.fromisoformat(stamp), price, price, price, price, 100, source="fixture")
                 for stamp, price in stamps]
@@ -187,11 +192,14 @@ def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monk
 
     monkeypatch.setattr(MarketStack, "from_config", lambda _: SimpleNamespace(provider=SimpleNamespace(get_bars=bars)))
     monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", no_live_quote)
+    closed_snapshot = {"symbol": "000002", "account": "short_stock", "pnl_pct": 0}
+    if not variant.startswith("legacy"):
+        closed_snapshot["entry_trade_ids"] = ["held-before-close"]
     pending = PendingReflection(
         "close", "cutoff", "2026-11-21",
         predictions={"mark_to_market": {"positions": [
             {"symbol": "000001", "account": "short_stock", "pnl_pct": 0, "entry_trade_ids": ["original"]},
-            {"symbol": "000002", "account": "short_stock", "pnl_pct": 0, "entry_trade_ids": ["held-before-close"]},
+            closed_snapshot,
         ]}},
         deferred={"observations": {"0": {
             "position": {"symbol": "000001", "status": "closed", "observed_on": "2026-11-28"},
@@ -208,10 +216,16 @@ def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monk
     assert archived == committed
     actuals, lesson = archived.actuals, archived.lesson
     positions = {row["symbol"]: row for row in actuals["positions"]}
-    assert positions["000002"]["status"] == "closed"
-    assert positions["000002"]["observed_on"] == cutoff.isoformat()
+    if variant == "legacy_ambiguous":
+        assert "000002" not in positions
+        assert actuals["unresolved_positions"] == [
+            {"symbol": "000002", "account": "short_stock", "reason": "historical_lot_unverified"}
+        ]
+    else:
+        assert positions["000002"]["status"] == "closed"
+        assert positions["000002"]["observed_on"] == cutoff.isoformat()
     assert "future close" not in lesson
-    if exact_quote:
+    if variant != "missing":
         assert positions["000001"]["actual_pnl_pct"] == 10
         assert positions["000001"]["observed_on"] == cutoff.isoformat()
     else:
@@ -219,6 +233,53 @@ def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monk
         assert actuals["unresolved_positions"] == [
             {"symbol": "000001", "account": "short_stock", "reason": "historical_quote_unavailable"}
         ]
+
+
+def test_reflection_can_recover_same_cutoff_quote_after_midnight(config, monkeypatch):
+    from types import SimpleNamespace
+
+    from trade_compass_agent.domain import AccountKind, Bar, PaperTrade
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime.market_stack import MarketStack
+
+    cutoff = date(2026, 11, 24)
+    clock = cutoff
+    market_ready = False
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    ledger.record(PaperTrade(symbol="000001", side="buy", account=AccountKind.SHORT_STOCK,
+                             quantity=100, price=10, timestamp=datetime(2026, 11, 20, 10),
+                             trade_id="original", reason="fixture"))
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: clock)
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", lambda self, _: self.positions())
+
+    def bars(symbol, **_):
+        stamp = datetime.fromisoformat("2026-11-24T15:00:00+08:00")
+        return [Bar(symbol, stamp, 11, 11, 11, 11, 100, source="fixture")] if market_ready else []
+
+    monkeypatch.setattr(MarketStack, "from_config", lambda _: SimpleNamespace(provider=SimpleNamespace(get_bars=bars)))
+    reflection = JobReflection(config.memory_dir)
+    reflection.store_pending("close", "late-quote", run_date=date(2026, 11, 21), predictions={
+        "mark_to_market": {"positions": [
+            {"symbol": "000001", "account": "short_stock", "pnl_pct": 0, "entry_trade_ids": ["original"]},
+        ]},
+    })
+
+    def resolve(pending):
+        return resolve_pending_with_market(pending, config, as_of=cutoff)
+
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
+    assert reflection.pending_reasons("close") == {"stale_quote": 1}
+    clock = date(2026, 11, 25)
+    reflection = JobReflection(config.memory_dir)
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
+    assert reflection.pending_reasons("close") == {"historical_quote_unavailable": 1}
+    assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
+    market_ready = True
+    (resolved,) = reflection.resolve_pending("close", resolve, as_of=cutoff)
+    assert resolved.actuals["positions"][0]["actual_pnl_pct"] == 10
+    assert resolved.actuals["positions"][0]["observed_on"] == cutoff.isoformat()
+    assert reflection.pending_count("close") == 0
+    assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == [resolved]
 
 
 def test_restart_repairs_committed_reflection_search_without_replaying_feedback(config, monkeypatch):

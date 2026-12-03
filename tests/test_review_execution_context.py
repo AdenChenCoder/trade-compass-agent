@@ -453,7 +453,7 @@ def test_journal_checks_reentry_interval_using_local_fill_days(
     assert issues["trade_intervals"] == ({} if supported else {"review": claim.rstrip("。")})
 
 
-@pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt", "recovered"])
+@pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt", "recovered", "concurrent_fill"])
 def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkeypatch, ledger):
     from dataclasses import replace
     from trade_compass_agent.config import AgentConfig, LLMConfig
@@ -469,7 +469,8 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
                        llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
                        agent=AgentConfig(max_tool_rounds=2, llm_session_titles=False))
     path = config.data_dir / "paper_trades.jsonl"
-    if ledger in {"valid", "filled", "recovered"}:
+    refreshed_ledgers = {"recovered", "concurrent_fill"}
+    if ledger in {"valid", "filled"} | refreshed_ledgers:
         storage = JsonPaperPortfolio(path)
         storage.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side="buy",
                                   quantity=100, price=10, reason="fixture", trade_id="old-a",
@@ -492,30 +493,37 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
         if messages[0].content.startswith("只核对盘后日记"):
             return ChatCompletion(content=journal_review_response(payload=json.loads(messages[-1].content)))
         if messages[-1].name == "journal_final_sources":
-            assert ledger == "recovered" and kwargs["tools"] is None
+            assert ledger in refreshed_ledgers and kwargs["tools"] is None
             assert all(not row.tool_calls and row.role != "tool" for row in messages)
             receipts = json.loads(messages[-1].content)["receipts"]
             assert [row["tool"] for row in receipts] == ["analyze_portfolio", "analyze_portfolio"]
             previous, receipt = [json.loads(row["result"]) for row in receipts]
             assert refreshes == [True] and receipt["positions"][0]["price_is_fresh"] is True
             assert receipt["positions"][0]["last_price"] == 10.25
-            assert previous["day_trade_count"] == 0 and "positions" not in previous and "recent_trades" not in previous
+            assert receipt["day_trade_count"] == (ledger == "concurrent_fill")
+            assert previous.get("day_trade_count") == (0 if ledger == "recovered" else None)
+            assert "positions" not in previous and "recent_trades" not in previous
+            assert receipt["positions"][0]["quantity"] == (200 if ledger == "concurrent_fill" else 100)
             return ChatCompletion(content=json.dumps({"review": "持仓估值已核实。", "lessons": "按恢复行情核对持仓。"}))
         assert messages[-1].name == "analyze_portfolio"
         receipt = json.loads(messages[-1].content)
-        if ledger in {"valid", "filled", "recovered"}:
+        if ledger in {"valid", "filled"} | refreshed_ledgers:
             assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == (ledger == "filled")
             assert receipt["recent_trades"][0]["trade_id"] == "old-a"
             assert receipt["positions"][0]["price_is_fresh"] is False
             assert not refreshes
-            if ledger == "recovered":
+            if ledger == "concurrent_fill":
+                storage.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side="buy",
+                                          quantity=100, price=10, reason="fixture", trade_id="concurrent",
+                                          timestamp=datetime(2026, 11, 24, 10)))
+            if ledger in refreshed_ledgers:
                 return ChatCompletion(content=None, tool_calls=[ToolCall("refresh", "analyze_portfolio", "{}")])
         else:
             assert receipt["error"] and "day_trade_count" not in receipt
         return ChatCompletion(content="## 持仓与复盘\n持仓按账本核对。\n\n## 教训与待核实\n估值等待有效行情。")
 
     monkeypatch.setattr(tools, "_fetch_exit_review_market_context", network)
-    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", quotes if ledger == "recovered" else network)
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", quotes if ledger in refreshed_ledgers else network)
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
         name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
     ))
@@ -525,19 +533,22 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     output = asyncio.run(ops.agent_daily_journal(StepContext(
         config=config, date=date(2026, 11, 24), step_timeout_seconds=240, run_id="offline-ledger",
     )))
-    expected = {"valid": "当日无成交", "filled": "当日成交 1 笔", "recovered": "当日无成交"}
+    expected = {"valid": "当日无成交", "filled": "当日成交 1 笔", "recovered": "当日无成交",
+                "concurrent_fill": "当日成交 1 笔"}
     assert expected.get(ledger, "当日成交未核实") in output.data["analysis"]
-    assert bool(learned) is bool(background) is (ledger == "recovered")
-    if ledger == "recovered":
+    assert bool(learned) is bool(background) is (ledger in refreshed_ledgers)
+    if ledger in refreshed_ledgers:
         assert output.data["degraded"] is False and "持仓估值已核实" in output.data["analysis"]
         assert "持仓价格未更新" not in output.data["analysis"]
         artifact_id = output.data["verification"]["artifact_id"]
         artifact = json.loads((config.data_dir / "report_artifacts" / f"{artifact_id}.json").read_text())
         first, second = [json.loads(row["result"]) for row in artifact["receipts"] if row["tool"] == "analyze_portfolio"]
-        assert first["recent_trades"] == second["recent_trades"]
+        assert first["day_trade_count"] == 0
+        assert second["day_trade_count"] == (ledger == "concurrent_fill")
+        assert (first["recent_trades"] == second["recent_trades"]) is (ledger == "recovered")
         assert first["positions"][0]["price_is_fresh"] is False
         assert second["positions"][0]["price_is_fresh"] is True
-        second["total_trade_count"] += 1
+        second.pop("ledger_date")
         changed = [ChatMessage(role="tool", name="analyze_portfolio", content=json.dumps(row)) for row in (first, second)]
         assert journal_writer_context(changed) is changed
 
@@ -862,7 +873,8 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
     assert "000001 持仓 100 股，当前行情未核实" in output.data["analysis"]
 
 
-@pytest.mark.parametrize("mode", ["correct", "wrong_date", "wrong_price", "wrong_account", "wrong_identity_extraction", "omitted"])
+@pytest.mark.parametrize("mode", ["correct", "wrong_date", "wrong_price", "wrong_account", "wrong_identity_extraction",
+                                 "omitted", "correct_unitless", "wrong_unitless"])
 def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.ops.journal_actions import render_journal_body
@@ -885,9 +897,10 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
                                  reason="fixture", trade_id=trade_id))
     day = "2026-11-24"
     close_day = "2026-11-22" if mode in ("wrong_date", "wrong_identity_extraction", "omitted") else "2026-11-21"
-    sell_price = 19 if mode in ("wrong_price", "wrong_identity_extraction", "omitted") else 11
+    sell_price = 19 if mode in ("wrong_price", "wrong_identity_extraction", "omitted", "wrong_unitless") else 11
     label = "ETF 轮动" if mode == "wrong_account" else "短线股票"
-    old = f"{label} 000001 在 {close_day} 以 {sell_price} 元平仓"
+    price_text = f"{sell_price}.0" if mode.endswith("unitless") else f"{sell_price} 元"
+    old = f"{label} 000001 在 {close_day} 以 {price_text} 平仓"
     new = "在 2026-11-23 按 20 元另开新仓"
     draft = f"## 持仓与复盘\n{old}，{new}。\n\n## 教训与待核实\n分别核算原仓和新仓。000001在11.00元平仓后以20.00元重新建仓。"
     with journal_ledger_read(date.fromisoformat(day)):
@@ -899,6 +912,8 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
         {"section": "review", "quote": new, "symbol": "000001", "action": "reentry",
          "date": "2026-11-23", "price": 20},
     ]
+    if mode.endswith("unitless"):
+        del claims[0]["price"]
 
     def review(_system, message, _schema):
         payload = json.loads(message)
@@ -909,5 +924,6 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
         actions={}, reflections={}, review_call=review,
     )
     assert "000001在11.00元平仓后以20.00元重新建仓" in body
-    assert (old in body and new in body) is (mode == "correct")
-    assert [finding.code for finding in findings] == ([] if mode == "correct" else ["journal_trade_fact_unsupported"])
+    supported = mode in {"correct", "correct_unitless"}
+    assert (old in body and new in body) is supported
+    assert [finding.code for finding in findings] == ([] if supported else ["journal_trade_fact_unsupported"])

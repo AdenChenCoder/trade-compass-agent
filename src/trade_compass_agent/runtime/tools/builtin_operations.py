@@ -1351,7 +1351,7 @@ async def resolve_reflections(ctx: StepContext) -> StepOutput:
         for reason, count in reflection.pending_reasons(job_id).items():
             pending_by_reason[reason] = pending_by_reason.get(reason, 0) + count
     pending = sum(pending_by_reason.values())
-    waiting = pending_by_reason.get("stale_quote", 0)
+    waiting = sum(pending_by_reason.get(reason, 0) for reason in ("stale_quote", "historical_quote_unavailable"))
     message = f"已完成 {total} 条反思，待处理 {pending} 条"
     if waiting:
         message += f"，其中 {waiting} 条等待有效行情"

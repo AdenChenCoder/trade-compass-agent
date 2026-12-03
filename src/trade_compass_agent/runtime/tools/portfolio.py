@@ -200,7 +200,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
     historical = journal_day is not None and is_historical_journal(journal_day, timezone)
     local_only = ledger_only or historical
     ledger_path = stack.config.data_dir / "paper_trades.jsonl"
-    if local_only and not ledger_path.is_file():
+    if read_scope and not ledger_path.is_file():
         return json.dumps({"error": "本地成交账本不可用，无法核实当日成交", "ledger_available": False},
                           ensure_ascii=False)
     portfolio = _get_portfolio(stack)
@@ -390,7 +390,8 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
 
     return json.dumps(
         {
-            **_journal_ledger_facts(portfolio, journal_day if ledger_only else None, timezone),
+            **_journal_ledger_facts(portfolio, journal_day, timezone),
+            **({"valuation_scope": "仅用本地账本，当前行情估值未核实"} if ledger_only else {}),
             **journal_facts,
             "positions": position_data,
             "account_summaries": summary_data,
@@ -481,7 +482,6 @@ def _journal_ledger_facts(portfolio: JsonPaperPortfolio, day: date | None, timez
         "ledger_available": True,
         "ledger_date": day.isoformat(),
         "day_trade_count": len(trades),
-        "valuation_scope": "仅用本地账本，当前行情估值未核实",
     }
 
 
