@@ -874,7 +874,8 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("mode", ["correct", "wrong_date", "wrong_price", "wrong_account", "wrong_identity_extraction",
-                                 "omitted", "correct_unitless", "wrong_unitless"])
+                                 "omitted", "correct_unitless", "wrong_unitless",
+                                 "correct_id", "wrong_id", "wrong_quantity", "correct_gap", "wrong_gap"])
 def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.ops.journal_actions import render_journal_body
@@ -901,8 +902,17 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     label = "ETF 轮动" if mode == "wrong_account" else "短线股票"
     price_text = f"{sell_price}.0" if mode.endswith("unitless") else f"{sell_price} 元"
     old = f"{label} 000001 在 {close_day} 以 {price_text} 平仓"
-    new = "在 2026-11-23 按 20 元另开新仓"
-    draft = f"## 持仓与复盘\n{old}，{new}。\n\n## 教训与待核实\n分别核算原仓和新仓。000001在11.00元平仓后以20.00元重新建仓。"
+    standalone = mode in {"correct_id", "wrong_id", "wrong_quantity"}
+    separator, new = "，", "在 2026-11-23 按 20 元另开新仓"
+    if standalone:
+        quantity = 200 if mode == "wrong_quantity" else 100
+        trade_id = "missing-id" if mode == "wrong_id" else "new"
+        separator, new = "。", f"随后 2026-11-23 以 20.0 元重新建仓 {quantity} 股（trade_id: {trade_id}）"
+    if mode.endswith("_gap"):
+        interval = "次日" if mode == "wrong_gap" else "两天后"
+        separator, new = "", f"后{interval}即以 20.0 元重新建仓"
+    draft = (f"## 持仓与复盘\n{old}{separator}{new}。\n\n## 教训与待核实\n"
+             "分别核算原仓和新仓。000001在11.00元平仓后以20.00元重新建仓。")
     with journal_ledger_read(date.fromisoformat(day)):
         receipt = tool_analyze_portfolio(MarketStack.from_config(config))
     claims = [
@@ -914,6 +924,8 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     ]
     if mode.endswith("unitless"):
         del claims[0]["price"]
+    if standalone or mode.endswith("_gap"):
+        claims.pop()  # The model may omit a literal claim whose ledger ID is visible.
 
     def review(_system, message, _schema):
         payload = json.loads(message)
@@ -924,6 +936,8 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
         actions={}, reflections={}, review_call=review,
     )
     assert "000001在11.00元平仓后以20.00元重新建仓" in body
-    supported = mode in {"correct", "correct_unitless"}
+    supported = mode in {"correct", "correct_unitless", "correct_id", "correct_gap"}
     assert (old in body and new in body) is supported
-    assert [finding.code for finding in findings] == ([] if supported else ["journal_trade_fact_unsupported"])
+    assert [finding.code for finding in findings] == (
+        [] if supported else ["journal_trade_interval_unsupported" if mode == "wrong_gap" else "journal_trade_fact_unsupported"]
+    )
