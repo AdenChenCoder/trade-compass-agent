@@ -293,7 +293,7 @@ def generate_review_correction(config: AppConfig, run_id: str, *, work_dir: Path
     operation = agent_strategy_review if replay.period.weekly else agent_eod_reflection
     generation_id = str(uuid4())
     ctx = StepContext(config=isolated, date=replay.period.day, upstream=upstream,
-                      run_id=generation_id, step_timeout_seconds=1800, review_replay=replay)
+                      run_id=generation_id, review_replay=replay)
     ctx.report_evidence.extend((name, json.dumps(value, ensure_ascii=False))
                                for name, value in replay.receipts.items())
     try:

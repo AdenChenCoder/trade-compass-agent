@@ -232,7 +232,7 @@ def test_review_claim_is_atomic_across_run_store_instances(tmp_path):
 def test_source_evidence_unique_session_and_idempotent_review(tmp_path, monkeypatch):
     from trade_compass_agent.ops.agent_session import ScheduledAgentSession
     seen = []
-    def run(self, prompt, timeout):
+    def run(self, prompt):
         seen.append((self.session_id, self._memory_actor, prompt))
         requests = [json.loads(path.read_text()) for path in
                     (self.config.memory_dir / "background_reviews").glob("*.json")]
@@ -273,7 +273,7 @@ def test_failed_review_retains_inputs_and_does_not_reset_nudges(tmp_path, monkey
 
 
 def test_receipts_report_partial_failure_and_ignore_read_only_calls(tmp_path, monkeypatch):
-    def run(self, prompt, timeout):
+    def run(self, prompt):
         path = self.config.data_dir / "agent_sessions" / f"{self.session_id}.jsonl"
         path.parent.mkdir(parents=True)
         records = []

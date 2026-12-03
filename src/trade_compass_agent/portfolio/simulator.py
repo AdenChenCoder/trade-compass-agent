@@ -524,10 +524,11 @@ class JsonPaperPortfolio(PaperPortfolio):
         skip_t1: bool = False,
         before_record: Callable[[PaperPortfolio], None] | None = None,
         before_validate: Callable[[PaperPortfolio], None] | None = None,
+        check_active: Callable[[], None] | None = None,
     ) -> None:
         from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
-        with portfolio_transaction(self.path):
+        with portfolio_transaction(self.path, check=check_active):
             self.trades = self._load()
             if before_validate is not None:
                 before_validate(self)
@@ -537,9 +538,12 @@ class JsonPaperPortfolio(PaperPortfolio):
             if before_record is not None:
                 before_record(self)
             self.remember_signal_metadata([trade])
-            super().record(trade)
+            line = json.dumps(_trade_payload(trade, for_ledger=True), ensure_ascii=False) + "\n"
             with self.path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(_trade_payload(trade, for_ledger=True), ensure_ascii=False) + "\n")
+                if check_active is not None:
+                    check_active()
+                f.write(line)
+            super().record(trade)
 
     def persist_trade_metadata(self, decision_ids_by_trade: dict[str, str]) -> bool:
         """Atomically persist IDs for legacy rows without changing trade semantics."""

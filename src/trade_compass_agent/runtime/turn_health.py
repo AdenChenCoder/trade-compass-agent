@@ -34,6 +34,8 @@ class TurnHealth:
         self._progress = self._activity
         self._seen: set[tuple[str, str]] = set()
         self._tool_history: deque[tuple[str, str]] = deque(maxlen=20)
+        self._first_unproductive_tool: float | None = None
+        self._unproductive_tools = 0
 
     def cancelled(self) -> bool:
         return self.stalled.is_set() or self._closed.is_set()
@@ -64,9 +66,21 @@ class TurnHealth:
             self._activity = time.monotonic()
             if repeats == 1 and not failed:
                 self._progress = self._activity
+                self._first_unproductive_tool = None
+                self._unproductive_tools = 0
+            else:
+                if self._first_unproductive_tool is None:
+                    self._first_unproductive_tool = self._activity
+                self._unproductive_tools += 1
         if isinstance(value, dict) and value.get("timed_out"):
             self.record("operation_timeout", operation=name)
         return repeats
+
+    def tool_loop_stalled(self) -> bool:
+        """Assess unproductive calls only between operations, not during a slow call."""
+        with self._lock:
+            return (self._unproductive_tools >= 3 and self._first_unproductive_tool is not None
+                    and time.monotonic() - self._first_unproductive_tool >= self.idle)
 
     def record(self, reason: str, *, operation: str = "", **counts: int | str) -> None:
         with self._lock:

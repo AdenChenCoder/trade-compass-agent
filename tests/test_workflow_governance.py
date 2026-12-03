@@ -130,7 +130,7 @@ def test_workflow_manifests_load_and_run_without_persistence(tmp_path, monkeypat
         "weekend_review",
     } <= set(workflows)
     morning_steps = {step.id: step for step in workflows["morning_plan"].steps}
-    assert morning_steps["agent_plan"].timeout_seconds == 1800
+    assert morning_steps["agent_plan"].timeout_seconds is None
 
     catalyst = run_workflow_asset_by_id(
         "catalyst_calendar_cn",

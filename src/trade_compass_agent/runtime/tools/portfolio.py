@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 from trade_compass_agent.domain import AccountKind, PaperTrade
 from trade_compass_agent.evaluation.signal_store import latest_signals_by_symbol
+from trade_compass_agent.llm.providers import check_execution_active
 from trade_compass_agent.portfolio import JsonPaperPortfolio
 from trade_compass_agent.portfolio.accounts import AccountStore
 from trade_compass_agent.portfolio.lot_sizing import (
@@ -75,17 +76,19 @@ def revoke_and_reconcile_paper_trade(
     trade_id: str | None,
     *,
     memory_dir: Path | None = None,
+    sync_projections: bool = True,
+    blocking: bool = True,
 ) -> str | None:
-    """Atomically revoke an interrupted order's commit permit and check the ledger."""
+    """Revoke an interrupted order's permit and look up its original ledger ID."""
     if not trade_id:
         return None
     from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
     ledger_path = data_dir / "paper_trades.jsonl"
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    _mark_trade_revoked(trade_id)
     try:
-        with portfolio_transaction(ledger_path):
-            _mark_trade_revoked(trade_id)
+        with portfolio_transaction(ledger_path, blocking=blocking):
             portfolio = JsonPaperPortfolio(ledger_path, costs=costs)
             matched = next((t for t in portfolio.trades if t.trade_id == trade_id), None)
             if matched is None:
@@ -129,6 +132,8 @@ def revoke_and_reconcile_paper_trade(
                 },
                 ensure_ascii=False,
             )
+        if not sync_projections:
+            return receipt
         try:
             _update_signal_tracker(data_dir, portfolio)
         except Exception:
@@ -139,6 +144,8 @@ def revoke_and_reconcile_paper_trade(
             except Exception:
                 pass
         return receipt
+    except BlockingIOError:
+        return None
     except Exception as exc:
         logger.warning("Could not reconcile interrupted paper trade %s: %s", trade_id, exc)
         return None
@@ -493,12 +500,13 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
                             "price": price, "price_source": price_source, "account": acct.value})
     fee = portfolio.estimate_fee(trade)
     def validate_execution(current_portfolio):
+        if any(previous.trade_id == trade_id for previous in current_portfolio.trades):
+            raise TradeRejected("原成交编号已存在，请核对已保存回执。", "trade_already_recorded", trade_id=trade_id)
         if _is_trade_revoked(trade_id):
             raise TradeRejected("工具执行已超时中止，本次订单未提交", "execution_timed_out_before_commit")
         execution_guard = kwargs.get("_execution_guard")
         if execution_guard is not None:
             execution_guard()
-        from trade_compass_agent.llm.providers import check_execution_active
         check_execution_active()
         require_single_account(stack.config.data_dir, acct)
         if autonomous and not AutonomousTradingStore(stack.config.data_dir).read():
@@ -530,7 +538,7 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
                 _validate_quote_time(price_as_of, _market_now())
 
     try:
-        portfolio.record(trade, before_record=validate_execution)
+        portfolio.record(trade, before_record=validate_execution, check_active=check_execution_active)
     except TradeRejected as exc:
         return json.dumps(exc.payload, ensure_ascii=False)
     except ValueError as exc:
@@ -724,7 +732,6 @@ def tool_batch_paper_trades(stack: MarketStack, **kwargs: Any) -> str:
             continue
 
         def validate_import(_portfolio):
-            from trade_compass_agent.llm.providers import check_execution_active
             check_execution_active()
             require_single_account(stack.config.data_dir, acct)
 
@@ -732,6 +739,7 @@ def tool_batch_paper_trades(stack: MarketStack, **kwargs: Any) -> str:
             portfolio.record(
                 trade,
                 before_record=validate_import,
+                check_active=check_execution_active,
             )
         except ValueError as exc:
             results.append({"symbol": symbol, "status": "rejected", "error": str(exc)})

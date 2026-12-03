@@ -26,7 +26,7 @@ def usage_runner(tmp_path, monkeypatch):
     history = []
 
     class Transport:
-        def __init__(self, binary, cwd, check, *, runtime=None):
+        def __init__(self, binary, cwd, check, *, runtime=None, idle_timeout=900.0):
             self.events = deque()
 
         def __enter__(self):
@@ -62,7 +62,7 @@ def usage_runner(tmp_path, monkeypatch):
             ])
             return {"turn": {"id": turn_id}}
 
-        def receive(self):
+        def receive(self, *, deadline=None):
             return self.events.popleft()
 
     monkeypatch.setattr("trade_compass_agent.llm.codex_transport.CodexTransport", Transport)

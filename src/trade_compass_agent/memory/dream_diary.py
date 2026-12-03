@@ -92,7 +92,7 @@ def run_procedure_extraction(
     session = ScheduledAgentSession(
         config, job_id=job_id, memory_actor="dreaming", step_id=run_id or None, run_id=run_id, run_date=run_date,
     )
-    return session.run(prompt, timeout=int(config.llm.agent_timeout))
+    return session.run(prompt)
 
 
 # ------------------------------------------------------------------
@@ -219,7 +219,7 @@ def run_dream_diary(
     prompt = template.format(dreaming_summary=dreaming_summary[:4000])
     job_id = "dreaming-weekly-diary" if weekly else "dreaming-diary"
     session = ScheduledAgentSession(config, job_id=job_id, step_id=run_id or None, run_id=run_id, run_date=run_date)
-    return session.run(prompt, timeout=int(config.llm.agent_timeout))
+    return session.run(prompt)
 
 
 def append_dream_diary(memory_dir: Path, entry: str, *, run_date: date | None = None) -> Path:

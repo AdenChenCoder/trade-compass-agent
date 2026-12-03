@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from trade_compass_agent.concurrency import atomic_write, file_transaction
 from trade_compass_agent.domain import AccountKind
@@ -21,9 +21,9 @@ class TradeRejected(ValueError):
         self.payload = {"error": message, "code": code, "trade_rejected": True, **details}
 
 
-def portfolio_transaction(ledger_path: Path, *, blocking: bool = True):
+def portfolio_transaction(ledger_path: Path, *, blocking: bool = True, check: Callable[[], None] | None = None):
     """Serialize ledger commits and switch changes across threads and processes."""
-    return file_transaction(ledger_path.with_suffix(".lock"), blocking=blocking)
+    return file_transaction(ledger_path.with_suffix(".lock"), blocking=blocking, check=check)
 
 
 class AutonomousTradingStore:

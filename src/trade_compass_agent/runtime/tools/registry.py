@@ -1089,6 +1089,7 @@ class ToolRegistry:
             self.stack.config.trading_costs,
             trade_id,
             memory_dir=self.stack.config.memory_dir,
+            blocking=False,
         )
         if reconciled is None:
             return None

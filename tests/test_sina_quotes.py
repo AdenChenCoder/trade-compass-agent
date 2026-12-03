@@ -198,8 +198,8 @@ def test_global_market_agent_can_verify_quotes_with_a_scoped_toolset(tmp_path, m
     monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda config: model)
     manifest = load_workflow_assets()["premarket_briefing"]
     step = next(step for step in manifest.steps if step.id == "global_market")
-    assert step.timeout_seconds == 1800
-    assert manifest.timeout_seconds == 3600
+    assert step.timeout_seconds is None
+    assert manifest.timeout_seconds is None
     ctx = StepContext(
         config=AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample"),
         date=date(2026, 9, 16), step_timeout_seconds=step.timeout_seconds,

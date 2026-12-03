@@ -180,7 +180,7 @@ def test_scheduled_agent_session_forces_summary_on_tool_round_limit(
         data_dir=data_dir,
         memory_dir=memory_dir,
         data_provider="sample",
-        agent=AgentConfig(max_tool_rounds=1),
+        agent=AgentConfig(max_tool_rounds=2),
     )
 
     session = ScheduledAgentSession(config, job_id="eod_review")

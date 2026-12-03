@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from datetime import datetime
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from trade_compass_agent.runtime.learning import curate_turn_insight
 from trade_compass_agent.runtime.mcp.client import get_mcp_registry
 from trade_compass_agent.runtime.tools.registry import PARALLEL_SAFE_TOOLS, ToolRegistry
 from trade_compass_agent.runtime.types import TurnEvent, TurnResponse, TurnSection
+from trade_compass_agent.runtime.turn_health import TurnHealth, current_turn_health
 from trade_compass_agent.runtime.background_review import ReviewNudgeTracker, spawn_background_review, is_committed_mutation, resume_background_reviews
 from trade_compass_agent.memory.memory_store import MemoryStore
 from trade_compass_agent.memory.skill_store import SkillStore
@@ -106,6 +108,52 @@ def _parse_dsml_tool_calls(text: str) -> tuple[str, list]:
     return cleaned, calls
 
 
+def _bind_order_identity(call):
+    if call.name != "place_paper_trade":
+        return call
+    try:
+        arguments = json.loads(call.arguments)
+    except (TypeError, ValueError):
+        return call
+    if not isinstance(arguments, dict) or arguments.get("trade_id"):
+        return call
+    arguments["trade_id"] = uuid4().hex[:16]
+    return replace(call, arguments=json.dumps(arguments, ensure_ascii=False))
+
+
+def _recover_pending_order_receipts(config, store, session) -> None:
+    """Settle a prior turn's persisted order intent using the original ledger ID."""
+    from trade_compass_agent.runtime.tools.portfolio import revoke_and_reconcile_paper_trade
+
+    received = set()
+    pending = []
+    for message in reversed(session.messages):
+        if message.role == "user" and message.name != SESSION_STATE_NAME:
+            break
+        if message.role == "tool" and message.tool_call_id:
+            received.add(message.tool_call_id)
+        for call in message.tool_calls:
+            function = call.get("function") or {}
+            if function.get("name") != "place_paper_trade" or not call.get("id") or call["id"] in received:
+                continue
+            try:
+                arguments = json.loads(function.get("arguments", ""))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(arguments, dict) and arguments.get("trade_id"):
+                pending.append((call["id"], str(arguments["trade_id"])))
+                received.add(call["id"])
+    for call_id, trade_id in reversed(pending):
+        receipt = revoke_and_reconcile_paper_trade(
+            config.data_dir, config.trading_costs, trade_id, sync_projections=False, blocking=False,
+        )
+        result = json.loads(receipt) if receipt else {
+            "error": "未能核实先前订单的结果，请核对原记录。", "execution_unconfirmed": True, "trade_id": trade_id,
+        }
+        store.append(session, SessionMessageRecord(role="tool", name="place_paper_trade", tool_call_id=call_id,
+            content=json.dumps({**result, "historical": True}, ensure_ascii=False), timestamp=datetime.now()))
+
+
 def _execute_tool_calls(
     tool_calls,
     tools: ToolRegistry,
@@ -113,6 +161,9 @@ def _execute_tool_calls(
     prior_tool_results=(),
     reference_date=None,
     memory_report=None,
+    *,
+    on_start=None,
+    on_result=None,
 ) -> dict[str, str]:
     """Execute tool calls with selective parallelism.
 
@@ -128,18 +179,28 @@ def _execute_tool_calls(
     parallel = [(i, tc) for i, tc in enumerate(tool_calls) if tc.name in PARALLEL_SAFE_TOOLS]
     sequential = [(i, tc) for i, tc in enumerate(tool_calls) if tc.name not in PARALLEL_SAFE_TOOLS]
 
+    def start(tc):
+        started = time.monotonic()
+        if on_start is not None:
+            on_start(tc)
+        return started
+
+    def finish(tc, started, result):
+        if on_result is not None:
+            on_result(tc, started, result)
+        return result
+
     def _run_parallel(tc):
+        started = start(tc)
         try:
             result = run_with_timeout(
                 lambda: tools.execute(tc.name, tc.arguments),
                 timeout=_SEARCH_TOOL_TIMEOUT_SECONDS if tc.name in {"web_search", "search_x", "search_x_kol"} else _PARALLEL_TOOL_TIMEOUT_SECONDS,
-                description=f"tool:{tc.name}",
+                description=f"tool:{tc.name}", is_cancelled=is_cancelled,
             )
         except TimeoutError as exc:
-            args = json.loads(tc.arguments) if isinstance(tc.arguments, str) else tc.arguments or {}
-            result = json.dumps({"error": str(exc), "timed_out": True,
-                **{k: args[k] for k in ("symbol", "query", "timeframe") if k in args}}, ensure_ascii=False)
-        return tc.id, result
+            result = json.dumps({"error": str(exc), "timed_out": True}, ensure_ascii=False)
+        return tc.id, finish(tc, started, result)
 
     if len(parallel) > 1:
         workers = min(_MAX_PARALLEL_WORKERS, len(parallel))
@@ -161,6 +222,7 @@ def _execute_tool_calls(
     for _, tc in sequential:
         if is_cancelled and is_cancelled():
             break
+        started = start(tc)
         execution_arguments = tc.arguments
         memory_verification = None
         if tc.name == "write_memory" and memory_report is not None:
@@ -181,6 +243,7 @@ def _execute_tool_calls(
                     results[tc.id] = json.dumps({"error": "记忆尚未通过核验，未保存", "fact_check_failed": True,
                         "scope": arguments.get("scope", ""), "verification": memory_verification,
                         "issues": [row["message"] for row in memory_verification["findings"]]}, ensure_ascii=False)
+                    finish(tc, started, results[tc.id])
                     continue
                 execution_arguments = json.dumps({**arguments, "content": publication.text}, ensure_ascii=False)
         elif tc.name == "write_memory":
@@ -195,12 +258,13 @@ def _execute_tool_calls(
             if issues:
                 results[tc.id] = json.dumps({"error": "记忆内容与本轮事实不一致，未保存；请修正后再提交",
                     "scope": arguments.get("scope", ""), "fact_check_failed": True, "issues": issues}, ensure_ascii=False)
+                finish(tc, started, results[tc.id])
                 continue
         if tc.name in {"batch_get_bars", "batch_get_fundamentals", "batch_search_news"}:
             try:
                 results[tc.id] = run_with_timeout(
                     lambda tc=tc: tools.execute(tc.name, tc.arguments),
-                    _BATCH_TOOL_TIMEOUT_SECONDS, f"tool:{tc.name}",
+                    _BATCH_TOOL_TIMEOUT_SECONDS, f"tool:{tc.name}", is_cancelled=is_cancelled,
                 )
             except TimeoutError as exc:
                 results[tc.id] = json.dumps({"error": str(exc), "timed_out": True}, ensure_ascii=False)
@@ -213,6 +277,7 @@ def _execute_tool_calls(
                         results[tc.id] = json.dumps({**receipt, "verification": memory_verification}, ensure_ascii=False)
                 except (ValueError, TypeError):
                     pass
+        finish(tc, started, results[tc.id])
 
     for tc in tool_calls:
         if tc.id not in results:
@@ -290,6 +355,7 @@ class AgentLoop:
             skill_actor=self.skill_actor,
         )
         self._event_seq = 0
+        self._event_lock = threading.Lock()
         self._nudge = ReviewNudgeTracker()
 
     @classmethod
@@ -303,7 +369,9 @@ class AgentLoop:
         )
 
     def _emit(self, event: str, data: dict) -> None:
-        if self.on_event:
+        if not self.on_event:
+            return
+        with self._event_lock:
             self._event_seq += 1
             self.on_event(
                 TurnEvent(
@@ -426,24 +494,29 @@ class AgentLoop:
         report_task: str | None = None,
         fresh_context: bool = False,
     ) -> TurnResponse:
-        from contextlib import nullcontext
         from trade_compass_agent.llm.native_session import native_session_guard
-        from trade_compass_agent.llm.providers import llm_request_deadline
+        from trade_compass_agent.llm.providers import _request_cancelled, llm_request_deadline
 
         resolved_session = self.session_store.get_or_create(session_id)
-        guard = (native_session_guard(self.config.data_dir, resolved_session.session_id)
-                 if self.config.llm.provider == "codex" else nullcontext())
-        budget_guard = (llm_request_deadline(time.monotonic() + self.config.llm.agent_timeout,
-                                             is_cancelled=is_cancelled)
-                        if self.config.llm.provider == "codex" else nullcontext())
-        with guard, budget_guard, llm_usage_context(session_id=resolved_session.session_id):
+        health = TurnHealth(self.config.data_dir, turn_id=turn_id or uuid4().hex,
+                            session_id=resolved_session.session_id, provider=self.config.llm.provider,
+                            model=self.config.llm.model, idle=self.config.llm.timeout)
+        parent_cancelled = _request_cancelled.get()
+
+        def cancelled() -> bool:
+            return health.cancelled() or bool((is_cancelled and is_cancelled())
+                                              or (parent_cancelled and parent_cancelled()))
+
+        with native_session_guard(self.config.data_dir, resolved_session.session_id), health.observe(), \
+                llm_request_deadline(None, is_cancelled=cancelled), \
+                llm_usage_context(session_id=resolved_session.session_id):
             self._nudge.bind_session(self.config.data_dir, resolved_session.session_id)
             return self._run_turn(
                 message,
                 session_id=resolved_session.session_id,
                 attachments=attachments,
                 turn_id=turn_id,
-                is_cancelled=is_cancelled,
+                is_cancelled=cancelled,
                 report_task=report_task,
                 fresh_context=fresh_context,
             )
@@ -465,6 +538,7 @@ class AgentLoop:
             if is_cancelled and is_cancelled():
                 raise TurnInterruptedError(final_text)
 
+        health = current_turn_health()
         client = create_chat_client(self.config)
         self._nudge.reset_turn_flags()
         skills_cfg = load_agent_skills_config()
@@ -478,6 +552,7 @@ class AgentLoop:
                           if replay else build_trading_policy(autonomous_trading_enabled,
                                                              interactive=self.memory_actor == "agent"))
         session = self.session_store.get_or_create(session_id)
+        _recover_pending_order_receipts(self.config, self.session_store, session)
         frozen_system, tool_schemas = self.session_store.frozen_prompt_prefix(
             session.session_id,
             system=build_stable_system_prompt(),
@@ -613,6 +688,8 @@ class AgentLoop:
                                 "status",
                                 {"text": f"🗜️ 已压缩并保存 {summarized} 条历史消息"},
                             )
+                    except TimeoutError:
+                        raise
                     except Exception as _sum_err:
                         logger.error("Phase 2 summarization failed: %s", _sum_err)
                 elif _budget.is_emergency(_est_tokens):
@@ -801,6 +878,7 @@ class AgentLoop:
 
         def native_tool(tc) -> str:
             _check_cancelled()
+            tc = _bind_order_identity(tc)
             assistant = ChatMessage(role="assistant", tool_calls=[{
                 "id": tc.id, "type": "function",
                 "function": {"name": tc.name, "arguments": tc.arguments},
@@ -858,6 +936,8 @@ class AgentLoop:
                     else:
                         self.session_store.maybe_set_title_from_first_message(session, message)
             if native:
+                if health is not None:
+                    health.enter("model")
                 self._emit("status", {"text": "思考中…"})
                 completion = client.run_agent(
                     messages, tools=tool_schemas, execute_tool=native_tool,
@@ -874,6 +954,8 @@ class AgentLoop:
                 if _round:
                     compact_context(in_turn=True, request_tools=tool_schemas)
                     _check_cancelled()
+                if health is not None:
+                    health.enter("model")
                 self._emit("status", {"text": "思考中…"})
 
                 def _on_delta(chunk: str) -> None:
@@ -913,6 +995,7 @@ class AgentLoop:
                                if getattr(completion, "reasoning_content", "") else {}),
                         )
                 if effective_tool_calls and not is_last_round:
+                    effective_tool_calls = [_bind_order_identity(tc) for tc in effective_tool_calls]
                     assistant_tool_calls = [
                         {
                             "id": tc.id,
@@ -939,26 +1022,29 @@ class AgentLoop:
                         ),
                     )
                     final_text = ""
+                    if health is not None:
+                        health.enter("tools")
+                    def tool_started(tc):
+                        self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
+
+                    def tool_finished(tc, started, result):
+                        if health is not None:
+                            health.tool_result(tc.name, tc.arguments, result)
+                        self._emit("tool_end", build_tool_end_payload(tc.name, started, result))
+
                     results_by_id = _execute_tool_calls(
-                        completion.tool_calls,
+                        effective_tool_calls,
                         self._tools,
                         is_cancelled,
                         tool_calls_log,
                         self.report_date,
                         memory_report,
+                        on_start=tool_started,
+                        on_result=tool_finished,
                     )
-                    tool_batch_timed_out = False
-                    for tc in completion.tool_calls:
+                    for tc in effective_tool_calls:
                         result = results_by_id[tc.id]
-                        try:
-                            tool_batch_timed_out = tool_batch_timed_out or bool(
-                                json.loads(result).get("timed_out")
-                            )
-                        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
-                            pass
                         tool_calls_log.append((tc.name, result))
-                        self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
-                        self._emit("tool_end", build_tool_end_payload(tc.name, time.monotonic(), result))
                         tool_msg = ChatMessage(
                             role="tool",
                             content=result,
@@ -977,11 +1063,10 @@ class AgentLoop:
                             ),
                         )
                         record_tool_effects(tc.name, tc.arguments, result)
-                    if tool_batch_timed_out:
-                        self._emit("status", {"text": "部分数据源超时，基于已有结果整理结论…"})
-                        break
                     continue
 
+                if is_last_round and effective_tool_calls:
+                    incomplete_reason = "达到分析轮次上限，最后一轮请求的工具未执行。"
                 raw_final = (completion.content or "").strip()
                 final_text, _leftover = _parse_dsml_tool_calls(raw_final)
                 final_reasoning = getattr(completion, "reasoning_content", "") or ""
@@ -990,8 +1075,12 @@ class AgentLoop:
                 break
 
             agent_has_draft = bool(final_text)
-            if not final_text:
+            if not final_text and (native or api_rounds_used < max_rounds):
                 _check_cancelled()
+                if not native:
+                    api_rounds_used += 1
+                if health is not None:
+                    health.enter("summary")
                 self._emit("status", {"text": "整理已有工具结果…"})
                 force_prompt = ChatMessage(
                     role="user",
@@ -1043,7 +1132,9 @@ class AgentLoop:
 
             if not final_text:
                 final_text = TOOL_ROUND_LIMIT_MESSAGE
-                incomplete_reason = incomplete_reason or "已达到分析轮次上限，尚未生成完整答复。"
+                if not incomplete_reason:
+                    incomplete_reason = ("已达到分析轮次上限，尚未生成完整答复。"
+                                         if not native and api_rounds_used >= max_rounds else "尚未生成完整答复，已有记录已保留。")
 
             from trade_compass_agent.runtime.report_quality import assess_data_quality
             from trade_compass_agent.runtime.report_publication import publish_task_report
@@ -1055,59 +1146,56 @@ class AgentLoop:
 
             stock_review = getattr(self._tools, "short_stock_review", None)
             if stock_review is not None:
-                from trade_compass_agent.llm.providers import _remaining_request_time, llm_request_deadline
                 from trade_compass_agent.runtime.tools.short_stock_review import TOOL, short_stock_report_text
 
                 pending = stock_review.pending_symbols()
                 review_tools = [schema for schema in self._tools.schemas
                                 if schema.get("function", schema).get("name") == TOOL]
-                tool_calls_left = self.config.llm.native_max_tool_calls - len(tool_calls_log)
-                can_continue = tool_calls_left > 0 if native else api_rounds_used < max_rounds
+                can_continue = native or api_rounds_used < max_rounds
                 if pending and review_tools and agent_has_draft and not incomplete_reason and can_continue:
-                    remaining = _remaining_request_time()
-                    budget = min(150.0, remaining - 10.0) if remaining is not None else 150.0
-                    if budget > 0:
-                        feedback = ChatMessage(role="user", content=(
-                            f"本轮候选仍缺少已接受的判断：{'、'.join(pending)}。"
-                            "仅使用本轮已有的行情和晨间计划，逐只核对后调用候选评估记录工具提交。"
-                            "证据不足时如实记录，不能确认的判断保持待定。"
-                            "只能补交上述标的的判断，无需重写报告或提交订单。"
-                        ))
-                        submission_messages = [*messages, ChatMessage(role="assistant", content=final_text), feedback]
+                    feedback = ChatMessage(role="user", content=(
+                        f"本轮候选仍缺少已接受的判断：{'、'.join(pending)}。"
+                        "仅使用本轮已有的行情和晨间计划，逐只核对后调用候选评估记录工具提交。"
+                        "证据不足时如实记录，不能确认的判断保持待定。"
+                        "只能补交上述标的的判断，无需重写报告或提交订单。"
+                    ))
+                    submission_messages = [*messages, ChatMessage(role="assistant", content=final_text), feedback]
 
-                        def submit_candidate(tc):
-                            check_execution_active()
-                            try:
-                                arguments = json.loads(tc.arguments)
-                            except (TypeError, ValueError):
-                                arguments = None
-                            if (tc.name != TOOL or not isinstance(arguments, dict)
-                                    or arguments.get("symbol") not in stock_review.pending_symbols()):
-                                return json.dumps({"error": "只能补交本轮尚无判断的候选"}, ensure_ascii=False)
-                            return native_tool(tc)
-
+                    def submit_candidate(tc):
+                        check_execution_active()
                         try:
-                            with llm_request_deadline(time.monotonic() + budget):
-                                if native:
-                                    client.run_agent(
-                                        submission_messages, tools=review_tools, execute_tool=submit_candidate,
-                                        is_cancelled=is_cancelled, max_calls=min(len(pending), tool_calls_left),
-                                    )
-                                else:
-                                    completion = client.stream_complete(
-                                        submission_messages, tools=review_tools, is_cancelled=is_cancelled,
-                                    )
-                                    calls = completion.tool_calls
-                                    if not calls:
-                                        _, calls = _parse_dsml_tool_calls(completion.content or "")
-                                    for tc in calls:
-                                        submit_candidate(tc)
-                        except TurnInterruptedError:
-                            raise
-                        except (LLMExecutionCancelled, Exception) as exc:
-                            publication_active()
-                            logger.warning("Stock review submission ended (%s)", type(exc).__name__)
+                            arguments = json.loads(tc.arguments)
+                        except (TypeError, ValueError):
+                            arguments = None
+                        if (tc.name != TOOL or not isinstance(arguments, dict)
+                                or arguments.get("symbol") not in stock_review.pending_symbols()):
+                            return json.dumps({"error": "只能补交本轮尚无判断的候选"}, ensure_ascii=False)
+                        return native_tool(tc)
+
+                    try:
+                        if native:
+                            client.run_agent(
+                                submission_messages, tools=review_tools, execute_tool=submit_candidate,
+                                is_cancelled=is_cancelled, max_calls=len(pending),
+                            )
+                        else:
+                            api_rounds_used += 1
+                            completion = client.stream_complete(
+                                submission_messages, tools=review_tools, is_cancelled=is_cancelled,
+                            )
+                            calls = completion.tool_calls
+                            if not calls:
+                                _, calls = _parse_dsml_tool_calls(completion.content or "")
+                            for tc in calls:
+                                submit_candidate(tc)
+                    except TurnInterruptedError:
+                        raise
+                    except (LLMExecutionCancelled, Exception) as exc:
+                        publication_active()
+                        logger.warning("Stock review submission ended (%s)", type(exc).__name__)
                 final_text = short_stock_report_text(final_text)
+            if health is not None:
+                health.enter("publication")
             period_status, period_finding, period_draft = None, None, None
             if self.review_period is not None:
                 from trade_compass_agent.runtime.report_contract import Finding
@@ -1128,6 +1216,8 @@ class AgentLoop:
                 else:
                     final_text = (f"## 复盘账本 · {self.review_period.day}\n\n{base}\n\n"
                                   f"{period_finding.message} 本次保留已核对的账本结果。")
+            if health is not None:
+                health.enter("publication")
             publication = publish_task_report(
                 task=message if report_task is None else report_task,
                 draft=final_text, tool_results=[*self.initial_evidence, *tool_calls_log],
@@ -1229,6 +1319,11 @@ class AgentLoop:
                 verification=verification,
             )
             published_response = response
+            if health is not None:
+                health.activity(progress=True)
+                if not native and api_rounds_used >= max_rounds:
+                    health.record("round_limit", used=api_rounds_used, limit=max_rounds,
+                                  outcome="incomplete" if quality.degraded else "completed")
             if native_conversation:
                 # A fresh native execution saw only this turn. Do not label its
                 # cursor as covering older visible history: an interactive
@@ -1270,7 +1365,13 @@ class AgentLoop:
                 },
             )
             return response
-        except (TurnInterruptedError, LLMExecutionCancelled) as exc:
+        except (TurnInterruptedError, LLMExecutionCancelled, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) or (health is not None and health.stalled.is_set()):
+                summary = "任务等待超时，已有记录已保留。"
+                if published_response is None:
+                    self.session_store.append(session, SessionMessageRecord(
+                        role="assistant", content=summary, timestamp=datetime.now()))
+                raise AgentTurnError(summary, status_code=504) from exc
             if isinstance(exc, LLMExecutionCancelled) and not (is_cancelled and is_cancelled()):
                 if published_response is None:
                     self.session_store.append(session, SessionMessageRecord(

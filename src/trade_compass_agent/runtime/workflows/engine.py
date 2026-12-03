@@ -29,7 +29,7 @@ from trade_compass_agent.runtime.tools.policy import default_tool_policy
 from trade_compass_agent.runtime.tools.readers import run_reader_tool
 from trade_compass_agent.runtime.tools.registry import ToolRegistry
 from trade_compass_agent.runtime.types import TurnEvent
-from trade_compass_agent.llm.providers import LLMExecutionCancelled, llm_request_deadline
+from trade_compass_agent.llm.providers import LLMExecutionCancelled, check_execution_active, llm_request_deadline
 
 BUILTIN_WORKFLOW_DIR = PACKAGE_ROOT / "workflows"
 
@@ -63,7 +63,7 @@ class WorkflowManifest:
     output_schema: str
     risk_policy: dict[str, Any]
     persistence: dict[str, Any] = field(default_factory=dict)
-    timeout_seconds: int = 300
+    timeout_seconds: int | None = None
     retry_policy: dict[str, Any] = field(default_factory=dict)
     degradation_policy: dict[str, Any] = field(default_factory=dict)
     evaluation_hooks: tuple[str, ...] = ()
@@ -135,7 +135,6 @@ REQUIRED_V2_WORKFLOW_FIELDS = (
     "output_schema",
     "persistence",
     "risk_policy",
-    "timeout_seconds",
     "retry_policy",
     "degradation_policy",
     "evaluation_hooks",
@@ -180,7 +179,7 @@ def load_workflow_asset(path: Path) -> WorkflowManifest:
         output_schema=str(raw["output_schema"]),
         risk_policy=dict(raw.get("risk_policy") or {}),
         persistence=dict(raw.get("persistence") or {}),
-        timeout_seconds=int(raw.get("timeout_seconds") or 300),
+        timeout_seconds=_optional_positive_int(raw.get("timeout_seconds"), path, "timeout_seconds"),
         retry_policy=dict(raw.get("retry_policy") or {}),
         degradation_policy=dict(raw.get("degradation_policy") or {}),
         evaluation_hooks=tuple(str(item) for item in raw.get("evaluation_hooks") or ()),
@@ -227,8 +226,9 @@ def run_workflow_asset(
     artifact_paths: list[str] = []
     status = "completed"
     error = ""
+    deadline = time.monotonic() + manifest.timeout_seconds if manifest.timeout_seconds is not None else None
     try:
-        with llm_request_deadline(time.monotonic() + manifest.timeout_seconds, is_cancelled=context.is_cancelled):
+        with llm_request_deadline(deadline, is_cancelled=context.is_cancelled):
             _execute_steps_with_retry(
                 manifest,
                 inputs,
@@ -244,6 +244,7 @@ def run_workflow_asset(
                 depth=_depth,
                 visited=(*_visited, manifest.id),
             )
+            check_execution_active()
         if cancel_event is not None and cancel_event.is_set():
             raise TimeoutError(f"{manifest.id}: scheduler deadline reached")
         output = _with_metadata(manifest, inputs, _compose_workflow_output(manifest, inputs, outputs, warnings), context)
@@ -370,14 +371,15 @@ def _execute_steps_with_timeout(
     depth: int,
     visited: tuple[str, ...],
 ) -> None:
-    deadline = time.monotonic() + manifest.timeout_seconds
-
     def execute_steps() -> None:
-        with llm_request_deadline(deadline, is_cancelled=context.is_cancelled):
-            _execute_steps_once(
-                manifest, inputs, outputs, warnings, artifact_paths, stack, config, context,
-                data_dir=data_dir, persist=persist, trigger=trigger, depth=depth, visited=visited,
-            )
+        _execute_steps_once(
+            manifest, inputs, outputs, warnings, artifact_paths, stack, config, context,
+            data_dir=data_dir, persist=persist, trigger=trigger, depth=depth, visited=visited,
+        )
+
+    if manifest.timeout_seconds is None:
+        execute_steps()
+        return
 
     from trade_compass_agent.data.network import drain_timeout_workers, run_with_timeout
     message = f"{manifest.id}: workflow timed out after {manifest.timeout_seconds}s"
@@ -438,6 +440,7 @@ def _execute_steps_once(
             )
         if context.is_cancelled():
             return
+        check_execution_active()
         outputs[step.id] = result
         warnings.extend(result.warnings)
         if step.persist_artifact and persist:

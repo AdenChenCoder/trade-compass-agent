@@ -139,13 +139,11 @@ def test_scheduler_running_requires_live_thread(tmp_path: Path):
     assert scheduler.running is False
 
 
-def test_builtin_job_timeouts_cover_workflow_timeouts():
+def test_builtin_agent_jobs_have_no_elapsed_time_cutoff():
     registry = JobRegistry()
     registry.from_config(load_app_config())
 
-    assert registry.get("premarket").timeout_seconds >= 1200
-    assert registry.get("close").timeout_seconds >= 900
-    assert registry.get("eod_review").timeout_seconds >= 1200
+    assert all(job.timeout_seconds is None for job in registry.all())
 
 
 def test_tick_scheduler_can_skip_startup_reaper_for_transient_instances(tmp_path: Path):
@@ -174,7 +172,7 @@ def test_overlap_guard(tmp_path: Path):
     assert not store.is_job_running("premarket")
 
 
-def test_reap_stale_runs(tmp_path: Path):
+def test_reap_job_without_a_live_owner(tmp_path: Path):
     from datetime import datetime, timedelta
 
     store = SqliteRunStore(tmp_path / "test.db")
@@ -195,7 +193,7 @@ def test_reap_stale_runs(tmp_path: Path):
             (stale_started.isoformat(), step.id),
         )
 
-    reaped = store.reap_stale_runs({"premarket": 600}, grace_seconds=300)
+    reaped = store.reap_interrupted_runs()
     assert reaped == [run.id]
     assert not store.is_job_running("premarket")
     fetched = store.get_run(run.id)
@@ -205,13 +203,21 @@ def test_reap_stale_runs(tmp_path: Path):
     assert steps[0].status == "failed"
 
 
-def test_reap_stale_runs_keeps_recent(tmp_path: Path):
+def test_reaper_preserves_old_run_while_owner_is_alive(tmp_path: Path):
+    from datetime import timedelta
+
     store = SqliteRunStore(tmp_path / "test.db")
     run = store.create_run("morning_plan")
-    store.start_run(run)
-    reaped = store.reap_stale_runs({"morning_plan": 1800}, grace_seconds=300)
-    assert reaped == []
-    assert store.is_job_running("morning_plan")
+    with store.own_run(run) as owned:
+        assert owned
+        assert store.reap_interrupted_runs(now=run.started_at + timedelta(days=1)) == []
+        other = store.create_run(run.job_id)
+        with store.own_run(other) as obtained:
+            assert not obtained
+        assert store.is_job_running(run.job_id)
+    assert store.reap_interrupted_runs() == [run.id]
+    with store.own_run(other) as obtained:
+        assert obtained
 
 
 def test_reap_interrupted_runs_on_startup(tmp_path: Path):
@@ -227,7 +233,7 @@ def test_reap_interrupted_runs_on_startup(tmp_path: Path):
     fetched = store.get_run(run.id)
     assert fetched is not None
     assert fetched.status == "failed"
-    assert "process restarted" in (fetched.error or "")
+    assert "execution owner exited" in (fetched.error or "")
 
 
 def test_reap_orphan_step_runs_when_parent_is_terminal(tmp_path: Path):

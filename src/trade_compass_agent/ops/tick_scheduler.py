@@ -209,8 +209,7 @@ class TickScheduler:
             self._stop.wait(TICK_INTERVAL_SECONDS)
 
     def _reap_stale_runs(self) -> None:
-        timeouts = {job.id: job.timeout_seconds for job in self.registry.all()}
-        self.run_store.reap_stale_runs(timeouts)
+        self.run_store.reap_interrupted_runs()
         self.run_store.reap_orphan_step_runs()
 
     def _tick(self) -> None:

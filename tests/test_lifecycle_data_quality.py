@@ -58,7 +58,7 @@ def test_x_search_deadline_does_not_reuse_fast_quote_deadline(monkeypatch):
     from trade_compass_agent.runtime import loop
     from trade_compass_agent.llm.providers import ToolCall
     seen = {}
-    def run(fn, timeout, description):
+    def run(fn, timeout, description, *, is_cancelled=None):
         seen[description] = timeout
         return fn()
     monkeypatch.setattr(loop, "run_with_timeout", run)
