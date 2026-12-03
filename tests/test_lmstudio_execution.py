@@ -68,29 +68,43 @@ def test_scheduled_report_planner_only_proposes_approved_reads(plan, expected):
 
 @pytest.mark.parametrize("journal", [False, True])
 def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, monkeypatch, journal):
-    from trade_compass_agent.llm.providers import ChatCompletion, _maintenance_mode
+    from trade_compass_agent.config import AgentConfig
+    from trade_compass_agent.llm.providers import ChatCompletion, ToolCall, _maintenance_mode
     from trade_compass_agent.ops.agent_session import ScheduledAgentSession
     from trade_compass_agent.runtime import loop
     from trade_compass_agent.runtime.session import SessionStore
     from trade_compass_agent.runtime.tools.registry import ToolRegistry
 
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
-                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
+                       agent=AgentConfig(max_tool_rounds=2, llm_session_titles=False))
     calls = []
     receipt = json.dumps({"symbol": "002415", "bars": [{"timestamp": "2026-11-26", "close": 10}]})
+    fundamentals = json.dumps({"symbol": "002415", "has_real_fundamentals": True})
     tool = "analyze_portfolio" if journal else "get_bars"
 
     def complete(messages, **kwargs):
         calls.append(_maintenance_mode.get())
+        if journal and _maintenance_mode.get():
+            assert not kwargs.get("tools")
+            return ChatCompletion(content='{"review":true,"lessons":true}')
         if not journal and len(calls) == 1:
             assert not kwargs.get("tools")
             return ChatCompletion(content='{"call":{"name":"get_bars","arguments_json":"{\\"symbol\\":\\"002415\\"}"}}')
+        if not journal and len(calls) == 2:
+            assert messages[-1].name == "get_bars" and messages[-1].content == receipt
+            return ChatCompletion(content=None, tool_calls=[ToolCall("fundamentals", "get_fundamentals", '{"symbol":"002415"}')])
+        if not journal:
+            assert messages[-1].name == "get_fundamentals" and messages[-1].content == fundamentals
+            return ChatCompletion(content="行情已查询。")
         assert messages[-1].role == "tool" and messages[-1].content == receipt
-        return ChatCompletion(content=("## 持仓与复盘\n行情已查询。\n\n## 教训与待核实\n区分历史和当前数据。"
-                                       if journal else "行情已查询。"),
+        return ChatCompletion(content="## 持仓与复盘\n行情已查询。\n\n## 教训与待核实\n区分历史和当前数据。",
                               reasoning_content="private final reasoning")
 
     def execute(_, name, args):
+        if not journal and name == "get_fundamentals":
+            assert json.loads(args) == {"symbol": "002415"}
+            return fundamentals
         assert name == tool and json.loads(args) == ({} if journal else {"symbol": "002415"})
         return receipt
 
@@ -102,11 +116,12 @@ def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, 
     monkeypatch.setattr(ToolRegistry, "execute", execute)
     step = ScheduledAgentSession(config, job_id="postmarket" if journal else "prompt-test",
                                  step_id="agent_daily_journal-test" if journal else None,
-                                 tool_whitelist={tool}, initial_evidence=[("task_run_ledger", "{}")])
+                                 tool_whitelist={tool} if journal else {tool, "get_fundamentals"},
+                                 initial_evidence=[("task_run_ledger", "{}")])
     assert "行情已查询" in step.run("查询002415的收盘价")
     history = SessionStore(config.data_dir / "agent_sessions").load(step.session_id)
-    assert [row.content for row in history.messages if row.role == "tool"] == [receipt]
-    assert calls == ([False] if journal else [True, False])
+    assert [row.content for row in history.messages if row.role == "tool"] == ([receipt] if journal else [receipt, fundamentals])
+    assert calls == ([False, True] if journal else [True, False, False])
 
 
 @pytest.mark.parametrize("model", ["qwen3.5-35b-a3b", "qwen3.6-35b-a3b", "qwen3.8-27b"])

@@ -115,7 +115,7 @@ def seed_journal_sell_receipt(data_dir, day):
 
 @pytest.mark.parametrize("with_records", [False, True])
 @pytest.mark.parametrize("unsupported_overview", [None, "今日零对话、零成交，账户维持原持仓，无任何操作。",
-                                                   "各账户全天均未采取任何交易或风控行动。"])
+                                                   "各账户全天均未采取任何交易或风控行动。", "invalid-review"])
 def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, with_records, unsupported_overview):
     from trade_compass_agent.config import LLMConfig
     from trade_compass_agent.llm.providers import ChatCompletion
@@ -141,10 +141,20 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     ]})
     draft = ("## 持仓与复盘\n000001 原仓已平仓，随后建立新仓。完成一条反思。\n\n"
              "## 教训与待核实\n不能用零成交推断未发生委托，仍需核对回执。")
-    if unsupported_overview:
-        draft += f"\n\n## 结论\n{unsupported_overview}"
+    invalid_review = unsupported_overview == "invalid-review"
+    if unsupported_overview and not invalid_review:
+        draft = draft.replace("完成一条反思。", f"完成一条反思。{unsupported_overview}")
 
-    def complete(messages, **_):
+    def complete(messages, **kwargs):
+        if messages[-1].name is None and messages[0].content.startswith("只核对盘后日记"):
+            assert kwargs["tools"] is None
+            payload = json.loads(messages[-1].content)
+            assert payload["date"] == day.isoformat() and payload["day_trade_count"] == 0
+            assert all(bool(entries) is with_records for entries in payload["action_records"].values())
+            assert payload["sections"]["lessons"] == "不能用零成交推断未发生委托，仍需核对回执。"
+            if invalid_review:
+                return ChatCompletion(content='{"review":true}')
+            return ChatCompletion(content=json.dumps({"review": not unsupported_overview, "lessons": True}))
         assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
         prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
         assert "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成" in prompt
@@ -163,8 +173,12 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     output = asyncio.run(ops.agent_daily_journal(ctx))
     body = output.data["analysis"]
     assert "本地账本记录当日无成交" in body
-    if unsupported_overview:
-        assert unsupported_overview not in body and "持仓与复盘正文未完成" in body
+    if invalid_review:
+        assert "日记正文的当日操作核对未完成" in body
+        assert output.data["degraded"] is True
+    elif unsupported_overview:
+        assert unsupported_overview not in body and "含有无法从记录核实的当日活动结论" in body
+        assert "不能用零成交推断未发生委托" in body
         assert output.data["degraded"] is True
     else:
         assert "原仓已平仓，随后建立新仓" in body and "完成一条反思" in body
@@ -183,25 +197,28 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     artifact = json.loads((config.data_dir / "report_artifacts" / f"{verification['artifact_id']}.json").read_text())
     assert artifact["published_text"] == body
     assert artifact["composition_input"]["draft"] == draft
+    assert artifact["journal_activity_review"] == (None if invalid_review else {"review": not unsupported_overview, "lessons": True})
     assert (verification["report"] == "partial") is bool(unsupported_overview)
     records = next(row for row in artifact["receipts"] if row["tool"] == "journal_action_records")
     actions = json.loads(records["result"])
     assert all(bool(entries) is with_records for entries in actions.values())
 
 
-@pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt"])
+@pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt", "recovered"])
 def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkeypatch, ledger):
-    from trade_compass_agent.config import LLMConfig
-    from trade_compass_agent.llm.providers import ChatCompletion
+    from dataclasses import replace
+    from trade_compass_agent.config import AgentConfig, LLMConfig
+    from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
     from trade_compass_agent.runtime import loop
     from trade_compass_agent.runtime.tools import portfolio as tools
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.domain import AccountKind, PaperTrade
 
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
-                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
+                       agent=AgentConfig(max_tool_rounds=2, llm_session_titles=False))
     path = config.data_dir / "paper_trades.jsonl"
-    if ledger in {"valid", "filled"}:
+    if ledger in {"valid", "filled", "recovered"}:
         storage = JsonPaperPortfolio(path)
         storage.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side="buy",
                                   quantity=100, price=10, reason="fixture", trade_id="old-a",
@@ -213,29 +230,50 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     def network(*_args, **_kwargs):
         pytest.fail("Journal ledger prefetch touched external quotes or fund flow")
 
+    refreshes, learned, background = [], [], []
+
+    def quotes(portfolio, provider):
+        refreshes.append(True)
+        return [replace(p, last_price=10.25, price_is_fresh=True, price_source="market_quote")
+                for p in portfolio.positions()]
+
     def complete(messages, **_):
+        if messages[0].content.startswith("只核对盘后日记"):
+            return ChatCompletion(content='{"review":true,"lessons":true}')
         assert messages[-1].name == "analyze_portfolio"
         receipt = json.loads(messages[-1].content)
-        if ledger in {"valid", "filled"}:
+        if ledger == "recovered" and "ledger_date" not in receipt:
+            assert refreshes == [True] and receipt["positions"][0]["price_is_fresh"] is True
+            assert receipt["positions"][0]["last_price"] == 10.25
+            return ChatCompletion(content="## 持仓与复盘\n持仓估值已核实。\n\n## 教训与待核实\n按恢复行情核对持仓。")
+        if ledger in {"valid", "filled", "recovered"}:
             assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == (ledger == "filled")
             assert receipt["recent_trades"][0]["trade_id"] == "old-a"
             assert receipt["positions"][0]["price_is_fresh"] is False
+            assert not refreshes
+            if ledger == "recovered":
+                return ChatCompletion(content=None, tool_calls=[ToolCall("refresh", "analyze_portfolio", "{}")])
         else:
             assert receipt["error"] and "day_trade_count" not in receipt
         return ChatCompletion(content="## 持仓与复盘\n持仓按账本核对。\n\n## 教训与待核实\n估值等待有效行情。")
 
     monkeypatch.setattr(tools, "_fetch_exit_review_market_context", network)
-    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", network)
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", quotes if ledger == "recovered" else network)
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
         name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
     ))
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
-    monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *args, **kwargs: None)
+    monkeypatch.setattr(loop, "curate_turn_insight", lambda **kwargs: learned.append(kwargs["response"].summary))
+    monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *args, **kwargs: background.append(True))
     output = asyncio.run(ops.agent_daily_journal(StepContext(
         config=config, date=date(2026, 11, 24), step_timeout_seconds=240, run_id="offline-ledger",
     )))
-    expected = {"valid": "当日无成交", "filled": "当日成交 1 笔"}
+    expected = {"valid": "当日无成交", "filled": "当日成交 1 笔", "recovered": "当日无成交"}
     assert expected.get(ledger, "当日成交未核实") in output.data["analysis"]
+    assert bool(learned) is bool(background) is (ledger == "recovered")
+    if ledger == "recovered":
+        assert output.data["degraded"] is False and "持仓估值已核实" in output.data["analysis"]
+        assert "持仓价格未更新" not in output.data["analysis"]
 
 
 @pytest.mark.parametrize("read_other_source", [True, False])
@@ -248,7 +286,7 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
 
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
-                       agent=AgentConfig(max_tool_rounds=3, llm_session_titles=False))
+                       agent=AgentConfig(max_tool_rounds=2, llm_session_titles=False))
     reads = []
 
     def execute(calls, *_args):
@@ -258,6 +296,8 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
                           else '{"execution_trades":[{"trade_id":"read-1"}]}')}
 
     def complete(messages, **_):
+        if messages[0].content.startswith("只核对盘后日记"):
+            return ChatCompletion(content='{"review":true,"lessons":true}')
         last = messages[-1]
         if last.role == "tool" and last.name == "analyze_portfolio":
             if read_other_source:

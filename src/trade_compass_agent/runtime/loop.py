@@ -840,15 +840,71 @@ class AgentLoop:
         validate_durable_memory._accepts_scope = True  # type: ignore[attr-defined]
         memory_report = validate_durable_memory if self.memory_actor == "scheduler" else None
 
-        def execute_turn_tools(calls):
+        def execute_turn_tools(calls, *, ledger_only=False):
             ledger_scope = nullcontext()
-            if self.prefetch_journal_portfolio and any(call.name == "analyze_portfolio" for call in calls):
+            if ledger_only:
                 from trade_compass_agent.runtime.tools.portfolio import journal_ledger_read
 
                 as_of = date.fromisoformat(self.report_date) if self.report_date else date.today()
                 ledger_scope = journal_ledger_read(as_of)
             with ledger_scope:
                 return _execute_tool_calls(calls, self._tools, is_cancelled, tool_calls_log, self.report_date, memory_report)
+
+        def accept_tool_calls(completion, *, ledger_only=False):
+            calls = completion.tool_calls
+            assistant_tool_calls = [
+                {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments}}
+                for tc in calls
+            ]
+            reasoning = getattr(completion, "reasoning_content", "") or ""
+            messages.append(ChatMessage(
+                role="assistant", content=completion.content or "", tool_calls=assistant_tool_calls,
+                reasoning_content=reasoning,
+            ))
+            self.session_store.append(session, SessionMessageRecord(
+                role="assistant", content=completion.content or "", timestamp=datetime.now(),
+                tool_calls=assistant_tool_calls, reasoning_content=reasoning,
+            ))
+            results_by_id = execute_turn_tools(calls, ledger_only=ledger_only)
+            _check_cancelled()
+            tool_batch_timed_out = False
+            for tc in calls:
+                result = results_by_id[tc.id]
+                try:
+                    tool_batch_timed_out |= bool(json.loads(result).get("timed_out"))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+                tool_calls_log.append((tc.name, result))
+                started = time.monotonic()
+                self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
+                self._emit("tool_end", build_tool_end_payload(tc.name, started, result))
+                messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
+                self.session_store.append(session, SessionMessageRecord(
+                    role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name,
+                ))
+                record_tool_effects(tc.name, tc.arguments, result)
+            return tool_batch_timed_out
+
+        def prefetch_report():
+            if attachments:
+                return False
+            existing_reads = {name for name, _ in self.initial_evidence}
+            if (self.prefetch_journal_portfolio and "analyze_portfolio" not in existing_reads
+                    and any(schema.get("function", {}).get("name") == "analyze_portfolio"
+                            for schema in self._tools.schemas)):
+                receipt = ChatCompletion(content=None, tool_calls=[
+                    ToolCall(id=uuid4().hex, name="analyze_portfolio", arguments="{}"),
+                ])
+                accept_tool_calls(receipt, ledger_only=True)
+                return True
+            if (not native and self.plan_scheduled_report_reads and max_rounds > 1
+                    and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))):
+                plan = _plan_report_read(client, report_task or message, self._tools.schemas, is_cancelled,
+                                         existing_reads=existing_reads)
+                if plan is not None:
+                    accept_tool_calls(plan)
+                    return True
+            return False
 
         def native_tool_result(tc, result):
             self._emit("tool_end", build_tool_end_payload(tc.name, native_tool_started.pop(tc.id), result))
@@ -915,6 +971,10 @@ class AgentLoop:
                         self.session_store.set_title(session, suggest_session_title(message, self.config))
                     else:
                         self.session_store.maybe_set_title_from_first_message(session, message)
+            prefetched = prefetch_report()
+            if prefetched:
+                compact_context(in_turn=True, request_tools=tool_schemas)
+                _check_cancelled()
             if native:
                 self._emit("status", {"text": "思考中…"})
                 completion = client.run_agent(
@@ -940,33 +1000,13 @@ class AgentLoop:
                         self._emit("delta", {"text": chunk})
 
                 try:
-                    completion = None
-                    journal_prefetch = False
-                    if (_round == 0 and not is_last_round and not attachments
-                            and (self.prefetch_journal_portfolio or self.plan_scheduled_report_reads)
-                            and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))):
-                        existing_reads = {name for name, _ in self.initial_evidence}
-                        if (self.prefetch_journal_portfolio and "analyze_portfolio" not in existing_reads
-                                and any(schema.get("function", {}).get("name") == "analyze_portfolio"
-                                        for schema in self._tools.schemas)):
-                            journal_prefetch = True
-                            completion = ChatCompletion(content=None, tool_calls=[
-                                ToolCall(id=uuid4().hex, name="analyze_portfolio", arguments="{}"),
-                            ])
-                        elif self.plan_scheduled_report_reads:
-                            completion = _plan_report_read(
-                                client, report_task or message, self._tools.schemas, is_cancelled,
-                                existing_reads=existing_reads,
-                            )
-                    if completion is None:
-                        _check_cancelled()
-                        with llm_tool_choice("none" if is_last_round else None):
-                            completion = client.stream_complete(
-                                messages,
-                                tools=tool_schemas,
-                                on_delta=_on_delta,
-                                is_cancelled=is_cancelled,
-                            )
+                    with llm_tool_choice("none" if is_last_round else None):
+                        completion = client.stream_complete(
+                            messages,
+                            tools=tool_schemas,
+                            on_delta=_on_delta,
+                            is_cancelled=is_cancelled,
+                        )
                 except LLMIncompleteResponseError:
                     final_text = ""
                     break
@@ -990,64 +1030,8 @@ class AgentLoop:
                                if getattr(completion, "reasoning_content", "") else {}),
                         )
                 if effective_tool_calls and not is_last_round:
-                    assistant_tool_calls = [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {"name": tc.name, "arguments": tc.arguments},
-                        }
-                        for tc in effective_tool_calls
-                    ]
-                    assistant_tc_msg = ChatMessage(
-                        role="assistant",
-                        content=completion.content or "",
-                        tool_calls=assistant_tool_calls,
-                        reasoning_content=getattr(completion, "reasoning_content", ""),
-                    )
-                    messages.append(assistant_tc_msg)
-                    self.session_store.append(
-                        session,
-                        SessionMessageRecord(
-                            role="assistant",
-                            content=completion.content or "",
-                            timestamp=datetime.now(),
-                            tool_calls=assistant_tool_calls,
-                            reasoning_content=getattr(completion, "reasoning_content", "") or "",
-                        ),
-                    )
                     final_text = ""
-                    results_by_id = execute_turn_tools(completion.tool_calls)
-                    tool_batch_timed_out = False
-                    for tc in completion.tool_calls:
-                        result = results_by_id[tc.id]
-                        try:
-                            tool_batch_timed_out = tool_batch_timed_out or bool(
-                                json.loads(result).get("timed_out")
-                            )
-                        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
-                            pass
-                        tool_calls_log.append((tc.name, result))
-                        self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
-                        self._emit("tool_end", build_tool_end_payload(tc.name, time.monotonic(), result))
-                        tool_msg = ChatMessage(
-                            role="tool",
-                            content=result,
-                            tool_call_id=tc.id,
-                            name=tc.name,
-                        )
-                        messages.append(tool_msg)
-                        self.session_store.append(
-                            session,
-                            SessionMessageRecord(
-                                role="tool",
-                                content=result,
-                                timestamp=datetime.now(),
-                                tool_call_id=tc.id,
-                                name=tc.name,
-                            ),
-                        )
-                        record_tool_effects(tc.name, tc.arguments, result)
-                    if tool_batch_timed_out and not journal_prefetch:
+                    if accept_tool_calls(completion):
                         self._emit("status", {"text": "部分数据源超时，基于已有结果整理结论…"})
                         break
                     continue
@@ -1145,11 +1129,28 @@ class AgentLoop:
                 final_text = short_stock_report_text(final_text)
             journal_draft = None
             journal_findings = []
+            journal_review = None
             if self.prefetch_journal_portfolio and self.report_date:
-                from trade_compass_agent.ops.journal_actions import render_journal_body
+                from trade_compass_agent.ops.journal_actions import JOURNAL_ACTIVITY_REVIEW_SCHEMA, render_journal_body
+
+                def journal_review_call(system, user):
+                    try:
+                        with llm_request_deadline(time.monotonic() + 20), llm_maintenance_mode(
+                            max_tokens=128, response_schema=JOURNAL_ACTIVITY_REVIEW_SCHEMA,
+                        ):
+                            return read_only_report_call(system, user)
+                    except TurnInterruptedError:
+                        raise
+                    except (AgentTurnError, LLMExecutionCancelled, OSError, TimeoutError):
+                        publication_active()
+                        return ""
 
                 journal_draft = final_text
-                final_text, journal_findings = render_journal_body(journal_draft, tool_calls_log, self.report_date)
+                action_records = next((raw for name, raw in self.initial_evidence if name == "journal_action_records"), "{}")
+                final_text, journal_findings, journal_review = render_journal_body(
+                    journal_draft, tool_calls_log, self.report_date, actions=json.loads(action_records),
+                    review_call=journal_review_call,
+                )
             publication = publish_task_report(
                 task=message if report_task is None else report_task,
                 draft=final_text, tool_results=[*self.initial_evidence, *tool_calls_log],
@@ -1161,6 +1162,7 @@ class AgentLoop:
             )
             if journal_draft is not None:
                 publication.artifact["composition_input"]["draft"] = journal_draft
+                publication.artifact["journal_activity_review"] = journal_review
             final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)
             verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
@@ -1256,7 +1258,6 @@ class AgentLoop:
                     session.messages[context_start:] if fresh_context
                     else self.session_store.load_context(session)))
             if not quality.degraded:
-                from trade_compass_agent.llm.providers import llm_request_deadline
                 try:
                     with llm_request_deadline(time.monotonic() + self.config.llm.timeout,
                                               is_cancelled=is_cancelled):

@@ -1466,6 +1466,7 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
         + "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成。"
         "你的部分只写持仓、历史成交和反思，不写全日活动概览。零成交不能据此判断没有操作、正常观望或检查正常。"
         "区分历史原仓平仓与后续新仓，不用当前持仓改写已保存的反思。账本估值未核实时不要写成当前行情。"
+        "首次 analyze_portfolio 只核对账本。有持仓且价格未更新时，可再次调用 analyze_portfolio 核对当前估值。"
         "金额注明所属账户或合计；运行记录或决策轨迹不足时，保留判断。\n\n"
         + JOURNAL_WRITER_FORMAT
     )
