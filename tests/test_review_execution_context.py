@@ -894,7 +894,8 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
         receipt = tool_analyze_portfolio(MarketStack.from_config(config))
     claims = [
         {"section": "review", "quote": old, "symbol": "000002" if mode == "wrong_identity_extraction" else "000001", "action": "close",
-         "date": close_day, "price": sell_price, "account": "etf_rotation" if mode == "wrong_account" else "short_stock"},
+         "date": close_day, "price": sell_price, "quantity": 0,
+         "account": "etf_rotation" if mode == "wrong_account" else "short_stock"},
         {"section": "review", "quote": new, "symbol": "000001", "action": "reentry",
          "date": "2026-11-23", "price": 20},
     ]

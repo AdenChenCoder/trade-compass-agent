@@ -130,7 +130,7 @@ _TRADE_CLAIM = {
         "section": {"type": "string", "enum": list(_REVIEW_SECTIONS)}, "quote": _QUOTE_SCHEMA,
         "symbol": {"type": "string"}, "action": {"type": "string", "enum": ["buy", "sell", "close", "reentry"]},
         "account": _ACCOUNT_SCHEMA, "date": {"type": "string"},
-        "price": {"type": "number"}, "quantity": {"type": "integer"}, "trade_id": {"type": "string"},
+        "price": {"type": "number"}, "quantity": {"type": "integer", "minimum": 0},
     },
 }
 _TRADE_ACTION = re.compile(r"买入(?!价)|卖出(?!价)|平(?:掉原)?仓|清仓|(?:开|建)(?:新)?仓|成交价")
@@ -170,7 +170,7 @@ _NUMBER_REVIEW = (
     "trade_facts 逐笔摘录有明确日期、成交价、成交股数、账户或成交编号的买卖断言，包括历史成交。"
     "字段 section、quote（包含成交措辞和日期/价格的连续原文片段）、symbol、action 必填。不得用省略号拼接引文。"
     "action 为 buy 买入、sell 卖出、close 原仓清仓、reentry 平仓后重新建仓。"
-    "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。只有原文明确标为 trade_id 的标识才提取，证券代码不是成交编号。"
+    "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。不要提取成交编号。"
     "一句有两笔成交就分别摘录两次。原仓平仓与新仓成交的价格与日期分别绑定到相应原文。"
     "当前估值、持仓股数、持仓成本、意向和反思核验日不是成交事实。"
     + _ACCOUNT_INSTRUCTION +
@@ -653,15 +653,22 @@ def _trade_fact_findings(rows: object, parts: dict[str, str], facts: list[dict],
                 or not _is_quote(row["quote"], parts[row["section"]])
                 or not isinstance(row["symbol"], str) or row["action"] not in ("buy", "sell", "close", "reentry")
                 or any(row.get(key) is not None and not isinstance(row[key], str)
-                       for key in ("account", "date", "trade_id"))
+                       for key in ("account", "date"))
                 or ("price" in row and (type(row["price"]) not in (float, int)
                                         or not math.isfinite(row["price"]) or row["price"] <= 0))
-                or ("quantity" in row and (type(row["quantity"]) is not int or row["quantity"] <= 0))):
+                or ("quantity" in row and (type(row["quantity"]) is not int or row["quantity"] < 0))):
             return None
         section = row["section"]
         claimed_day = _trade_claim_date(row["date"], day) if row.get("date") else None
         action = row["action"]
-        fields = {key: row[key] for key in ("price", "quantity") if row.get(key) is not None}
+        fields = {"price": row["price"]} if "price" in row else {}
+        visible_quantities = {int(value) for value in re.findall(r"(?<![0-9.])([0-9]+)\s*股", row["quote"])}
+        if visible_quantities:
+            quantity = row.get("quantity")
+            if quantity not in visible_quantities:
+                issues.setdefault(section, row["quote"])
+                continue
+            fields["quantity"] = quantity
         if match := re.search(r"(?i)\btrade_id[：:= ]+([A-Za-z0-9_-]+)", row["quote"]):
             fields["trade_id"] = match[1]
         matches = [
