@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from trade_compass_agent.config import AppConfig
 
 if TYPE_CHECKING:
+    from trade_compass_agent.runtime.review_period import ReviewPeriod, ReviewReplay
     from trade_compass_agent.runtime.tools.short_stock_review import ShortStockReview
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,8 @@ class StepContext:
     report_findings: list[dict] = field(default_factory=list)
     short_stock_review: ShortStockReview | None = None
     report_appendix: str = ""
+    review_period: ReviewPeriod | None = None
+    review_replay: ReviewReplay | None = None
 
 
 # ---------------------------------------------------------------------------

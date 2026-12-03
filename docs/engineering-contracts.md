@@ -41,6 +41,20 @@ quality: usefulness, faithfulness, scope, conditions and uncertainty. It does no
 invoke the legacy report fact/date/participant matrix. Failed quality review or
 learning storage must not retract a delivered answer or alter source history.
 
+- The two scheduled trading reviews render performance from the complete dated
+  simulation ledger. The day review covers its trading day. The weekly review
+  covers seven local calendar days and compares the preceding seven-day period.
+  Count executions by fill time and after-fee FIFO settlements by closing time.
+  Keep older entry lots for in-period exits and open cost basis. Empty activity
+  and unavailable evidence stay distinct. The review-specific scope check does
+  not certify the rest of the analysis or apply to other scheduled jobs. A scope
+  conflict preserves the known ledger results and the original draft in evidence.
+  A saved review correction reruns its primary report operation with the original
+  period, ledger cutoff and saved supporting receipts. The replay uses the
+  regular review prompt and the original report outline. It does not execute
+  tools, trading, learning or delivery. Linking a complete rerun preserves the
+  original run and archives an explicitly superseded correction.
+
 - Reading acceptance permits minor awkward wording, redundancy or ellipsis when
   the surrounding body makes the business meaning unambiguous. Polished prose
   is not a completion gate. Preserve factual identity, dates, values, units,

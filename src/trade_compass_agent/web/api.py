@@ -1457,6 +1457,9 @@ def get_run_detail(run_id: str):
     payload["deliveries"] = DeliveryStore(config.data_dir / "scheduler.db").for_run(run_id)
     analysis = _analysis_from_steps()
     if analysis:
+        if run.job_id in {"eod_review", "weekly"}:
+            from trade_compass_agent.ops.review_correction import with_review_correction
+            analysis = with_review_correction(config.data_dir, run.id, analysis)
         payload["analysis"] = analysis
     if run.job_id.startswith("custom:"):
         from trade_compass_agent.ops.prompt_jobs import PromptJobStore

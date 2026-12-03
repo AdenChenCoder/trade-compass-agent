@@ -137,5 +137,6 @@ def test_review_steps_expose_fact_reads_without_trading_or_memory_mutations(tmp_
     monkeypatch.setattr(ops, "run_agent_step", run)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     asyncio.run(operation(StepContext(config=config, date=date(2026, 10, 21))))
-    assert {"analyze_portfolio", "search_decisions", "get_bars"} <= seen[0]
+    assert "get_bars" in seen[0]
+    assert {"analyze_portfolio", "search_decisions", "get_risk_status"} <= seen[0]
     assert not seen[0] & {"place_paper_trade", "batch_paper_trades", "write_memory", "memory_write", "emit_signal"}

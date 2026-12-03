@@ -1155,24 +1155,37 @@ async def agent_eod_reflection(ctx: StepContext) -> StepOutput:
     artifacts = ctx.upstream.get("research_artifacts", StepOutput.empty())
 
     from trade_compass_agent.ops.run_content import read_short_stock_reviews
+    from trade_compass_agent.runtime.review_period import TOOL, ReviewPeriod
     from trade_compass_agent.runtime.tools.short_stock_review import daily_stock_review_text
 
-    candidate_reviews = read_short_stock_reviews(ctx.config.data_dir, ctx.date)
+    replay = ctx.review_replay
+    candidate_reviews = replay.candidates if replay else read_short_stock_reviews(ctx.config.data_dir, ctx.date)
     ctx.report_appendix = daily_stock_review_text(candidate_reviews)
+    period = replay.period if replay else ReviewPeriod.read(ctx.config, ctx.date)
+    ctx.review_period = period
+    ctx.report_evidence.append((TOOL, json.dumps(period.evidence, ensure_ascii=False)))
+    today = datetime.now(ZoneInfo(ctx.config.scheduler.timezone)).date()
+    valuation = pnl.data if replay or ctx.date == today else {"status": "未取得报告当日持仓估值"}
     prompt = (
         f"今日盘后反思 {ctx.date.isoformat()}。对比信号预测与实际表现：\n\n"
         f"{_reflection_section(ctx)}"
+        f"{period.prompt()}"
         f"{_review_execution_section(ctx, days=1)}"
         "短线候选覆盖由当日逐轮记录汇总。没有对应报价和后续走势证据时，"
         "零成交、观望或缺少判断都不能证明避开亏损，也不能据此推导板块退潮。\n\n"
-        f"## 今日 P&L\n{json.dumps(pnl.data, ensure_ascii=False, indent=2)}\n\n"
-        f"## 信号追踪\n活跃信号 {signals.data.get('active_count', 0)} 条，已更新 {signals.data.get('updated', 0)} 条\n\n"
+        f"## 今日 P&L\n{json.dumps(valuation, ensure_ascii=False, indent=2)}\n\n"
+        f"## 信号追踪\n活跃信号 {signals.data.get('active_count', '未知')} 条，"
+        f"已更新 {signals.data.get('updated', '未知')} 条\n\n"
         f"## 研究资产追踪\n{json.dumps(artifacts.data, ensure_ascii=False, indent=2)}\n\n"
-        "先用 analyze_portfolio 或 search_decisions 核对带时间的实际成交流水；历史买入日期不能改写为今日。"
         "请分析：1) 哪些决策做对了？为什么？ 2) 哪些决策有问题？如何改进？ 3) 需要调整的交易规则？"
+        "根据证据总结今日持仓状态和核心教训。\n\n"
+        "以期内账本统计当日成交及扣费后已实现损益。归因限于当日的执行、计划、信号或持仓管理，"
+        "历史建仓可为当日卖出或期末持仓提供背景，已经结束的往期交易不列为当日案例。"
+        "跨日价格比较注明日期，零成交日仍照常分析当日有记录的观察与执行。"
     )
-    output = await run_agent_step(ctx, prompt, "eod_review", step_id=f"agent_eod_reflection-{ctx.run_id or uuid4().hex}",
-                                  tool_whitelist=_REVIEW_TOOL_WHITELIST)
+    output = await run_agent_step(ctx, prompt + (replay.writer_context() if replay else ""), "eod_review",
+                                  step_id=f"agent_eod_reflection-{ctx.run_id or uuid4().hex}",
+                                  tool_whitelist=set() if replay else _REVIEW_TOOL_WHITELIST)
     output.data["short_stock_daily_review"] = candidate_reviews
     return output
 
@@ -1420,7 +1433,8 @@ def _review_execution_context(ctx: StepContext, *, days: int) -> dict:
 
 
 def _review_execution_section(ctx: StepContext, *, days: int) -> str:
-    ledger = json.dumps(_review_execution_context(ctx, days=days), ensure_ascii=False)
+    source = ctx.review_replay.execution if ctx.review_replay else _review_execution_context(ctx, days=days)
+    ledger = json.dumps(source, ensure_ascii=False)
     ctx.report_evidence.append(("task_run_ledger", ledger))
     return ("## 任务执行记录\n" + ledger + "\n"
             "任务总数及状态计数以 total_runs、status_counts、by_job 为准；recent_runs 仅是截取的最近明细，不是全部运行。"
@@ -1477,8 +1491,13 @@ async def write_weekly_summary(ctx: StepContext) -> StepOutput:
     settings = settings_from_config(ctx.config)
     vault = MemoryVault(settings.memory_dir)
     audit = JsonAuditLog(ctx.config.data_dir / "audit.jsonl")
+    zone = ZoneInfo(ctx.config.scheduler.timezone)
 
-    week_turns = [e for e in audit.events if e.event_type == "agent_turn" and (ctx.date - e.timestamp.date()).days < 7]
+    def report_day(stamp: datetime):
+        return (stamp.astimezone(zone) if stamp.tzinfo else stamp).date()
+
+    week_turns = [e for e in audit.events if e.event_type == "agent_turn"
+                  and 0 <= (ctx.date - report_day(e.timestamp)).days < 7]
     symbols: set[str] = set()
     for event in week_turns:
         for sym in event.payload.get("symbols", []):
@@ -1487,7 +1506,7 @@ async def write_weekly_summary(ctx: StepContext) -> StepOutput:
     from trade_compass_agent.evaluation.follow_through import select_signal_audit_events
 
     all_signals = select_signal_audit_events(audit.events, limit=500)
-    week_signals = [e for e in all_signals if 0 <= (ctx.date - e.timestamp.date()).days < 7]
+    week_signals = [e for e in all_signals if 0 <= (ctx.date - report_day(e.timestamp)).days < 7]
 
     lines = [
         f"# Weekly Summary {ctx.date.isoformat()}", "",
@@ -1501,7 +1520,7 @@ async def write_weekly_summary(ctx: StepContext) -> StepOutput:
         lines.append("- (no agent turns this week)")
     lines.extend(["", "## Recommendations"])
     for event in week_signals[-20:]:
-        lines.append(f"- {event.timestamp.date()} {event.summary}")
+        lines.append(f"- {report_day(event.timestamp)} {event.summary}")
     if not week_signals:
         if all_signals:
             lines.append(f"- (no signals emitted this week; {len(all_signals)} historical signals in audit)")
@@ -1520,19 +1539,29 @@ async def write_weekly_summary(ctx: StepContext) -> StepOutput:
 
 async def agent_strategy_review(ctx: StepContext) -> StepOutput:
     """Agent operation: weekly strategy review."""
+    from trade_compass_agent.runtime.review_period import TOOL, ReviewPeriod
+
     summary = ctx.upstream.get("weekly_summary", StepOutput.empty())
     artifacts = ctx.upstream.get("weekly_research_artifacts", StepOutput.empty())
-
+    replay = ctx.review_replay
+    period = replay.period if replay else ReviewPeriod.read(ctx.config, ctx.date, weekly=True)
+    ctx.review_period = period
+    ctx.report_evidence.append((TOOL, json.dumps(period.evidence, ensure_ascii=False)))
     prompt = (
         f"本周策略回顾 {ctx.date.isoformat()}：\n\n"
         f"{_reflection_section(ctx)}"
+        f"{period.prompt()}"
         f"## 本周摘要\n{json.dumps(summary.data, ensure_ascii=False, indent=2)}\n\n"
         f"## 研究资产追踪\n{json.dumps(artifacts.data, ensure_ascii=False, indent=2)}\n\n"
         f"{_review_execution_section(ctx, days=7)}"
-        "请深度分析：1) 本周胜率/盈亏比趋势 2) 行业暴露分析 3) 当前策略的主要风险 4) 下周策略调整建议"
+        "请深度分析：1) 本周胜率/盈亏比趋势 2) 行业暴露分析 3) 当前策略的主要风险 4) 下周策略调整建议。\n\n"
+        "本期和前一期均为账本中的七个本地自然日。成交按成交日期，结算绩效按 FIFO 批次卖出日期，"
+        "胜率与盈亏比以扣费后结算为准。账户累计或近期样本的绩效不可作本周绩效。"
+        "本期归因对应本期活动，历史建仓可用于解释期末持仓或本期卖出。样本不足时说明结论的局限。"
     )
-    return await run_agent_step(ctx, prompt, "weekly", step_id=f"agent_strategy_review-{ctx.run_id or uuid4().hex}",
-                                tool_whitelist=_REVIEW_TOOL_WHITELIST)
+    return await run_agent_step(ctx, prompt + (replay.writer_context() if replay else ""), "weekly",
+                                step_id=f"agent_strategy_review-{ctx.run_id or uuid4().hex}",
+                                tool_whitelist=set() if replay else _REVIEW_TOOL_WHITELIST)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
