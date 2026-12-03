@@ -1135,7 +1135,7 @@ class AgentLoop:
                 final_text = short_stock_report_text(final_text)
             journal_draft = None
             journal_findings = []
-            journal_review = None
+            journal_issues = None
             period_status, period_finding, period_draft = None, None, None
             if self.prefetch_journal_portfolio and self.report_date:
                 from trade_compass_agent.ops.journal_actions import JOURNAL_ACTIVITY_REVIEW_SCHEMA, render_journal_body
@@ -1143,7 +1143,7 @@ class AgentLoop:
                 def journal_review_call(system, user):
                     try:
                         with llm_request_deadline(time.monotonic() + 20), llm_maintenance_mode(
-                            max_tokens=128, response_schema=JOURNAL_ACTIVITY_REVIEW_SCHEMA,
+                            max_tokens=256, response_schema=JOURNAL_ACTIVITY_REVIEW_SCHEMA,
                         ):
                             return read_only_report_call(system, user)
                     except TurnInterruptedError:
@@ -1154,7 +1154,7 @@ class AgentLoop:
 
                 journal_draft = final_text
                 action_records = next((raw for name, raw in self.initial_evidence if name == "journal_action_records"), "{}")
-                final_text, journal_findings, journal_review = render_journal_body(
+                final_text, journal_findings, journal_issues = render_journal_body(
                     journal_draft, tool_calls_log, self.report_date, actions=json.loads(action_records),
                     review_call=journal_review_call,
                 )
@@ -1188,7 +1188,10 @@ class AgentLoop:
             )
             if journal_draft is not None:
                 publication.artifact["composition_input"]["draft"] = journal_draft
-                publication.artifact["journal_activity_review"] = journal_review
+                publication.artifact["journal_activity_review"] = (
+                    {section: issue is None for section, issue in journal_issues.items()} if journal_issues is not None else None
+                )
+                publication.artifact["journal_activity_issues"] = journal_issues
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
             final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)

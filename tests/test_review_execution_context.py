@@ -115,7 +115,8 @@ def seed_journal_sell_receipt(data_dir, day):
 
 @pytest.mark.parametrize("with_records", [False, True])
 @pytest.mark.parametrize("unsupported_overview", [None, "今日零对话、零成交，账户维持原持仓，无任何操作。",
-                                                   "各账户全天均未采取任何交易或风控行动。", "invalid-review"])
+                                                   "各账户全天均未采取任何交易或风控行动。",
+                                                   "invalid-review", "unbound-quote"])
 def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, with_records, unsupported_overview):
     from trade_compass_agent.config import LLMConfig
     from trade_compass_agent.llm.providers import ChatCompletion
@@ -139,9 +140,9 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
         {"symbol": "000001", "side": "sell", "quantity": 100, "price": 11,
          "timestamp": "2026-11-21T10:00:00", "trade_id": "close-a"},
     ]})
-    draft = ("## 持仓与复盘\n000001 原仓已平仓，随后建立新仓。完成一条反思。\n\n"
+    draft = ("## 持仓与复盘\n000001 原仓已平仓，随后建立新仓。完成一条反思。当日新决议记录原仓已平仓。\n\n"
              "## 教训与待核实\n不能用零成交推断未发生委托，仍需核对回执。")
-    invalid_review = unsupported_overview == "invalid-review"
+    invalid_review = unsupported_overview in {"invalid-review", "unbound-quote"}
     if unsupported_overview and not invalid_review:
         draft = draft.replace("完成一条反思。", f"完成一条反思。{unsupported_overview}")
 
@@ -152,9 +153,10 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
             assert payload["date"] == day.isoformat() and payload["day_trade_count"] == 0
             assert all(bool(entries) is with_records for entries in payload["action_records"].values())
             assert payload["sections"]["lessons"] == "不能用零成交推断未发生委托，仍需核对回执。"
-            if invalid_review:
-                return ChatCompletion(content='{"review":true}')
-            return ChatCompletion(content=json.dumps({"review": not unsupported_overview, "lessons": True}))
+            if unsupported_overview == "invalid-review":
+                return ChatCompletion(content='{"review":null}')
+            issue = {"kind": "overall_activity", "quote": unsupported_overview} if unsupported_overview else None
+            return ChatCompletion(content=json.dumps({"review": issue, "lessons": None}))
         assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
         prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
         assert "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成" in prompt
@@ -198,6 +200,12 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     assert artifact["published_text"] == body
     assert artifact["composition_input"]["draft"] == draft
     assert artifact["journal_activity_review"] == (None if invalid_review else {"review": not unsupported_overview, "lessons": True})
+    issues = artifact["journal_activity_issues"]
+    if invalid_review:
+        assert issues is None
+    else:
+        assert issues == {"review": {"kind": "overall_activity", "quote": unsupported_overview} if unsupported_overview else None,
+                          "lessons": None}
     assert (verification["report"] == "partial") is bool(unsupported_overview)
     records = next(row for row in artifact["receipts"] if row["tool"] == "journal_action_records")
     actions = json.loads(records["result"])
@@ -239,7 +247,7 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
 
     def complete(messages, **_):
         if messages[0].content.startswith("只核对盘后日记"):
-            return ChatCompletion(content='{"review":true,"lessons":true}')
+            return ChatCompletion(content='{"review":null,"lessons":null}')
         assert messages[-1].name == "analyze_portfolio"
         receipt = json.loads(messages[-1].content)
         if ledger == "recovered" and "ledger_date" not in receipt:
@@ -297,7 +305,7 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
 
     def complete(messages, **_):
         if messages[0].content.startswith("只核对盘后日记"):
-            return ChatCompletion(content='{"review":true,"lessons":true}')
+            return ChatCompletion(content='{"review":null,"lessons":null}')
         last = messages[-1]
         if last.role == "tool" and last.name == "analyze_portfolio":
             if read_other_source:

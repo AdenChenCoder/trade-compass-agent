@@ -87,7 +87,7 @@ def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, 
         calls.append(_maintenance_mode.get())
         if journal and _maintenance_mode.get():
             assert not kwargs.get("tools")
-            return ChatCompletion(content='{"review":true,"lessons":true}')
+            return ChatCompletion(content='{"review":null,"lessons":null}')
         if not journal and len(calls) == 1:
             assert not kwargs.get("tools")
             return ChatCompletion(content='{"call":{"name":"get_bars","arguments_json":"{\\"symbol\\":\\"002415\\"}"}}')
