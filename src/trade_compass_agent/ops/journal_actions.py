@@ -106,7 +106,13 @@ _TRADE_INTERVAL = {
     },
 }
 _RELATIVE_DAY = {"同日": 0, "当天": 0, "次日": 1, "翌日": 1, "隔天": 1, "第二天": 1}
-_CHINESE_DAY = dict(zip("零一二三四五六七八九十两", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2)))
+_CHINESE_NUMBER = dict(zip("零一二三四五六七八九十两", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2)))
+_EXPLICIT_PRICE_MULTIPLE = re.compile(
+    r"(?P<symbol>[0-9]{6})\s*新仓(?:成本(?:价)?|买入价)\s*(?P<price>[0-9]+(?:\.[0-9]+)?)\s*元\s*"
+    r"(?:约为|为|是|等于)\s*原仓(?P<basis>卖出价|平仓价|成本(?:价)?)\s*"
+    r"(?P<base_price>[0-9]+(?:\.[0-9]+)?)\s*元\s*的\s*"
+    r"(?P<multiple>[0-9]+(?:\.[0-9]+)?|[一二三四五六七八九十两])\s*倍"
+)
 _DATED_REENTRY = re.compile(
     r"(?P<symbol>[0-9]{6})\s*(?:在|于)?\s*(?:(?P<year>[0-9]{4})\s*年\s*)?"
     r"(?P<month>[0-9]{1,2})\s*月\s*(?P<day>[0-9]{1,2})\s*日\s*(?:平仓|清仓)[，,]\s*"
@@ -436,13 +442,27 @@ def _matched_reentries(row: dict, reentries: list[dict]) -> list[dict]:
             and row["account"] in (None, entry.get("account"), _ACCOUNTS.get(entry.get("account")))]
 
 
+def _explicit_price_multiples(sections: dict[str, str]) -> list[dict]:
+    claims = []
+    for section, text in sections.items():
+        for match in _EXPLICIT_PRICE_MULTIPLE.finditer(text):
+            multiple = match["multiple"]
+            claims.append({
+                "section": section, "quote": match[0], "symbol": match["symbol"], "account": None,
+                "basis": "prior_cost" if match["basis"].startswith("成本") else "exit_price",
+                "price": float(match["price"]), "base_price": float(match["base_price"]),
+                "multiple": _CHINESE_NUMBER[multiple] if multiple in _CHINESE_NUMBER else float(multiple),
+            })
+    return claims
+
+
 def _price_multiple_findings(
     rows: object, sections: dict[str, str], reentries: list[dict],
 ) -> dict[str, str] | None:
     if not isinstance(rows, list):
         return None
     issues = {}
-    for row in rows:
+    for row in [*_explicit_price_multiples(sections), *rows]:
         if (not isinstance(row, dict) or row.keys() != set(_MULTIPLE_FIELDS)
                 or row["section"] not in _REVIEW_SECTIONS or not _is_quote(row["quote"], sections[row["section"]])
                 or not isinstance(row["symbol"], str) or row["basis"] not in ("exit_price", "prior_cost", "unknown")
@@ -530,7 +550,7 @@ def _explicit_reentry_findings(sections: dict[str, str], reentries: list[dict]) 
         for match in _DATED_REENTRY.finditer(text):
             word = match["days"]
             day_count = (_RELATIVE_DAY[match["relative"]] if match["relative"]
-                         else int(word) if word.isdecimal() else _CHINESE_DAY[word])
+                         else int(word) if word.isdecimal() else _CHINESE_NUMBER[word])
             month_day = f"{int(match['month']):02d}-{int(match['day']):02d}"
             matching = [row for row in reentries if row["symbol"] == match["symbol"]
                     and row["sold_on"].endswith("-" + month_day)

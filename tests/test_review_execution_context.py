@@ -298,7 +298,7 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
                                 "basis": "exit_price", "price": 30 if multiple == 3 else 20,
                                 "base_price": 10 if multiple == 3 else 11, "multiple": multiple}]
                 return ChatCompletion(content=journal_review_response(
-                    payload=payload, numbers={"price_multiples": comparisons if multiple is not None else []},
+                    payload=payload, numbers={"price_multiples": comparisons if multiple == 1.82 else []},
                 ))
             if "reflection_source" not in payload:
                 return ChatCompletion(content=journal_review_response(payload=payload))
@@ -337,7 +337,11 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
     artifact = json.loads((config.data_dir / "report_artifacts" / f"{result['verification']['artifact_id']}.json").read_text())
     assert artifact["composition_input"]["draft"] == draft
     assert artifact["journal_reflection_issues"] == {"review": claim if unsupported and multiple is None else None, "lessons": None}
-    assert artifact["journal_price_multiple_issues"] == ({"review": claim} if unsupported and multiple is not None else {})
+    price_issues = artifact["journal_price_multiple_issues"]
+    if unsupported and multiple is not None:
+        assert price_issues == {"review": claim.rstrip("。")}
+    else:
+        assert price_issues == {}
     assert artifact["journal_activity_review"] == {"review": True, "lessons": True}
     receipt = next(row for row in artifact["receipts"] if row["tool"] == "journal_reflection_records")
     assert json.loads(receipt["result"]) == records
