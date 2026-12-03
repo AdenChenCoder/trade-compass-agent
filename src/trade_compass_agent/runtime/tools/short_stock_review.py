@@ -306,6 +306,26 @@ def stock_review_section(snapshot: dict):
     return ("\n\n## 短线股票新建仓核对\n\n" + "\n".join(lines) if lines else ""), findings
 
 
+def stock_review_run_analysis(analysis: str | None, finalized: dict | None, current: dict) -> str:
+    """Display ledger recoveries without changing the archived report."""
+    if not analysis:
+        return stock_review_section(current)[0].strip()
+    recovered = [
+        row for row in current["candidates"]
+        if isinstance(execution := row.get("execution"), dict) and execution.get("source") == "paper_ledger"
+    ]
+    if not recovered:
+        return analysis
+    if finalized:
+        original, _ = stock_review_section(finalized)
+        if original:
+            prefix, match, suffix = analysis.rpartition(original)
+            if match:
+                return prefix + stock_review_section(current)[0] + suffix
+    confirmed, _ = stock_review_section({"discovery_status": "available", "candidates": recovered})
+    return confirmed.strip() + "\n\n## 归档报告\n\n" + analysis
+
+
 def prepare_short_stock_review(config, plan: dict, *, now, execute=None) -> ShortStockReview:
     """Review the entire morning list in rating order and add leading intraday discoveries."""
     from trade_compass_agent.portfolio import JsonPaperPortfolio

@@ -526,6 +526,8 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
             if execution_guard is not None:
                 execution_guard()
             check_execution_active()
+            if price_source == "market_quote":
+                _validate_quote_time(price_as_of, _market_now())
 
     try:
         portfolio.record(trade, before_record=validate_execution)
