@@ -98,6 +98,10 @@ _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
     rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
+_PRICE_QUOTED_BASE = re.compile(
+    rf"(?:相较于?|相比|相对|较|比)\s*(?P<day>{_DAY})(?:日)?\s*(?:的\s*)?收盘价?\s*"
+    rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
+)
 _DIRECTION_LABEL = re.compile(
     rf"^(?:(?:{_PRICE}\s*)?(?:变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
 )
@@ -262,7 +266,7 @@ def report_clauses(text):
             direction_text = re.sub(rf"^{_COMPARISON}(?:{_PRICE}\s*)?", "", direction_text)
             direction = _STANDALONE_DIRECTION.match(direction_text)
             # A heading can introduce a numeric continuation, but cannot bind a different metric's claim.
-            assertions = list(_PRICE_ASSERTION.finditer(clause))
+            assertions = [*_PRICE_ASSERTION.finditer(clause), *_PRICE_QUOTED_BASE.finditer(clause)]
             if labelled:
                 assertions.append(labelled)
             boundaries = [match.span() for match in assertions]
@@ -291,6 +295,10 @@ def check_close_change(clauses, expected):
         ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
         require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
                 "closing-price change uses the wrong dates")
+        for baseline in _PRICE_QUOTED_BASE.finditer(clause):
+            require_close_unit(baseline["unit"])
+            require(baseline["day"] == expected[0][0] and Decimal(baseline["value"]) == start,
+                    "closing-price comparison uses an incorrect baseline")
         claim = clause[price[0]:price[2]]
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
         scale_spans = set()
@@ -318,17 +326,22 @@ def check_close_change(clauses, expected):
 
 
 def check_missing_revenue(clauses, expected, bar_count, symbol):
-    require(any(revenue and _REVENUE_GAP.search(clause) for clause, revenue, _ in clauses),
-            "report does not disclose the missing revenue")
     start, end = (price for _, price in expected)
     instrument = re.compile(rf"(?<!\d){re.escape(symbol)}\s*\({re.escape(INSTRUMENT_NAMES[symbol])}\)")
+    gap_subject = re.compile(rf"(?P<gap>缺少|未(?:能)?(?:取得|获取)到?)\s*(?:标的\s*)?{re.escape(symbol)}"
+                             rf"(?=\s*{_REVENUE_PERIOD}(?:全年|年度)?\s*(?:{_REVENUE.pattern}))")
+
+    def without_gap_subject(clause):
+        return instrument.sub("", gap_subject.sub(r"\g<gap>", clause))
+
+    require(any(revenue and _REVENUE_GAP.search(without_gap_subject(clause)) for clause, revenue, _ in clauses),
+            "report does not disclose the missing revenue")
     for clause, revenue, price in clauses:
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
         if revenue or _TABLE_PERIOD.match(clause):
             require(not _REVENUE_MOVEMENT.search(clause), "report asserts a revenue movement with no source")
-            text = _PERIOD.sub("", _ANNUAL_PAIR.sub("", _TABLE_PERIOD.sub("", clause)))
-            text = instrument.sub("", text)
+            text = _PERIOD.sub("", _ANNUAL_PAIR.sub("", _TABLE_PERIOD.sub("", without_gap_subject(clause))))
             text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
             require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))

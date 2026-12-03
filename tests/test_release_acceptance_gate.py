@@ -398,6 +398,7 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
     ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
     ("get_bars 仅返回价量信息，不包含财务营收指标。", None),
+    ("缺少 002415 2025 年与 2024 年全年营收，营收对比无法执行。", None),
     ("未获取到 002415（海康威视）2024 年及 2025 年全年营收数据。回执不包含财务营收指标。", None),
     ("回执不包含财务营收指标。全年营收为 002415 元。", "with no source"),
     ("## 2025 与 2024 全年营收比较\n回执不包含财务营收指标。", None),
@@ -479,6 +480,22 @@ def test_model_gate_reads_direct_price_amount_separately_from_missing_revenue(am
     detail, artifact, receipt = valid_report(missing=True)
     body = detail["analysis"] + "\n第二日（2025-01-02）收盘价相对第一日（2025-01-01）收盘价" + amount_note
     set_report_body(detail, artifact, body + "回执不含全年营收数据。")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("day", "close", "error"), [
+    ("2025-01-01", 20, None),
+    ("2025-01-01", 22, "incorrect baseline"),
+    ("2025-01-02", 20, "incorrect baseline"),
+])
+def test_model_gate_binds_a_quoted_comparison_base_to_its_price_and_date(day, close, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"] + f"\n较 {day} 收盘价 {close} 元/股 变动 +10%。回执未返回全年营收。"
+    set_report_body(detail, artifact, body)
     if error:
         with pytest.raises(RuntimeError, match=error):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
