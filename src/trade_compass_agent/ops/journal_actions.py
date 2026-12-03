@@ -133,7 +133,7 @@ _TRADE_CLAIM = {
         "price": {"type": "number"}, "quantity": {"type": "integer"}, "trade_id": {"type": "string"},
     },
 }
-_TRADE_ACTION = re.compile(r"买入(?!价)|卖出(?!价)|平(?:掉原)?仓|清仓|(?:开|建)(?:新)?仓|成交")
+_TRADE_ACTION = re.compile(r"买入(?!价)|卖出(?!价)|平(?:掉原)?仓|清仓|(?:开|建)(?:新)?仓|成交价")
 _TRADE_DATE = re.compile(r"(?<![0-9])(?:(?P<year>[0-9]{4})[-/.年]\s*)?(?P<month>[0-9]{1,2})"
                          r"(?:[-/.]|\s*月\s*)(?P<day>[0-9]{1,2})(?:\s*日)?(?![0-9.])")
 _TRADE_PRICE = re.compile(r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
