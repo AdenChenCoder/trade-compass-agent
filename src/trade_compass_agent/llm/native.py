@@ -296,7 +296,7 @@ class NativeAgentClient:
             activity_deadline = time.monotonic() + idle
             health = current_turn_health()
             if health is not None:
-                health.enter("model")
+                health.activity()
             try:
                 while True:
                     event = rpc.receive(deadline=activity_deadline)

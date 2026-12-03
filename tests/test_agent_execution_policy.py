@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -17,8 +18,8 @@ from trade_compass_agent.runtime.turn_control import TurnRegistry
 from trade_compass_agent.runtime.turn_health import TurnHealth
 
 
-@pytest.mark.parametrize("finish_on", [3, 60])
-def test_api_round_budget_and_backend_only_diagnostics(tmp_path, monkeypatch, finish_on):
+@pytest.mark.parametrize("finish_on, fail_final", [(3, False), (60, False), (60, True)])
+def test_api_round_budget_and_backend_only_diagnostics(tmp_path, monkeypatch, finish_on, fail_final):
     from report_contract_helpers import report_reply
 
     class Client:
@@ -31,6 +32,8 @@ def test_api_round_budget_and_backend_only_diagnostics(tmp_path, monkeypatch, fi
                 return result
             self.calls += 1
             if self.calls == finish_on:
+                if fail_final:
+                    raise RuntimeError("last model call failed")
                 return ChatCompletion("已完成样例数据整理。", model=self.model, provider=self.name)
             return ChatCompletion(None, model=self.model, provider=self.name, tool_calls=[
                 ToolCall(str(self.calls), "get_bars", json.dumps({"limit": self.calls})),
@@ -50,14 +53,19 @@ def test_api_round_budget_and_backend_only_diagnostics(tmp_path, monkeypatch, fi
         return '{"bars": []}'
 
     monkeypatch.setattr(loop._tools, "_execute", tools)
-    response = loop.run_turn("只整理样例数据", turn_id="cap-run")
+    if fail_final:
+        with pytest.raises(RuntimeError, match="last model call failed"):
+            loop.run_turn("只整理样例数据", turn_id="cap-run")
+    else:
+        response = loop.run_turn("只整理样例数据", turn_id="cap-run")
+        assert "样例数据整理" in response.summary
+        assert events[-1].event == "done"
     assert model.calls == finish_on and len(calls) == finish_on - 1
-    assert "样例数据整理" in response.summary
-    assert events[-1].event == "done"
     path = config.data_dir / "diagnostics" / "agent-execution.jsonl"
     if finish_on == 60:
         row, = [json.loads(line) for line in path.read_text().splitlines()]
         assert (row["turn_id"], row["reason"], row["used"], row["limit"]) == ("cap-run", "round_limit", 60, 60)
+        assert row["outcome"] == ("failed" if fail_final else "completed")
     else:
         assert not path.exists()
 
@@ -77,6 +85,54 @@ def test_watchdog_keeps_progressing_phase_and_records_idle_once(tmp_path):
     row, = [json.loads(line) for line in health.path.read_text().splitlines()]
     assert row["reason"] == "stalled" and row["phase"] == "model"
     assert row["idle_seconds"] >= .5
+
+
+@pytest.mark.parametrize("draft_round", [1, 2])
+def test_candidate_supplement_reserves_api_final_round(tmp_path, monkeypatch, draft_round):
+    from trade_compass_agent.runtime.tools.short_stock_review import TOOL, ShortStockReview
+
+    class Model:
+        name = model = "fixture"
+        calls = 0
+
+        def stream_complete(self, messages, **kwargs):
+            self.calls += 1
+            content = None
+            if self.calls < draft_round:
+                calls = [ToolCall("read", "get_bars", '{"symbol":"000001"}')]
+            elif self.calls == draft_round:
+                content, calls = "已完成初稿。", []
+            else:
+                calls = [ToolCall("candidate", TOOL, json.dumps({"symbol": "000001", "outcome": "conditions_not_met",
+                                                                  "reason": "放量不足"}))]
+            return ChatCompletion(content, model=self.model, provider=self.name, tool_calls=calls)
+
+    model = Model()
+    review = ShortStockReview("available", {"000001": {"symbol": "000001", "evidence_status": "ready"}})
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    config = replace(config, agent=replace(config.agent, max_tool_rounds=3, learning_enabled=False,
+                                          llm_session_titles=False))
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda config: model)
+    monkeypatch.setattr(AgentLoop, "_maybe_background_review", lambda *a, **k: None)
+    loop = AgentLoop.from_config(config)
+    loop._tools.short_stock_review = review
+
+    def execute(name, arguments):
+        if name == TOOL:
+            return json.dumps(review.record(json.loads(arguments)))
+        return '{"bars":[{"close":10.0}]}'
+
+    monkeypatch.setattr(loop._tools, "_execute", execute)
+    response = loop.run_turn("整理样例", turn_id="supplement")
+    assert model.calls == 2
+    assert ("000001" in review.decisions) is (draft_round == 1)
+    assert response.degraded is (draft_round == 2)
+    path = config.data_dir / "diagnostics" / "agent-execution.jsonl"
+    if draft_round == 2:
+        row, = [json.loads(line) for line in path.read_text().splitlines()]
+        assert (row["reason"], row["used"], row["limit"], row["outcome"]) == ("round_limit", 2, 3, "incomplete")
+    else:
+        assert not path.exists()
 
 
 def test_health_distinguishes_slow_operation_from_repeated_unproductive_calls(tmp_path, monkeypatch):
@@ -201,13 +257,15 @@ with store.own_run(run) as owned:
 
 
 @pytest.mark.parametrize("committed", [False, True])
-def test_reopened_session_checks_persisted_order_id_without_replaying(tmp_path, monkeypatch, committed):
+@pytest.mark.parametrize("recorded_unconfirmed", [False, True])
+def test_reopened_session_checks_persisted_order_id_without_replaying(tmp_path, monkeypatch, committed, recorded_unconfirmed):
     from datetime import datetime
 
     from report_contract_helpers import report_reply
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.portfolio.accounts import AccountStore
+    from trade_compass_agent.runtime.session import SessionMessageRecord
 
     class Interrupted(BaseException):
         pass
@@ -225,9 +283,11 @@ def test_reopened_session_checks_persisted_order_id_without_replaying(tmp_path, 
         def stream_complete(self, messages, **kwargs):
             if report := report_reply(messages):
                 return report
-            previous = next(item for item in messages if item.role == "tool" and item.tool_call_id == "paper")
+            previous, = [item for item in messages if item.role == "tool" and item.tool_call_id == "paper"]
             result = json.loads(previous.content)
-            assert result["historical"] is True and result["trade_id"] == submitted[0]
+            assert bool(result.get("historical")) is (committed or not recorded_unconfirmed)
+            if result.get("historical"):
+                assert result["trade_id"] == submitted[0]
             assert (result.get("status") == "executed") is committed
             assert bool(result.get("execution_unconfirmed")) is not committed
             return ChatCompletion("已核对上次记录。", model=self.model, provider=self.name)
@@ -253,8 +313,17 @@ def test_reopened_session_checks_persisted_order_id_without_replaying(tmp_path, 
     monkeypatch.setattr(first._tools, "_execute", execute)
     with pytest.raises(Interrupted):
         first.run_turn("提交这笔样例订单", session_id="recovery")
+    if recorded_unconfirmed:
+        session = first.session_store.load("recovery")
+        first.session_store.append(session, SessionMessageRecord(
+            role="tool", name="place_paper_trade", tool_call_id="paper",
+            content='{"error":"工具执行超时，写入结果未确认。","execution_unconfirmed":true}',
+        ))
     selected[0] = Continued()
     reopened = AgentLoop.from_config(config)
     monkeypatch.setattr(reopened._tools, "_execute", lambda *args: pytest.fail("An existing order cannot be replayed"))
     assert "已核对" in reopened.run_turn("请核对上次订单", session_id="recovery").summary
     assert len(portfolio.trades) == int(committed)
+    session = reopened.session_store.load("recovery")
+    receipts = [item for item in session.messages if item.role == "tool" and item.tool_call_id == "paper"]
+    assert len(receipts) == (2 if recorded_unconfirmed and committed else 1)

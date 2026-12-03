@@ -853,7 +853,7 @@ class OpenAIChatClient:
 
                         raise TurnInterruptedError("")
                     if health is not None:
-                        health.enter("model")
+                        health.activity()
                     content_parts: list[str] = []
                     reasoning_parts: list[str] = []
                     tool_calls_by_index: dict[int, dict[str, str]] = {}

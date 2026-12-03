@@ -125,28 +125,36 @@ def _recover_pending_order_receipts(config, store, session) -> None:
     """Settle a prior turn's persisted order intent using the original ledger ID."""
     from trade_compass_agent.runtime.tools.portfolio import revoke_and_reconcile_paper_trade
 
-    received = set()
+    receipt_unconfirmed: dict[str, bool] = {}
     pending = []
     for message in reversed(session.messages):
         if message.role == "user" and message.name != SESSION_STATE_NAME:
             break
-        if message.role == "tool" and message.tool_call_id:
-            received.add(message.tool_call_id)
+        if message.role == "tool" and message.name == "place_paper_trade" and message.tool_call_id:
+            try:
+                result = json.loads(message.content)
+            except (TypeError, ValueError):
+                result = None
+            receipt_unconfirmed.setdefault(message.tool_call_id, isinstance(result, dict)
+                                           and result.get("execution_unconfirmed") is True)
         for call in message.tool_calls:
             function = call.get("function") or {}
-            if function.get("name") != "place_paper_trade" or not call.get("id") or call["id"] in received:
+            call_id = call.get("id")
+            if function.get("name") != "place_paper_trade" or not call_id or receipt_unconfirmed.get(call_id) is False:
                 continue
             try:
                 arguments = json.loads(function.get("arguments", ""))
             except (TypeError, ValueError):
                 continue
             if isinstance(arguments, dict) and arguments.get("trade_id"):
-                pending.append((call["id"], str(arguments["trade_id"])))
-                received.add(call["id"])
-    for call_id, trade_id in reversed(pending):
+                pending.append((call_id, str(arguments["trade_id"]), call_id in receipt_unconfirmed))
+                receipt_unconfirmed[call_id] = False
+    for call_id, trade_id, had_unconfirmed_receipt in reversed(pending):
         receipt = revoke_and_reconcile_paper_trade(
             config.data_dir, config.trading_costs, trade_id, sync_projections=False, blocking=False,
         )
+        if had_unconfirmed_receipt and not receipt:
+            continue
         result = json.loads(receipt) if receipt else {
             "error": "未能核实先前订单的结果，请核对原记录。", "execution_unconfirmed": True, "trade_id": trade_id,
         }
@@ -1151,8 +1159,12 @@ class AgentLoop:
                 pending = stock_review.pending_symbols()
                 review_tools = [schema for schema in self._tools.schemas
                                 if schema.get("function", schema).get("name") == TOOL]
-                can_continue = native or api_rounds_used < max_rounds
-                if pending and review_tools and agent_has_draft and not incomplete_reason and can_continue:
+                can_continue = native or api_rounds_used < max_rounds - 1
+                if pending and review_tools and agent_has_draft and not incomplete_reason and not can_continue:
+                    incomplete_reason = "剩余轮次仅用于整理，部分候选判断尚未补交。"
+                    if health is not None:
+                        health.record("round_limit", used=api_rounds_used, limit=max_rounds, outcome="incomplete")
+                if pending and review_tools and agent_has_draft and not incomplete_reason:
                     feedback = ChatMessage(role="user", content=(
                         f"本轮候选仍缺少已接受的判断：{'、'.join(pending)}。"
                         "仅使用本轮已有的行情和晨间计划，逐只核对后调用候选评估记录工具提交。"
@@ -1423,6 +1435,10 @@ class AgentLoop:
                 ),
             )
             raise
+        finally:
+            if health is not None and api_rounds_used and api_rounds_used >= max_rounds:
+                # A final-round model or publication failure still consumed the round.
+                health.record("round_limit", used=api_rounds_used, limit=max_rounds, outcome="failed")
 
 
 INTERRUPT_PLACEHOLDER = "[已停止]"
