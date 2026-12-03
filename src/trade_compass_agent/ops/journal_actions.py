@@ -141,6 +141,9 @@ _TRADE_CLAIM = {
 _TRADE_ACTION = re.compile(r"买入(?!价)|卖出(?!价)|平(?:掉原)?仓|清仓|(?:开|建)(?:新)?仓|成交价")
 _TRADE_DATE = re.compile(r"(?<![0-9])(?:(?P<year>[0-9]{4})[-/.年]\s*)?(?P<month>[0-9]{1,2})"
                          r"(?:[-/.]|\s*月\s*)(?P<day>[0-9]{1,2})(?:\s*日)?(?![0-9.])")
+_CLOSED_OBSERVATION = re.compile(
+    r"(?P<date>" + _TRADE_DATE.pattern + r")\s*(?:核验|复核|观察)时\s*(?:原仓|持仓|该仓位)?\s*(?:已经|已)(?:全部)?(?:平仓|清仓)"
+)
 _TRADE_PRICE = re.compile(r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
 _TRADE_QUANTITY = re.compile(r"(?<![0-9.])([0-9]+)\s*股")
@@ -183,7 +186,7 @@ _NUMBER_REVIEW = (
     "action 为 buy 买入、sell 卖出、close 原仓清仓、reentry 平仓后重新建仓。"
     "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。不要提取成交编号。"
     "一句有两笔成交就分别摘录两次。原仓平仓与新仓成交的价格与日期分别绑定到相应原文。"
-    "当前估值、持仓股数、持仓成本、意向和反思核验日不是成交事实。"
+    "当前估值、持仓股数、持仓成本、意向和反思核验日不是成交事实。核验时已平仓是状态，不是当天成交。"
     + _ACCOUNT_INSTRUCTION +
     "price_multiples 提取正文明确声称一笔价格是另一笔价格几倍的断言，每项给出 section、连续原文 quote、"
     "证券代码 symbol、账户 account（未指定填 null）、被比较的 price、用作分母的 base_price 和声称的 multiple。"
@@ -646,13 +649,15 @@ def _explicit_trade_fragments(text: str, reference: date):
     for clause in re.split(r"[，,；;]", text):
         if not _TRADE_ACTION.search(clause):
             continue
+        closed_observations = {match.start(): _trade_claim_date(match["date"], reference)
+                               for match in _CLOSED_OBSERVATION.finditer(clause)}
         dates = {_trade_claim_date(m[0], reference) for m in _TRADE_DATE.finditer(clause)
-                 if m["year"] or "-" in m[0] or "月" in m[0]}
+                 if m.start() not in closed_observations and (m["year"] or "-" in m[0] or "月" in m[0])}
         prices = {float(value) for value in _TRADE_PRICE.findall(clause)}
         prices.update(float(match["price"]) for match in _priced_executions(clause))
         trade_ids = set(_TRADE_ID.findall(clause))
-        if dates or prices or trade_ids:
-            yield clause.strip(), dates, prices, trade_ids
+        if dates or prices or trade_ids or closed_observations:
+            yield clause.strip(), dates, prices, trade_ids, set(closed_observations.values())
 
 
 def _priced_executions(text: str):
@@ -686,6 +691,7 @@ def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict
 
 def _trade_fact_findings(
     rows: object, parts: dict[str, str], facts: list[dict], day: date, literal_claims: list[dict],
+    position_observations: list[dict],
 ) -> dict | None:
     if not isinstance(rows, list):
         return None
@@ -703,6 +709,10 @@ def _trade_fact_findings(
                                         or not math.isfinite(row["price"]) or row["price"] <= 0))
                 or ("quantity" in row and (type(row["quantity"]) is not int or row["quantity"] < 0))):
             return None
+        if _CLOSED_OBSERVATION.search(row["quote"]) and not _TRADE_ACTION.search(
+            _CLOSED_OBSERVATION.sub("", row["quote"])
+        ):
+            continue  # The date describes an observation, checked against archived reflections below.
         section = row["section"]
         claimed_day = _trade_claim_date(row["date"], day) if row.get("date") else None
         action = row["action"]
@@ -754,9 +764,16 @@ def _trade_fact_findings(
                     if closes.pop(symbol) != fill["previous_exit_id"]:
                         issues.setdefault(section, quote)
     for section, text in _asserted_trade_sentences(parts):
-        for clause, dates, prices, trade_ids in _explicit_trade_fragments(text, day):
+        for clause, dates, prices, trade_ids, observation_dates in _explicit_trade_fragments(text, day):
             symbols = set(_TRADE_SYMBOL.findall(_TRADE_ID.sub("", clause)))
             accounts = {account for account, label in _ACCOUNTS.items() if label in clause}
+            if observation_dates:
+                recorded_dates = {row["observed_on"] for row in position_observations
+                                  if row.get("status") == "closed" and symbols == {row.get("symbol")}
+                                  and (not accounts or accounts == {row.get("account")})
+                                  and isinstance(row.get("observed_on"), str) and row["observed_on"] <= day.isoformat()}
+                if observation_dates - recorded_dates:
+                    issues.setdefault(section, clause)
             coverage = [
                 (stamp, price, fill["trade_id"]) for quote, stamp, price, fill in verified[section]
                 if (clause in quote or quote in clause)
@@ -872,7 +889,8 @@ def render_journal_body(
     else:
         activity = f"本地账本记录当日成交 {trade_count} 笔。" if trade_count else "本地账本记录当日无成交。"
     body = f"# 交易日记 {day}\n\n## 当日成交\n\n{activity}"
-    observations = format_reflection_observations(reflections.get("position_observations", []))
+    position_observations = reflections.get("position_observations", [])
+    observations = format_reflection_observations(position_observations)
     observation_section = f"\n\n## 反思观测记录\n\n{observations}" if observations else ""
 
     sections = re.split(r"(?m)^ {0,3}#{1,6}[ \t]+([^\n]+)$", draft.strip())
@@ -904,7 +922,9 @@ def render_journal_body(
     derived = _model_object(review_call(_NUMBER_REVIEW, json.dumps({
         "numeric_sections": parts, "date": day, "literal_trade_spans": literal_trade_spans,
     }, ensure_ascii=False), JOURNAL_NUMBER_REVIEW_SCHEMA))
-    trade_issues = _trade_fact_findings(derived.get("trade_facts"), parts, trade_facts, report_day, literal_claims)
+    trade_issues = _trade_fact_findings(
+        derived.get("trade_facts"), parts, trade_facts, report_day, literal_claims, position_observations,
+    )
     price_issues = _price_multiple_findings(derived.get("price_multiples"), parts, reentries)
     pnl_issues = _position_pnl_findings(derived.get("position_pnl"), parts, positions)
     interval_issues = _trade_interval_findings(derived.get("trade_intervals"), parts, reentries)
