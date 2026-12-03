@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 
 from trade_compass_agent.llm.providers import ChatMessage
@@ -21,6 +22,33 @@ _MEMORY_TOKEN_BUDGET = 900  # USER ~300 + KNOWLEDGE ~600
 _SKILLS_TOKEN_BUDGET = 400
 
 
+def paper_order_key(call: dict) -> tuple[str, str] | None:
+    """Use the ledger ID alongside the tool-call ID, which can repeat across turns."""
+    function = call.get("function") or {}
+    call_id = call.get("id")
+    if function.get("name") != "place_paper_trade" or not call_id:
+        return None
+    try:
+        arguments = json.loads(function.get("arguments", ""))
+    except (TypeError, ValueError):
+        return None
+    if isinstance(arguments, dict) and arguments.get("trade_id"):
+        return call_id, str(arguments["trade_id"])
+    return None
+
+
+def _historical_order_receipt_key(message: ChatMessage) -> tuple[str, str] | None:
+    if message.role != "tool" or message.name != "place_paper_trade" or not message.tool_call_id:
+        return None
+    try:
+        receipt = json.loads(message.content)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(receipt, dict) and receipt.get("historical") is True and receipt.get("trade_id"):
+        return message.tool_call_id, str(receipt["trade_id"])
+    return None
+
+
 def _sanitize_tool_calls(history: list[ChatMessage]) -> list[ChatMessage]:
     """Ensure every assistant tool_calls message has matching tool responses.
 
@@ -31,15 +59,20 @@ def _sanitize_tool_calls(history: list[ChatMessage]) -> list[ChatMessage]:
     messages anywhere before the next user/assistant turn and inserting
     synthetic responses for any still-missing tool_call_ids.
     """
-    used_tool_indices: set[int] = set()
+    recovered: dict[tuple[str, str], ChatMessage] = {}
+    used_tool_indices = set()
+    for index, message in enumerate(history):
+        if key := _historical_order_receipt_key(message):
+            recovered[key] = message
+            used_tool_indices.add(index)
     result: list[ChatMessage] = []
     i = 0
     while i < len(history):
         msg = history[i]
         if msg.role == "assistant" and msg.tool_calls:
             result.append(msg)
-            expected_ids = [tc["id"] for tc in msg.tool_calls if "id" in tc]
-            expected_set = set(expected_ids)
+            expected_calls = [call for call in msg.tool_calls if "id" in call]
+            expected_set = {call["id"] for call in expected_calls}
             found: dict[str, ChatMessage] = {}
             for j in range(i + 1, len(history)):
                 if j in used_tool_indices:
@@ -52,8 +85,12 @@ def _sanitize_tool_calls(history: list[ChatMessage]) -> list[ChatMessage]:
                 if nxt.role == "tool" and nxt.tool_call_id in expected_set:
                     found[nxt.tool_call_id] = nxt
                     used_tool_indices.add(j)
-            for tc_id in expected_ids:
-                if tc_id in found:
+            for call in expected_calls:
+                tc_id = call["id"]
+                key = paper_order_key(call)
+                if key is not None and key in recovered:
+                    result.append(recovered[key])
+                elif tc_id in found:
                     result.append(found[tc_id])
                 else:
                     logger.warning("Patching orphan tool_call_id %s in history", tc_id)

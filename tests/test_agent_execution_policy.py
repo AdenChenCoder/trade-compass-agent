@@ -258,13 +258,17 @@ with store.own_run(run) as owned:
 
 @pytest.mark.parametrize("committed", [False, True])
 @pytest.mark.parametrize("recorded_unconfirmed", [False, True])
-def test_reopened_session_checks_persisted_order_id_without_replaying(tmp_path, monkeypatch, committed, recorded_unconfirmed):
+@pytest.mark.parametrize("busy_after_restart", [False, True])
+def test_reopened_session_checks_persisted_order_id_without_replaying(
+    tmp_path, monkeypatch, committed, recorded_unconfirmed, busy_after_restart,
+):
     from datetime import datetime
 
     from report_contract_helpers import report_reply
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.portfolio.accounts import AccountStore
+    from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
     from trade_compass_agent.runtime.session import SessionMessageRecord
 
     class Interrupted(BaseException):
@@ -290,6 +294,8 @@ def test_reopened_session_checks_persisted_order_id_without_replaying(tmp_path, 
                 assert result["trade_id"] == submitted[0]
             assert (result.get("status") == "executed") is committed
             assert bool(result.get("execution_unconfirmed")) is not committed
+            if committed:
+                assert result["position_after"]["quantity"] == 100
             return ChatCompletion("已核对上次记录。", model=self.model, provider=self.name)
 
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
@@ -319,11 +325,92 @@ def test_reopened_session_checks_persisted_order_id_without_replaying(tmp_path, 
             role="tool", name="place_paper_trade", tool_call_id="paper",
             content='{"error":"工具执行超时，写入结果未确认。","execution_unconfirmed":true}',
         ))
+
+    class WhileBusy(First):
+        def stream_complete(self, messages, **kwargs):
+            previous, = [item for item in messages if item.role == "tool" and item.tool_call_id == "paper"]
+            assert json.loads(previous.content)["execution_unconfirmed"] is True
+            return ChatCompletion("账本暂不可核对。", model=self.model, provider=self.name)
+
+    if busy_after_restart:
+        holding, release = threading.Event(), threading.Event()
+
+        def hold_ledger():
+            with portfolio_transaction(portfolio.path):
+                holding.set()
+                assert release.wait(5)
+
+        selected[0] = WhileBusy()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            locked = pool.submit(hold_ledger)
+            try:
+                assert holding.wait(5)
+                assert "暂不可核对" in AgentLoop.from_config(config).run_turn("先读取原记录", session_id="recovery").summary
+            finally:
+                release.set()
+            locked.result(timeout=2)
+        if committed:
+            portfolio.record(PaperTrade(symbol="000001", side="buy", quantity=200, price=11,
+                timestamp=datetime(2026, 9, 10, 10, 5), account=AccountKind.SHORT_STOCK,
+                reason="后续独立成交", trade_id="subsequent-order"))
     selected[0] = Continued()
     reopened = AgentLoop.from_config(config)
     monkeypatch.setattr(reopened._tools, "_execute", lambda *args: pytest.fail("An existing order cannot be replayed"))
     assert "已核对" in reopened.run_turn("请核对上次订单", session_id="recovery").summary
-    assert len(portfolio.trades) == int(committed)
+    assert len(portfolio.trades) == int(committed) + int(busy_after_restart and committed)
     session = reopened.session_store.load("recovery")
     receipts = [item for item in session.messages if item.role == "tool" and item.tool_call_id == "paper"]
-    assert len(receipts) == (2 if recorded_unconfirmed and committed else 1)
+    assert len(receipts) == (2 if (recorded_unconfirmed or busy_after_restart) and committed else 1)
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_order_permit_is_checked_again_after_staging_metadata(tmp_path, monkeypatch, revoke):
+    from types import SimpleNamespace
+
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.portfolio.accounts import AccountStore
+    from trade_compass_agent.runtime.tools.portfolio import revoke_and_reconcile_paper_trade, tool_place_paper_trade
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    AccountStore(config.data_dir / "accounts.json").update("short_stock", capital=50_000)
+    staged, proceed = threading.Event(), threading.Event()
+    trade_id = f"staging-order-{revoke}"
+
+    def block_metadata(_portfolio, _trades):
+        staged.set()
+        assert proceed.wait(5)
+
+    monkeypatch.setattr(JsonPaperPortfolio, "remember_signal_metadata", block_metadata)
+    stack = SimpleNamespace(config=config, provider=None)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        order = pool.submit(tool_place_paper_trade, stack, symbol="000001", side="buy", quantity=100,
+                            price=10, price_source="user_confirmed", trade_id=trade_id)
+        try:
+            assert staged.wait(5)
+            if revoke:
+                assert revoke_and_reconcile_paper_trade(config.data_dir, config.trading_costs, trade_id, blocking=False) is None
+        finally:
+            proceed.set()
+        result = json.loads(order.result(timeout=5))
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    assert len(ledger.trades) == (0 if revoke else 1)
+    assert (result.get("code") == "execution_timed_out_before_commit") is revoke
+
+
+def test_recovered_receipt_matches_the_original_order_when_a_new_turn_reuses_its_call_id():
+    from trade_compass_agent.llm.providers import ChatMessage
+    from trade_compass_agent.runtime.context import _sanitize_tool_calls
+
+    def call(name, arguments):
+        return ChatMessage(role="assistant", tool_calls=[{
+            "id": "reused", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)},
+        }])
+
+    original = call("place_paper_trade", {"trade_id": "original-order"})
+    current = call("get_bars", {})
+    report = ChatMessage(role="tool", content='{"bars":[]}', tool_call_id="reused", name="get_bars")
+    recovery = ChatMessage(role="tool", tool_call_id="reused", name="place_paper_trade",
+                           content='{"historical":true,"trade_id":"original-order","status":"executed"}')
+    intervening = ChatMessage(role="user", content="查询行情")
+    messages = _sanitize_tool_calls([original, intervening, current, report, recovery])
+    assert messages == [original, recovery, intervening, current, report]

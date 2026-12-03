@@ -5,6 +5,7 @@ import hashlib
 import uuid
 import time
 import threading
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -227,6 +228,16 @@ def run_workflow_asset(
     status = "completed"
     error = ""
     deadline = time.monotonic() + manifest.timeout_seconds if manifest.timeout_seconds is not None else None
+
+    def publication_cancelled() -> bool:
+        # A failed step closes its trace, while an allowed degraded report may still publish.
+        return ((cancel_event is not None and cancel_event.is_set())
+                or (deadline is not None and time.monotonic() >= deadline))
+
+    def check_publication_active() -> None:
+        with llm_request_deadline(deadline, is_cancelled=publication_cancelled):
+            check_execution_active()
+
     try:
         with llm_request_deadline(deadline, is_cancelled=context.is_cancelled):
             _execute_steps_with_retry(
@@ -252,9 +263,10 @@ def run_workflow_asset(
             status = "degraded"
             error = str(output.get("error") or "workflow degraded")
         validate_workflow_asset_output(manifest, output)
+        check_publication_active()
         context.record("builtin.schema_validated", {"workflow_id": manifest.id})
         if persist:
-            artifact = persist_workflow_asset_output(manifest, output, data_dir=root)
+            artifact = persist_workflow_asset_output(manifest, output, data_dir=root, check_active=check_publication_active)
             if artifact is not None:
                 artifact_paths.append(str(artifact))
                 context.record("builtin.artifact_written", {"path": str(artifact)})
@@ -270,11 +282,16 @@ def run_workflow_asset(
             raise
         output = _degraded_output(manifest, inputs, context, error, warnings)
         validate_workflow_asset_output(manifest, output)
-        if persist:
-            artifact = persist_workflow_asset_output(manifest, output, data_dir=root)
-            if artifact is not None:
-                artifact_paths.append(str(artifact))
-                context.record("builtin.degraded_artifact_written", {"path": str(artifact)})
+        try:
+            check_publication_active()
+            if persist:
+                artifact = persist_workflow_asset_output(manifest, output, data_dir=root, check_active=check_publication_active)
+                if artifact is not None:
+                    artifact_paths.append(str(artifact))
+                    context.record("builtin.degraded_artifact_written", {"path": str(artifact)})
+        except (TimeoutError, LLMExecutionCancelled) as stopped:
+            status, error = "timed_out", str(stopped)
+            raise TimeoutError(error) from stopped
         return output
     finally:
         _persist_run_record(
@@ -510,6 +527,7 @@ def persist_workflow_asset_output(
     output: dict[str, Any],
     *,
     data_dir: Path,
+    check_active: Callable[[], None] = check_execution_active,
 ) -> Path | None:
     persistence = manifest.persistence or {}
     if persistence.get("kind") != "jsonl":
@@ -526,8 +544,11 @@ def persist_workflow_asset_output(
     )
     path = data_dir / rendered.removeprefix("data/")
     path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(output, ensure_ascii=False, sort_keys=True) + "\n"
+    check_active()
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(output, ensure_ascii=False, sort_keys=True) + "\n")
+        check_active()
+        handle.write(line)
     return path
 
 
@@ -679,8 +700,11 @@ def persist_workflow_step_artifact(
     }
     path = data_dir / "workflows" / manifest.id / "steps" / step.id / f"{as_of}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    check_execution_active()
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        check_execution_active()
+        handle.write(line)
     return path
 
 

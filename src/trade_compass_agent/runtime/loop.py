@@ -20,7 +20,7 @@ from trade_compass_agent.llm.providers import (
 )
 from trade_compass_agent.llm.usage import llm_usage_context
 from trade_compass_agent.runtime.bootstrap import build_stable_system_prompt
-from trade_compass_agent.runtime.context import SESSION_STATE_NAME, ContextBuilder, _sanitize_tool_calls
+from trade_compass_agent.runtime.context import SESSION_STATE_NAME, ContextBuilder, _sanitize_tool_calls, paper_order_key
 from trade_compass_agent.runtime.compression.budget import TokenBudget
 from trade_compass_agent.runtime.compression.summarizer import (
     latest_persisted_summary,
@@ -122,38 +122,38 @@ def _bind_order_identity(call):
 
 
 def _recover_pending_order_receipts(config, store, session) -> None:
-    """Settle a prior turn's persisted order intent using the original ledger ID."""
+    """Reconcile open order intents even if a prior lookup could not read the ledger."""
     from trade_compass_agent.runtime.tools.portfolio import revoke_and_reconcile_paper_trade
 
-    receipt_unconfirmed: dict[str, bool] = {}
-    pending = []
-    for message in reversed(session.messages):
+    receipt_unconfirmed: dict[tuple[str, str], bool | None] = {}
+    current_orders: dict[str, tuple[str, str]] = {}
+    for message in session.messages:
         if message.role == "user" and message.name != SESSION_STATE_NAME:
-            break
+            current_orders.clear()
+        for call in message.tool_calls:
+            if key := paper_order_key(call):
+                receipt_unconfirmed.setdefault(key, None)
+                current_orders[key[0]] = key
         if message.role == "tool" and message.name == "place_paper_trade" and message.tool_call_id:
             try:
                 result = json.loads(message.content)
             except (TypeError, ValueError):
-                result = None
-            receipt_unconfirmed.setdefault(message.tool_call_id, isinstance(result, dict)
-                                           and result.get("execution_unconfirmed") is True)
-        for call in message.tool_calls:
-            function = call.get("function") or {}
-            call_id = call.get("id")
-            if function.get("name") != "place_paper_trade" or not call_id or receipt_unconfirmed.get(call_id) is False:
                 continue
-            try:
-                arguments = json.loads(function.get("arguments", ""))
-            except (TypeError, ValueError):
+            if not isinstance(result, dict):
                 continue
-            if isinstance(arguments, dict) and arguments.get("trade_id"):
-                pending.append((call_id, str(arguments["trade_id"]), call_id in receipt_unconfirmed))
-                receipt_unconfirmed[call_id] = False
-    for call_id, trade_id, had_unconfirmed_receipt in reversed(pending):
+            if trade_id := result.get("trade_id"):
+                key = (message.tool_call_id, str(trade_id))
+            else:
+                key = current_orders.get(message.tool_call_id)
+            if key is not None and key in receipt_unconfirmed and receipt_unconfirmed[key] is not False:
+                receipt_unconfirmed[key] = result.get("execution_unconfirmed") is True
+    for (call_id, trade_id), unconfirmed in receipt_unconfirmed.items():
+        if unconfirmed is False:
+            continue
         receipt = revoke_and_reconcile_paper_trade(
             config.data_dir, config.trading_costs, trade_id, sync_projections=False, blocking=False,
         )
-        if had_unconfirmed_receipt and not receipt:
+        if unconfirmed and not receipt:
             continue
         result = json.loads(receipt) if receipt else {
             "error": "未能核实先前订单的结果，请核对原记录。", "execution_unconfirmed": True, "trade_id": trade_id,
