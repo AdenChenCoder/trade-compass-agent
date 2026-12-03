@@ -21,6 +21,13 @@ class AgentTurnError(Exception):
         self.status_code = status_code
 
 
+class ModelResponseTimeout(AgentTurnError, TimeoutError):
+    """The provider failed to return a response within its operation budget."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(f"LLM request failed: {detail}", status_code=504)
+
+
 class LLMIncompleteResponseError(AgentTurnError):
     """A completed generation contained no final answer or executable tool call."""
 
