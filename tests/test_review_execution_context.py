@@ -13,7 +13,7 @@ from trade_compass_agent.runtime.tools import builtin_operations as ops
 
 def journal_review_response(issue=None, *, payload=None):
     if payload and "numeric_sections" in payload:
-        return json.dumps({"price_multiples": [], "position_pnl": []})
+        return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": []})
     if payload and "reflection_source" in payload:
         return json.dumps({"review": [], "lessons": [], "sources": []})
     return json.dumps({"review": issue, "lessons": None})
@@ -273,6 +273,7 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
                 comparisons = [{"quote": claim, "section": "review", "price": 20, "base_price": 11, "multiple": multiple}]
                 return ChatCompletion(content=json.dumps({
                     "price_multiples": comparisons if multiple is not None else [], "position_pnl": [],
+                    "trade_intervals": [],
                 }))
             if "reflection_source" not in payload:
                 return ChatCompletion(content=journal_review_response())
@@ -340,6 +341,7 @@ def test_journal_checks_individual_pnl_even_when_total_is_right(claimed):
             return journal_review_response(payload=payload)
         return json.dumps({
             "price_multiples": [],
+            "trade_intervals": [],
             "position_pnl": [
                 {"quote": f"000001 浮盈 {claimed} 元", "section": "review", "symbol": "000001", "account": None, "amount": claimed},
                 {"quote": "000002 浮盈 20 元", "section": "review", "symbol": "000002", "account": None, "amount": 20},
@@ -357,6 +359,47 @@ def test_journal_checks_individual_pnl_even_when_total_is_right(claimed):
         assert claim not in body
         assert [finding.code for finding in findings] == ["journal_position_pnl_unsupported"]
         assert issues["position_pnl"] == {"review": "000001 浮盈 20 元"}
+
+
+@pytest.mark.parametrize(("phrase", "days", "buy_date", "account", "supported"), [
+    ("次日重新买入", 1, "2026-11-22", "short_stock", False),
+    ("两天后重新买入", 2, "2026-11-22", "short_stock", True),
+    ("隔天重新买入", 1, "2026-11-21", "short_stock", True),
+    ("两天后重新买入", 2, "2026-11-22", "etf_rotation", False),
+    ("11 月 23 日重新买入", None, "2026-11-22", "short_stock", True),
+])
+def test_journal_checks_reentry_interval_using_local_fill_days(phrase, days, buy_date, account, supported):
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    claim = f"000001 在 11 月 21 日平仓，{phrase}。"
+    draft = f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n分别核算原仓与新仓。"
+    fills = [
+        {"symbol": "000001", "account": "short_stock", "side": "sell", "timestamp": "2026-11-20T16:30:00Z"},
+        {"symbol": "000001", "account": account, "side": "buy", "timestamp": f"{buy_date}T16:45:00Z"},
+    ]
+    receipts = [
+        ("analyze_portfolio", json.dumps({"ledger_available": True, "ledger_date": day, "day_trade_count": 0})),
+        ("search_decisions", json.dumps([{"execution_trades": fills}])),
+    ]
+
+    def review(_system, user, _schema):
+        payload = json.loads(user)
+        if "numeric_sections" not in payload:
+            return journal_review_response(payload=payload)
+        intervals = [] if days is None else [{
+            "section": "review", "quote": claim, "symbol": "000001", "account": None,
+            "sold_on": "2026-11-21", "bought_on": None, "days": days,
+        }]
+        return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": intervals})
+
+    body, findings, issues = render_journal_body(
+        draft, receipts, day, timezone="Asia/Shanghai", actions={}, reflections={}, review_call=review,
+    )
+    assert (claim in body) is supported
+    assert "分别核算原仓与新仓" in body
+    assert [finding.code for finding in findings] == ([] if supported else ["journal_trade_interval_unsupported"])
+    assert issues["trade_intervals"] == ({} if supported else {"review": claim})
 
 
 @pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt", "recovered"])
