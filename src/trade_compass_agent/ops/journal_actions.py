@@ -150,6 +150,9 @@ _LABELED_TRADE_PRICE = re.compile(
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
 _TRADE_QUANTITY = re.compile(r"(?<![0-9.])([0-9]+)\s*股")
 _TRADE_ID = re.compile(r"\b(?i:trade_id)[：:= ]+([A-Za-z0-9_-]+)")
+_UNREALIZED_AMOUNT = re.compile(
+    r"(?:浮动盈亏|浮盈亏|浮盈|浮亏|未实现盈亏)(?:金额)?\s*(?:暂记为|记为|为|约)?\s*[+\-−]?[0-9]+(?:\.[0-9]+)?\s*元"
+)
 _CLOSE_VERBS = ("平掉原仓", "卖出并平仓", "卖出平仓", "卖出清仓", "平仓", "清仓")
 _RELATIVE_DURATION = re.compile(r"次日|隔日|隔天|翌日|第二天|当日|同日|[0-9一二两三四五六七八九十]+\s*(?:个交易日|交易日|天后|日后|天)")
 _LITERAL_TRADE_PRICE = re.compile(
@@ -554,6 +557,16 @@ def _position_pnl_findings(rows: object, sections: dict[str, str], positions: li
             amount = matches[0].get("unrealized_pnl")
             if type(amount) not in (int, float) or row["amount"] != round(amount, 2):
                 issues[row["section"]] = row["quote"]
+    stale_symbols = {position["symbol"] for position in positions
+                     if position.get("price_is_fresh") is False and isinstance(position.get("symbol"), str)}
+    if stale_symbols:
+        for section, text in _asserted_trade_sentences(sections):
+            symbols = set()
+            for clause in re.split(r"[，,；;]", text):
+                symbols = set(_TRADE_SYMBOL.findall(clause)) or symbols
+                if (_UNREALIZED_AMOUNT.search(clause)
+                        and (not symbols or symbols & stale_symbols or re.search(r"合计|总计|总浮", clause))):
+                    issues.setdefault(section, clause.strip())
     return issues
 
 

@@ -987,3 +987,26 @@ def test_journal_checks_observed_close_and_execution_dates_against_their_own_rec
     )
     assert (statement in body) is supported
     assert [finding.code for finding in findings] == ([] if supported else ["journal_trade_fact_unsupported"])
+
+
+def test_ledger_only_journal_rejects_placeholder_pnl_even_without_model_extraction():
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    receipt = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0,
+               "positions": [{"symbol": "000001", "price_is_fresh": False, "avg_cost": 20},
+                             {"symbol": "000002", "price_is_fresh": True, "unrealized_pnl": 40}]}
+    valid = "000001 持仓成本 20 元，实时行情和浮动盈亏未核实。000002 最新价 10.4 元，浮盈 40 元。"
+    placeholder = "000001 未获取实时行情，浮盈亏金额暂记为 0.0 元。"
+
+    def review(_system, message, _schema):
+        return journal_review_response(payload=json.loads(message))
+
+    for statement, expected in ((valid, True), (placeholder, False)):
+        body, findings, _ = render_journal_body(
+            f"## 持仓与复盘\n{statement}\n\n## 教训与待核实\n复核时保留来源。",
+            [("analyze_portfolio", json.dumps(receipt))], day, timezone="Asia/Shanghai",
+            actions={}, reflections={}, review_call=review,
+        )
+        assert (statement in body) is expected
+        assert [finding.code for finding in findings] == ([] if expected else ["journal_position_pnl_unsupported"])
