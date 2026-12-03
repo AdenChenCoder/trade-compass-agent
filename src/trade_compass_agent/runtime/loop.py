@@ -1060,11 +1060,14 @@ class AgentLoop:
                     budget = min(150.0, remaining - 10.0) if remaining is not None else 150.0
                     if budget > 0:
                         deadline = time.monotonic() + budget
-                        for finish in (stock_review.complete_from_draft, stock_review.assess_omitted):
+                        for finish, args in (
+                            (stock_review.complete_from_draft, (final_text, read_only_report_call)),
+                            (stock_review.assess_unresolved, (read_only_report_call,)),
+                        ):
                             try:
                                 with llm_request_deadline(deadline, is_cancelled=is_cancelled):
                                     check_execution_active()
-                                    finish(final_text, read_only_report_call)
+                                    finish(*args)
                             except TurnInterruptedError:
                                 raise
                             except Exception as exc:

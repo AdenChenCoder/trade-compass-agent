@@ -323,29 +323,43 @@ class ShortStockReview:
                 continue
             self.record(row, source="report_completion", excerpt=excerpt)
 
-    def assess_omitted(self, draft: str, call) -> None:
+    def assess_unresolved(self, call) -> None:
         plan = {i: line for i, line in enumerate(self.morning_analysis.splitlines(), 1) if line.strip()}
-        if not plan:
+        plan_symbols = {i: set(re.findall(r"(?<!\d)\d{6}(?!\d)", line)) for i, line in plan.items()}
+        thresholds = {
+            i: {float(number) for number in re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", line)
+                if number not in plan_symbols[i]}
+            for i, line in plan.items()
+        }
+        if not any(thresholds.values()):
             return
+        with self._lock:
+            ordered = set(self.orders) | {row["symbol"] for row in self._orders_in_commit.values()}
         pending = {symbol: row for symbol, row in self.candidates.items()
-                   if row["evidence_status"] == "ready" and symbol not in self.decisions and symbol not in self.orders
-                   and not re.search(rf"(?<!\d){symbol}(?!\d)", draft)}
+                   if row["evidence_status"] == "ready" and symbol not in self.decisions and symbol not in ordered}
         if not pending:
             return
-        with llm_response_contract(max_tokens=4096, response_schema=_ASSESSMENT_SCHEMA, precise=True):
+        market_values = {}
+        for symbol, candidate in pending.items():
+            daily = candidate["daily_bars"]
+            quote = candidate["live_quote"]
+            values = {key: quote.get(key) for key in ("price", "low", "high", "prev_close")}
+            values.update(ma20=daily["ma20"], last_close=daily["recent"][-1]["C"])
+            market_values[symbol] = {key: value for key, value in values.items() if _positive(value)}
+        with llm_response_contract(max_tokens=8192, response_schema=_ASSESSMENT_SCHEMA, precise=True):
             raw = call(
-                "在盘中报告发布前补判主流程遗漏的候选。只能依据当日晨间计划中适用的明确入场条件，"
+                "在盘中报告发布前补判主流程未提交判断的候选。只能依据当日晨间计划中适用的明确入场条件，"
                 "用该股票本轮的已核实行情证明至少一项必要条件未满足。逐只复核。"
                 "只返回 JSON 对象 {decisions: [...]}。每项写 symbol、reason（中文，具体未达条件及数值）、"
                 "plan_line（条件所在原文行号）、metric（price/low/high/prev_close/ma20/last_close）、"
                 "value（该股票对应指标的原始数值）、threshold（计划条件原文中的数值）、"
                 "failure_if（value 相对 threshold 为 lt/lte/gt/gte 时，才算未达到该条件）。"
-                "ma20 是上一交易日计算的 20 日均线，"
-                "last_close 是 daily_bars.recent 最后一根已收盘日线的 C。"
+                "market_values 按证券代码列出本轮数据，缺少的指标不可引用。"
+                "ma20 是上一交易日的 20 日均线，last_close 是上一交易日的日线收盘价。"
                 "严格区分当日最低价、实时价与昨收。仅评级、无成交、持仓或未达到非必要条件均不能作为依据。"
                 "没有适用的明确条件、证据无法独立支持结论、条件可能满足时，省略该股票。"
                 "不得使用其他股票的数据、虚构条件或返回任何订单。",
-                json.dumps({"plan_lines": plan, "candidates": list(pending.values())}, ensure_ascii=False),
+                json.dumps({"plan_lines": plan, "market_values": market_values}, ensure_ascii=False),
             )
         check_execution_active()
         rows = _payload(raw).get("decisions")
@@ -362,18 +376,11 @@ class ShortStockReview:
             if (type(number) is not int or number not in plan or not isinstance(metric, str)
                     or not _positive(value) or not _positive(threshold) or not isinstance(failure_if, str)):
                 continue
-            candidate = pending[symbol]
-            daily = candidate["daily_bars"]
-            quote = candidate["live_quote"]
-            values = {key: quote.get(key) for key in ("price", "low", "high", "prev_close")}
-            values.update(ma20=daily["ma20"], last_close=daily["recent"][-1]["C"])
-            if not _positive(values.get(metric)) or value != values[metric]:
+            if value != market_values[symbol].get(metric):
                 continue
-            plan_symbols = set(re.findall(r"(?<!\d)\d{6}(?!\d)", plan[number]))
-            if plan_symbols and symbol not in plan_symbols:
+            if plan_symbols[number] and symbol not in plan_symbols[number]:
                 continue
-            plan_numbers = re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", plan[number])
-            if not any(number not in plan_symbols and float(number) == threshold for number in plan_numbers):
+            if threshold not in thresholds[number]:
                 continue
             if not {"lt": value < threshold, "lte": value <= threshold,
                     "gt": value > threshold, "gte": value >= threshold}.get(failure_if, False):

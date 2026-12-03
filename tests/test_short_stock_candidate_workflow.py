@@ -498,8 +498,9 @@ def test_final_report_assesses_omissions_with_same_round_evidence(config, monkey
     now = datetime(2026, 12, 3, 10, 5)
     day = now.date()
     _freeze_intraday_candidates(
-        config, monkeypatch, now, {"000716": 5.92, "600520": 9.36, "300579": 8.7, "300750": 9.36},
-        plan="000716 回踩 5.8 至 5.9 元。\n600520 回踩 8.5 至 9.0 元。\n300579 回踩 8.5 至 9.0 元。",
+        config, monkeypatch, now,
+        {"000716": 5.92, "600520": 9.36, "300579": 8.7, "300750": 9.36, "600584": 9.48},
+        plan="000716 回踩 5.8 至 5.9 元。\n600520 回踩 8.5 至 9.0 元。\n300579 回踩 8.5 至 9.0 元。\n600584 回踩 8.5 至 9.0 元。",
     )
     real_agent = builtin_operations.run_agent_step
     calls = []
@@ -507,8 +508,10 @@ def test_final_report_assesses_omissions_with_same_round_evidence(config, monkey
     class FrozenModel:
         def stream_complete(self, messages, *, tools=None, **_kwargs):
             assert not tools
+            if messages[0].content.startswith("从盘中报告逐只提取"):
+                return ChatCompletion(content='{"decisions":[]}')
             if not messages[0].content.startswith("在盘中报告发布前补判"):
-                return ChatCompletion(content="当轮未形成可执行买单。")
+                return ChatCompletion(content="当轮未形成可执行买单。600584 继续关注。")
             calls.append(json.loads(messages[-1].content))
             return ChatCompletion(content=json.dumps({"decisions": [
                 {"symbol": "000716", "reason": "当日最低价 5.92 元，高于计划回踩上限 5.90 元。",
@@ -519,6 +522,8 @@ def test_final_report_assesses_omissions_with_same_round_evidence(config, monkey
                  "plan_line": 3, "metric": "low", "value": 8.7, "threshold": 9, "failure_if": "gt"},
                 {"symbol": "300750", "reason": "引用了另一只股票的计划。",
                  "plan_line": 2, "metric": "low", "value": 9.36, "threshold": 9, "failure_if": "gt"},
+                {"symbol": "600584", "reason": "当日最低价 9.48 元，高于计划回踩上限 9.00 元。",
+                 "plan_line": 4, "metric": "low", "value": 9.48, "threshold": 9, "failure_if": "gt"},
             ]}))
 
     async def agent(ctx, prompt, job_id, **kwargs):
@@ -529,13 +534,17 @@ def test_final_report_assesses_omissions_with_same_round_evidence(config, monkey
     monkeypatch.setattr(builtin_operations, "run_agent_step", agent)
     result = _run("autonomous_trading", day, config, "omitted")
     assert len(calls) == 1
+    assert calls[0]["market_values"]["000716"] == pytest.approx(
+        {"price": 6.02, "low": 5.92, "ma20": 15.2, "last_close": 15.2},
+    )
     assert "000716 · 入场条件不满足" in result["data"]["analysis"]
+    assert "600584 · 入场条件不满足" in result["data"]["analysis"]
     assert "300579 · 尚无入场判断" in result["data"]["analysis"]
     saved = result["data"]["short_stock_review"]["candidates"]
     assert saved[0]["decision_basis"] == {"metric": "low", "value": 5.92, "threshold": 5.9, "failure_if": "gt"}
     assert saved[0]["decision_source"] == "candidate_assessment"
     assert read_short_stock_reviews(config.data_dir, day)["outcome_counts"] == {
-        "conditions_not_met": 1, "decision_unrecorded": 3,
+        "conditions_not_met": 2, "decision_unrecorded": 3,
     }
     assert result["degraded"]
     assert not (config.data_dir / "paper_trades.jsonl").exists()
