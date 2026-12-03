@@ -960,6 +960,34 @@ class AgentLoop:
             native_tool_result(tc, result)
             return result
 
+        journal_qwen = self.prefetch_journal_portfolio and is_lmstudio_qwen(
+            getattr(client, "name", ""), getattr(client, "model", ""),
+        )
+
+        def finish_journal():
+            from trade_compass_agent.ops.journal_actions import (
+                JOURNAL_DRAFT_SCHEMA, journal_terminal_draft, journal_terminal_messages,
+            )
+
+            with llm_maintenance_mode(response_schema=JOURNAL_DRAFT_SCHEMA):
+                draft = client.stream_complete(
+                    journal_terminal_messages(writer_messages()), tools=None, is_cancelled=is_cancelled,
+                )
+            return replace(draft, content=journal_terminal_draft(draft.content or ""))
+
+        def refresh_journal_after_timeout():
+            portfolio_reads = [raw for name, raw in tool_calls_log if name == "analyze_portfolio"]
+            if len(portfolio_reads) != 1:
+                return
+            try:
+                ledger = json.loads(portfolio_reads[0])
+            except ValueError:
+                return
+            if isinstance(ledger, dict) and ledger.get("positions"):
+                accept_tool_calls(ChatCompletion(content=None, tool_calls=[
+                    ToolCall(id=uuid4().hex, name="analyze_portfolio", arguments="{}"),
+                ]))
+
         api_rounds_used = 0
         try:
             native = isinstance(client, NativeAgentClient)
@@ -1024,26 +1052,35 @@ class AgentLoop:
                     if not buffer_report:
                         self._emit("delta", {"text": chunk})
 
+                interactive_deadline = None
+                if journal_qwen and not is_last_round:
+                    from trade_compass_agent.llm.providers import _remaining_request_time
+                    remaining = _remaining_request_time()
+                    if remaining is not None:
+                        interactive_deadline = time.monotonic() + min(120, remaining / 2)
                 try:
-                    if (is_last_round and self.prefetch_journal_portfolio
-                            and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))):
-                        from trade_compass_agent.ops.journal_actions import (
-                            JOURNAL_DRAFT_SCHEMA, journal_terminal_draft, journal_terminal_messages,
-                        )
-
-                        with llm_maintenance_mode(response_schema=JOURNAL_DRAFT_SCHEMA):
-                            completion = client.stream_complete(
-                                journal_terminal_messages(writer_messages()), tools=None, is_cancelled=is_cancelled,
-                            )
-                        completion = replace(completion, content=journal_terminal_draft(completion.content or ""))
+                    if is_last_round and journal_qwen:
+                        completion = finish_journal()
                     else:
-                        with llm_tool_choice("none" if is_last_round else None):
-                            completion = client.stream_complete(
-                                writer_messages(),
-                                tools=tool_schemas,
-                                on_delta=_on_delta,
-                                is_cancelled=is_cancelled,
-                            )
+                        budget = llm_request_deadline(interactive_deadline) if interactive_deadline else nullcontext()
+                        try:
+                            with budget, llm_tool_choice("none" if is_last_round else None):
+                                completion = client.stream_complete(
+                                    writer_messages(),
+                                    tools=tool_schemas,
+                                    on_delta=_on_delta,
+                                    is_cancelled=is_cancelled,
+                                )
+                        except (LLMExecutionCancelled, TimeoutError):
+                            if interactive_deadline is None or time.monotonic() < interactive_deadline:
+                                raise
+                            _check_cancelled()
+                            check_execution_active()
+                            final_text = ""
+                            self._emit("status", {"text": "根据已保存的回执整理日记…"})
+                            refresh_journal_after_timeout()
+                            completion = finish_journal()
+                            is_last_round = True
                 except LLMIncompleteResponseError:
                     final_text = ""
                     break
@@ -1146,7 +1183,6 @@ class AgentLoop:
 
             from trade_compass_agent.runtime.report_quality import assess_data_quality
             from trade_compass_agent.runtime.report_publication import publish_task_report
-            from trade_compass_agent.llm.providers import check_execution_active
 
             def publication_active():
                 _check_cancelled()
@@ -1154,7 +1190,7 @@ class AgentLoop:
 
             stock_review = getattr(self._tools, "short_stock_review", None)
             if stock_review is not None:
-                from trade_compass_agent.llm.providers import _remaining_request_time, llm_request_deadline
+                from trade_compass_agent.llm.providers import _remaining_request_time
                 from trade_compass_agent.runtime.tools.short_stock_review import TOOL, short_stock_report_text
 
                 pending = stock_review.pending_symbols()

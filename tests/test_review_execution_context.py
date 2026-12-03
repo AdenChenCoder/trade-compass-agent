@@ -793,3 +793,59 @@ def test_journal_marks_a_list_of_missing_evidence_without_skipping_later_activit
     assert "各账户全天无操作" not in body and "原仓已平" in body
     assert issues["activity"]["lessons"]["quote"] == "各账户全天无操作。"
     assert [finding.code for finding in findings] == ["journal_activity_unsupported"]
+
+
+def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch):
+    import time
+
+    from trade_compass_agent.config import AgentConfig, LLMConfig
+    from trade_compass_agent.llm.providers import ChatCompletion, LLMExecutionCancelled, _request_deadline
+    from trade_compass_agent.runtime import loop
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
+                       agent=AgentConfig(max_tool_rounds=2, llm_session_titles=False))
+    day = "2026-11-24"
+    reads = []
+    attempts = []
+    elapsed = [0]
+    position = {"symbol": "000001", "account": "short_stock", "quantity": 100,
+                "avg_cost": 10, "price_is_fresh": False}
+
+    def execute(_, name, args):
+        assert name == "analyze_portfolio"
+        reads.append(name)
+        result = {"positions": [position]}
+        if len(reads) == 1:
+            result.update(ledger_available=True, ledger_date=day, day_trade_count=0)
+        return json.dumps(result)
+
+    def complete(messages, **kwargs):
+        if messages[0].content.startswith("只核对盘后日记"):
+            return ChatCompletion(content=journal_review_response(payload=json.loads(messages[-1].content)))
+        attempts.append(_request_deadline.get())
+        if len(attempts) == 1:
+            elapsed[0] = 121
+            raise LLMExecutionCancelled("Journal writer subdeadline")
+        assert kwargs["tools"] is None and messages[-1].name == "journal_final_sources"
+        assert len(json.loads(messages[-1].content)["receipts"]) == 2
+        return ChatCompletion(content=json.dumps({
+            "review": "000001 持仓 100 股，当前行情未核实。",
+            "lessons": "待核实：有效报价。",
+        }, ensure_ascii=False))
+
+    monkeypatch.setattr(loop, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + elapsed[0]))
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
+        name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *a, **k: None)
+    monkeypatch.setattr(ToolRegistry, "execute", execute)
+    output = asyncio.run(ops.agent_daily_journal(StepContext(
+        config=config, date=date.fromisoformat(day), step_timeout_seconds=240, run_id="writer-subdeadline",
+    )))
+    assert reads == ["analyze_portfolio", "analyze_portfolio"]
+    assert len(attempts) == 2 and attempts[0] < attempts[1]
+    assert "本地账本记录当日无成交" in output.data["analysis"]
+    assert "000001 持仓 100 股，当前行情未核实" in output.data["analysis"]
