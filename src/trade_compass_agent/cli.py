@@ -244,6 +244,17 @@ def run_job(job_id: str) -> None:
         print(f"{job_id}: completed")
 
 
+def run_review_correction(run_id: str, *, apply: bool) -> None:
+    from trade_compass_agent.ops.review_correction import correct_review
+
+    try:
+        text = correct_review(load_app_config(), run_id, apply=apply)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+    print(text)
+    print("\n更正已关联至原运行。" if apply else "\n以上为预览。使用 --apply 保存更正。")
+
+
 def run_scheduler_list() -> None:
     scheduler = TickScheduler(reap_on_init=False)
     print("Built-in jobs:")
@@ -1085,6 +1096,9 @@ def _configure_jobs_parser(parser: argparse.ArgumentParser) -> None:
     runs.add_argument("--limit", type=int, default=20)
     run = job_sub.add_parser("run", aliases=["run-once"], help=command_help("jobs", "run"))
     run.add_argument("job_id")
+    correct = job_sub.add_parser("correct-review", help=command_help("jobs", "correct-review"))
+    correct.add_argument("run_id")
+    correct.add_argument("--apply", action="store_true")
     add = job_sub.add_parser("add", help=command_help("jobs", "add"))
     add.add_argument("--name", required=True)
     add.add_argument("--prompt", required=True)
@@ -1436,6 +1450,8 @@ def main() -> None:
             run_scheduler_runs(limit=args.limit)
         elif args.scheduler_command in {"run", "run-once"}:
             run_job(args.job_id)
+        elif args.scheduler_command == "correct-review":
+            run_review_correction(args.run_id, apply=args.apply)
         elif args.scheduler_command == "add":
             run_scheduler_add(
                 args.name, args.prompt, args.schedule, trading_day_only=args.trading_day_only
