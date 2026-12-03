@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from operator import ge, gt, le, lt
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from trade_compass_agent.data.network import run_with_timeout
 from trade_compass_agent.llm.providers import (
-    LLMExecutionCancelled, _remaining_request_time, check_execution_active, llm_maintenance_mode, llm_response_contract,
+    LLMExecutionCancelled, _remaining_request_time, check_execution_active, llm_maintenance_mode,
 )
 from trade_compass_agent.ops.stock_review_store import review_path, write_review
 from trade_compass_agent.ops.trading_calendar import prev_trading_day
@@ -101,23 +102,26 @@ _COMPLETION_SCHEMA = {
     "required": ["decisions"],
     "additionalProperties": False,
 }
-_ASSESSMENT_SCHEMA = {
+_ENTRY_METRICS = {
+    "price": "当轮价", "low": "当日最低价", "high": "当日最高价",
+    "prev_close": "昨收", "ma20": "上一交易日 20 日均线", "last_close": "上一交易日日线收盘价",
+}
+_FAILED_COMPARISONS = {"lt": (lt, "低于"), "lte": (le, "不高于"), "gt": (gt, "高于"), "gte": (ge, "不低于")}
+_ENTRY_RULE_SCHEMA = {
     "type": "object",
-    "properties": {"decisions": {"type": "array", "items": {
+    "properties": {"rules": {"type": "array", "items": {
         "type": "object",
         "properties": {
             "symbol": {"type": "string"},
-            "reason": {"type": "string"},
             "plan_line": {"type": "integer"},
-            "metric": {"type": "string", "enum": ["price", "low", "high", "prev_close", "ma20", "last_close"]},
-            "value": {"type": "number"},
-            "failure_if": {"type": "string", "enum": ["lt", "lte", "gt", "gte"]},
+            "metric": {"type": "string", "enum": list(_ENTRY_METRICS)},
+            "failure_if": {"type": "string", "enum": list(_FAILED_COMPARISONS)},
             "threshold": {"type": "number"},
         },
-        "required": ["symbol", "reason", "plan_line", "metric", "value", "failure_if", "threshold"],
+        "required": ["symbol", "plan_line", "metric", "failure_if", "threshold"],
         "additionalProperties": False,
     }}},
-    "required": ["decisions"],
+    "required": ["rules"],
     "additionalProperties": False,
 }
 
@@ -327,7 +331,7 @@ class ShortStockReview:
         plan = {i: line for i, line in enumerate(self.morning_analysis.splitlines(), 1) if line.strip()}
         plan_symbols = {i: set(re.findall(r"(?<!\d)\d{6}(?!\d)", line)) for i, line in plan.items()}
         thresholds = {
-            i: {float(number) for number in re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", line)
+            i: {float(number) for number in re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.]|\s*[%％])", line)
                 if number not in plan_symbols[i]}
             for i, line in plan.items()
         }
@@ -346,23 +350,24 @@ class ShortStockReview:
             values = {key: quote.get(key) for key in ("price", "low", "high", "prev_close")}
             values.update(ma20=daily["ma20"], last_close=daily["recent"][-1]["C"])
             market_values[symbol] = {key: value for key, value in values.items() if _positive(value)}
-        with llm_response_contract(max_tokens=8192, response_schema=_ASSESSMENT_SCHEMA, precise=True):
+        # The model extracts existing rules without seeing prices. The runtime evaluates each comparison.
+        with llm_maintenance_mode(max_tokens=3072, response_schema=_ENTRY_RULE_SCHEMA):
             raw = call(
-                "在盘中报告发布前补判主流程未提交判断的候选。只能依据当日晨间计划中适用的明确入场条件，"
-                "用该股票本轮的已核实行情证明至少一项必要条件未满足。逐只复核。"
-                "只返回 JSON 对象 {decisions: [...]}。每项写 symbol、reason（中文，具体未达条件及数值）、"
-                "plan_line（条件所在原文行号）、metric（price/low/high/prev_close/ma20/last_close）、"
-                "value（该股票对应指标的原始数值）、threshold（计划条件原文中的数值）、"
-                "failure_if（value 相对 threshold 为 lt/lte/gt/gte 时，才算未达到该条件）。"
-                "market_values 按证券代码列出本轮数据，缺少的指标不可引用。"
-                "ma20 是上一交易日的 20 日均线，last_close 是上一交易日的日线收盘价。"
-                "严格区分当日最低价、实时价与昨收。仅评级、无成交、持仓或未达到非必要条件均不能作为依据。"
-                "没有适用的明确条件、证据无法独立支持结论、条件可能满足时，省略该股票。"
-                "不得使用其他股票的数据、虚构条件或返回任何订单。",
-                json.dumps({"plan_lines": plan, "market_values": market_values}, ensure_ascii=False),
+                "在盘中报告发布前补判需要逐只摘录晨间计划中已经写明的必要入场价格条件。只摘录，不做判断。"
+                "只返回 JSON 对象 {rules: [...]}。每项包括 symbol、plan_line（原文行号）、"
+                "metric（原文明示的价格指标）、threshold（原文中的价格阈值，单位为元）、"
+                "failure_if（指标相对阈值为 lt/lte/gt/gte 时，该必要条件即未满足）。"
+                "若原文要求当日最低价进入 5.80 至 5.90 元区间，"
+                "可摘录 low、5.90、gt，因为高于上限时不曾触及区间。"
+                "按证券代码使用 available_metrics；指标含义见 metric_labels。"
+                "有替代入场条件、只有评级、需要猜测价格指标或没有明确适用的价格阈值时，省略该股票。"
+                "每只至多摘录一条，禁止复用另一只股票的规则，无需输出订单。",
+                json.dumps({"plan_lines": plan, "metric_labels": _ENTRY_METRICS,
+                            "available_metrics": {symbol: list(values) for symbol, values in market_values.items()}},
+                           ensure_ascii=False),
             )
         check_execution_active()
-        rows = _payload(raw).get("decisions")
+        rows = _payload(raw).get("rules")
         if not isinstance(rows, list):
             return
         rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get("symbol"), str)]
@@ -371,22 +376,25 @@ class ShortStockReview:
             symbol = row["symbol"]
             if symbol not in pending or counts[symbol] != 1:
                 continue
-            number, metric, value = (row.get(key) for key in ("plan_line", "metric", "value"))
+            number, metric = (row.get(key) for key in ("plan_line", "metric"))
             threshold, failure_if = row.get("threshold"), row.get("failure_if")
             if (type(number) is not int or number not in plan or not isinstance(metric, str)
-                    or not _positive(value) or not _positive(threshold) or not isinstance(failure_if, str)):
-                continue
-            if value != market_values[symbol].get(metric):
+                    or not _positive(threshold) or not isinstance(failure_if, str)):
                 continue
             if plan_symbols[number] and symbol not in plan_symbols[number]:
                 continue
             if threshold not in thresholds[number]:
                 continue
-            if not {"lt": value < threshold, "lte": value <= threshold,
-                    "gt": value > threshold, "gte": value >= threshold}.get(failure_if, False):
+            value = market_values[symbol].get(metric)
+            comparison = _FAILED_COMPARISONS.get(failure_if)
+            if value is None or comparison is None:
                 continue
+            compare, relation = comparison
+            if not compare(value, threshold):
+                continue
+            reason = f"{_ENTRY_METRICS[metric]} {value:g} 元{relation}晨间计划阈值 {threshold:g} 元"
             self.record(
-                {**row, "outcome": "conditions_not_met"},
+                {"symbol": symbol, "outcome": "conditions_not_met", "reason": reason},
                 source="candidate_assessment", excerpt=plan[number],
                 basis={"metric": metric, "value": value, "threshold": threshold, "failure_if": failure_if},
             )

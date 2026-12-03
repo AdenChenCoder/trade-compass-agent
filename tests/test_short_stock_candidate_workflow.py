@@ -513,17 +513,12 @@ def test_final_report_assesses_omissions_with_same_round_evidence(config, monkey
             if not messages[0].content.startswith("在盘中报告发布前补判"):
                 return ChatCompletion(content="当轮未形成可执行买单。600584 继续关注。")
             calls.append(json.loads(messages[-1].content))
-            return ChatCompletion(content=json.dumps({"decisions": [
-                {"symbol": "000716", "reason": "当日最低价 5.92 元，高于计划回踩上限 5.90 元。",
-                 "plan_line": 1, "metric": "low", "value": 5.92, "threshold": 5.9, "failure_if": "gt"},
-                {"symbol": "600520", "reason": "使用了其他证券的价格。",
-                 "plan_line": 2, "metric": "low", "value": 5.92, "threshold": 9, "failure_if": "gt"},
-                {"symbol": "300579", "reason": "已经触及回踩区间，不能给出条件未达结论。",
-                 "plan_line": 3, "metric": "low", "value": 8.7, "threshold": 9, "failure_if": "gt"},
-                {"symbol": "300750", "reason": "引用了另一只股票的计划。",
-                 "plan_line": 2, "metric": "low", "value": 9.36, "threshold": 9, "failure_if": "gt"},
-                {"symbol": "600584", "reason": "当日最低价 9.48 元，高于计划回踩上限 9.00 元。",
-                 "plan_line": 4, "metric": "low", "value": 9.48, "threshold": 9, "failure_if": "gt"},
+            return ChatCompletion(content=json.dumps({"rules": [
+                {"symbol": "000716", "plan_line": 1, "metric": "low", "threshold": 5.9, "failure_if": "gt"},
+                {"symbol": "600520", "plan_line": 2, "metric": "low", "threshold": 5.9, "failure_if": "gt"},
+                {"symbol": "300579", "plan_line": 3, "metric": "low", "threshold": 9, "failure_if": "gt"},
+                {"symbol": "300750", "plan_line": 2, "metric": "low", "threshold": 9, "failure_if": "gt"},
+                {"symbol": "600584", "plan_line": 4, "metric": "low", "threshold": 9, "failure_if": "gt"},
             ]}))
 
     async def agent(ctx, prompt, job_id, **kwargs):
@@ -534,10 +529,9 @@ def test_final_report_assesses_omissions_with_same_round_evidence(config, monkey
     monkeypatch.setattr(builtin_operations, "run_agent_step", agent)
     result = _run("autonomous_trading", day, config, "omitted")
     assert len(calls) == 1
-    assert calls[0]["market_values"]["000716"] == pytest.approx(
-        {"price": 6.02, "low": 5.92, "ma20": 15.2, "last_close": 15.2},
-    )
-    assert "000716 · 入场条件不满足" in result["data"]["analysis"]
+    assert set(calls[0]["available_metrics"]["000716"]) == {"price", "low", "ma20", "last_close"}
+    assert "5.92" not in json.dumps(calls[0])
+    assert "000716 · 入场条件不满足。当日最低价 5.92 元高于晨间计划阈值 5.9 元" in result["data"]["analysis"]
     assert "600584 · 入场条件不满足" in result["data"]["analysis"]
     assert "300579 · 尚无入场判断" in result["data"]["analysis"]
     saved = result["data"]["short_stock_review"]["candidates"]
