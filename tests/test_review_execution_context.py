@@ -216,7 +216,8 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
 def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkeypatch, ledger):
     from dataclasses import replace
     from trade_compass_agent.config import AgentConfig, LLMConfig
-    from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
+    from trade_compass_agent.llm.providers import ChatCompletion, ChatMessage, ToolCall
+    from trade_compass_agent.ops.journal_actions import journal_writer_context
     from trade_compass_agent.runtime import loop
     from trade_compass_agent.runtime.tools import portfolio as tools
     from trade_compass_agent.portfolio import JsonPaperPortfolio
@@ -253,6 +254,10 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
         if ledger == "recovered" and "ledger_date" not in receipt:
             assert refreshes == [True] and receipt["positions"][0]["price_is_fresh"] is True
             assert receipt["positions"][0]["last_price"] == 10.25
+            previous = [json.loads(row.content) for row in messages[:-1]
+                        if row.role == "tool" and row.name == "analyze_portfolio"]
+            assert len(previous) == 1 and previous[0]["day_trade_count"] == 0
+            assert "positions" not in previous[0] and "recent_trades" not in previous[0]
             return ChatCompletion(content="## 持仓与复盘\n持仓估值已核实。\n\n## 教训与待核实\n按恢复行情核对持仓。")
         if ledger in {"valid", "filled", "recovered"}:
             assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == (ledger == "filled")
@@ -282,6 +287,15 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     if ledger == "recovered":
         assert output.data["degraded"] is False and "持仓估值已核实" in output.data["analysis"]
         assert "持仓价格未更新" not in output.data["analysis"]
+        artifact_id = output.data["verification"]["artifact_id"]
+        artifact = json.loads((config.data_dir / "report_artifacts" / f"{artifact_id}.json").read_text())
+        first, second = [json.loads(row["result"]) for row in artifact["receipts"] if row["tool"] == "analyze_portfolio"]
+        assert first["recent_trades"] == second["recent_trades"]
+        assert first["positions"][0]["price_is_fresh"] is False
+        assert second["positions"][0]["price_is_fresh"] is True
+        second["total_trade_count"] += 1
+        changed = [ChatMessage(role="tool", name="analyze_portfolio", content=json.dumps(row)) for row in (first, second)]
+        assert journal_writer_context(changed) is changed
 
 
 @pytest.mark.parametrize("read_other_source", [True, False])

@@ -912,6 +912,13 @@ class AgentLoop:
                     return True
             return False
 
+        def writer_messages():
+            if self.prefetch_journal_portfolio:
+                from trade_compass_agent.ops.journal_actions import journal_writer_context
+
+                return journal_writer_context(messages)
+            return messages
+
         def native_tool_result(tc, result):
             self._emit("tool_end", build_tool_end_payload(tc.name, native_tool_started.pop(tc.id), result))
             tool_calls_log.append((tc.name, result))
@@ -1008,7 +1015,7 @@ class AgentLoop:
                 try:
                     with llm_tool_choice("none" if is_last_round else None):
                         completion = client.stream_complete(
-                            messages,
+                            writer_messages(),
                             tools=tool_schemas,
                             on_delta=_on_delta,
                             is_cancelled=is_cancelled,
@@ -1093,7 +1100,7 @@ class AgentLoop:
                         ))
                     with llm_tool_choice(None if native else "none"):
                         completion = client.stream_complete(
-                            [*messages, force_prompt], tools=None if native else tool_schemas,
+                            [*writer_messages(), force_prompt], tools=None if native else tool_schemas,
                             on_delta=_on_forced_delta, is_cancelled=is_cancelled,
                         )
                     _check_cancelled()

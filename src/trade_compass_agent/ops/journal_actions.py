@@ -7,13 +7,18 @@ import logging
 import math
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from trade_compass_agent.ops.autonomous_trading import JOB_ID
 from trade_compass_agent.ops.run_content import read_short_stock_reviews
 from trade_compass_agent.runtime.report_contract import Finding
+
+if TYPE_CHECKING:
+    from trade_compass_agent.llm.providers import ChatMessage
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +89,34 @@ def _payload(value: object) -> dict:
         except ValueError:
             return {}
     return value if isinstance(value, dict) else {}
+
+
+def journal_writer_context(messages: list[ChatMessage]) -> list[ChatMessage]:
+    """Keep the dated count and the fresh snapshot without duplicating unchanged ledger detail."""
+    receipts = [(index, _payload(message.content)) for index, message in enumerate(messages)
+                if message.role == "tool" and message.name == "analyze_portfolio"]
+    if len(receipts) < 2:
+        return messages
+    (ledger_index, ledger), (_, refreshed) = receipts[0], receipts[-1]
+    count = ledger.get("day_trade_count")
+    if (ledger.get("ledger_available") is not True or not isinstance(ledger.get("ledger_date"), str)
+            or type(count) is not int or count < 0 or "ledger_available" in refreshed or refreshed.get("error")
+            or not refreshed.get("positions") or not all(row.get("price_is_fresh") is True for row in refreshed["positions"])):
+        return messages
+
+    unchanged = ("recent_trades", "recent_closed_trades", "total_trade_count", "trade_history_truncated",
+                 "account_balances", "total_available_cash", "total_account_capital", "autonomous_trading_enabled")
+    identity = ("symbol", "account", "quantity", "avg_cost")
+    if (any(field not in refreshed or field not in ledger or ledger[field] != refreshed[field] for field in unchanged)
+            or [tuple(row.get(field) for field in identity) for row in ledger.get("positions", [])]
+            != [tuple(row.get(field) for field in identity) for row in refreshed["positions"]]):
+        return messages
+
+    view = {field: ledger[field] for field in ("ledger_available", "ledger_date", "day_trade_count")}
+    view["valuation_scope"] = "持仓、成交明细及估值见本轮后续 analyze_portfolio 完整回执。"
+    visible = messages.copy()
+    visible[ledger_index] = replace(messages[ledger_index], content=json.dumps(view, ensure_ascii=False))
+    return visible
 
 
 def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
