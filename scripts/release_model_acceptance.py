@@ -100,6 +100,11 @@ _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
     rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
+_REFERENCE_PRICE_DIRECTION = re.compile(
+    rf"^(?:相较于?|相比|相对|较|比)\s*(?P<day>{_DAY})(?:日)?\s*(?:的\s*)?{_CLOSE}\s*"
+    rf"(?P<price>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*"
+    rf"(?:(?:并)?未|没有|并非)?(?:呈)?(?:{_DIRECTION})"
+)
 _DIRECTION_LABEL = re.compile(
     rf"^(?:(?:{_PRICE}\s*)?(?:变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
 )
@@ -278,6 +283,8 @@ def report_clauses(text):
             assertions = list(_PRICE_ASSERTION.finditer(clause))
             if labelled:
                 assertions.append(labelled)
+            if reference := _REFERENCE_PRICE_DIRECTION.match(clause):
+                assertions.append(reference)
             boundaries = [match.span() for match in assertions]
             if direction:
                 offset = len(clause) - len(direction_text)
@@ -311,6 +318,10 @@ def check_close_change(clauses, expected):
         ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
         require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
                 "closing-price change uses the wrong dates")
+        if reference := _REFERENCE_PRICE_DIRECTION.match(clause):
+            require_close_unit(reference["unit"])
+            require(reference["day"] == expected[0][0] and Decimal(reference["price"]) == start,
+                    "closing-price change uses the wrong reference date or closing price")
         claim = clause[price[0]:price[2]]
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
         scale_spans = set()
