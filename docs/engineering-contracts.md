@@ -786,6 +786,11 @@ Regression entry points:
   and partial completion; summary and repair share the original deadline and
   cannot replay mutations. Specialist errors and empty results stay incomplete
   through dispatch, HTTP and learning.
+- A scheduled journal reserves time inside the original deadline for structured
+  writing and evidence checks. If the interactive writer exhausts its sub-budget,
+  the Loop can obtain one missing portfolio receipt and invoke the structured
+  writer once. The writer uses the saved receipts and keeps unavailable facts
+  explicit. User cancellation or expiration of the parent budget ends recovery.
 - Journals, close analyses, reflections and strategy reviews use distinct sessions
   per run while old sessions remain searchable. Current-fact claims need actual
   current-turn receipts. Serialize shared SQLite schema/WAL initialization for
