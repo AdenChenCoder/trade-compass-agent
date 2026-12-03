@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [0.5.21] - 2026-12-03
+
+- Include all morning short-stock candidates in each intraday round and
+  review the highest L5 ratings first.
+- Retrieve enough completed daily bars when a provider includes a partial
+  current session. Retry the affected symbols when their history is missing.
+- Recover individual intraday judgments already supported by the report and
+  retain missing judgments as incomplete in the end-of-day review.
+
 ## [0.5.20] - 2026-12-02
 
 - Restore short-stock candidate coverage from the morning screen through

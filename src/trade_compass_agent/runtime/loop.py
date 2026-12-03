@@ -1134,6 +1134,14 @@ class AgentLoop:
             if stock_review is not None:
                 from trade_compass_agent.runtime.tools.short_stock_review import short_stock_report_text
 
+                if not incomplete_reason:
+                    try:
+                        stock_review.complete_from_draft(final_text, read_only_report_call)
+                    except TurnInterruptedError:
+                        raise
+                    except Exception as exc:
+                        publication_active()
+                        logger.warning("Stock assessment completion failed (%s)", type(exc).__name__)
                 final_text = short_stock_report_text(final_text)
             journal_draft = None
             journal_findings = []
