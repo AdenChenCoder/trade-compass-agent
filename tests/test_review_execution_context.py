@@ -889,7 +889,7 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     label = "ETF 轮动" if mode == "wrong_account" else "短线股票"
     old = f"{label} 000001 在 {close_day} 以 {sell_price} 元平仓"
     new = "在 2026-11-23 按 20 元另开新仓"
-    draft = f"## 持仓与复盘\n{old}，{new}。\n\n## 教训与待核实\n分别核算原仓和新仓。"
+    draft = f"## 持仓与复盘\n{old}，{new}。\n\n## 教训与待核实\n分别核算原仓和新仓。000001在11.00元平仓后以20.00元重新建仓。"
     with journal_ledger_read(date.fromisoformat(day)):
         receipt = tool_analyze_portfolio(MarketStack.from_config(config))
     claims = [
@@ -907,6 +907,6 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
         draft, [("analyze_portfolio", receipt)], day, timezone=config.scheduler.timezone,
         actions={}, reflections={}, review_call=review,
     )
-    assert "分别核算原仓和新仓" in body
+    assert "000001在11.00元平仓后以20.00元重新建仓" in body
     assert (old in body and new in body) is (mode == "correct")
     assert [finding.code for finding in findings] == ([] if mode == "correct" else ["journal_trade_fact_unsupported"])
