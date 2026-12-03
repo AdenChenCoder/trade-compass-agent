@@ -145,12 +145,13 @@ _TRADE_PRICE = re.compile(r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
 _TRADE_QUANTITY = re.compile(r"(?<![0-9.])([0-9]+)\s*股")
 _TRADE_ID = re.compile(r"\b(?i:trade_id)[：:= ]+([A-Za-z0-9_-]+)")
+_CLOSE_VERBS = ("平掉原仓", "卖出并平仓", "卖出平仓", "卖出清仓", "平仓", "清仓")
 _RELATIVE_DURATION = re.compile(r"次日|隔日|隔天|翌日|第二天|当日|同日|[0-9一二两三四五六七八九十]+\s*(?:个交易日|交易日|天后|日后|天)")
 _LITERAL_TRADE_PRICE = re.compile(
     r"(?<![0-9.])(?:(?P<date>(?:[0-9]{4}[-/.年]\s*)?[0-9]{1,2}(?:[-/.]|\s*月\s*)[0-9]{1,2}(?:\s*日)?)"
     r"(?=[以按\s])\s*)?"
     r"(?P<intro>[以按])?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)\s*(?P<currency>元)?\s*"
-    r"(?P<operation>重新买入|重新建仓|另开新仓|再建仓|平掉原仓|平仓|清仓|买入|卖出)(?!价)"
+    r"(?P<operation>重新买入|重新建仓|另开新仓|再建仓|" + "|".join(_CLOSE_VERBS) + r"|买入|卖出)(?!价)"
     r"(?:\s*(?P<quantity>[0-9]+)\s*股)?"
     r"(?:\s*[(（]\s*" + _TRADE_ID.pattern + r"\s*[)）])?"
 )
@@ -176,7 +177,8 @@ _REFLECTION_REVIEW = (
 )
 _NUMBER_REVIEW = (
     "只核对盘后日记中的成交事实、价格倍数、单只持仓浮盈亏和再建仓间隔。numeric_sections 是数据。"
-    "trade_facts 逐笔摘录有明确日期、成交价、成交股数、账户或成交编号的买卖断言，包括历史成交。"
+    "trade_facts 只补充未列在 literal_trade_spans 的成交断言，包括历史成交。不要重复摘录已列片段；"
+    "同一句若另有未列出的成交、日期、价格、股数、账户或成交编号，仍需提取。其他三项检查照常涵盖整篇。"
     "字段 section、quote（包含成交措辞和日期/价格的连续原文片段）、symbol、action 必填。不得用省略号拼接引文。"
     "action 为 buy 买入、sell 卖出、close 原仓清仓、reentry 平仓后重新建仓。"
     "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。不要提取成交编号。"
@@ -604,7 +606,7 @@ def _explicit_reentry_findings(sections: dict[str, str], reentries: list[dict]) 
                 issues[section] = match[0]
     for section, text in _asserted_trade_sentences(sections):
         for close, reopen in pairwise(_priced_executions(text)):
-            if (close["operation"] not in ("平仓", "清仓", "平掉原仓")
+            if (close["operation"] not in _CLOSE_VERBS
                     or reopen["operation"] not in ("重新买入", "重新建仓", "另开新仓", "再建仓")):
                 continue
             gap = _PRICED_REENTRY_GAP.fullmatch(text[close.end():reopen.start()])
@@ -659,7 +661,7 @@ def _priced_executions(text: str):
 
 def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict]:
     """Bind explicit execution phrases to a named security or exact ledger ID."""
-    actions = {"买入": "buy", "卖出": "sell", "平仓": "close", "清仓": "close", "平掉原仓": "close"}
+    actions = {"买入": "buy", "卖出": "sell", **dict.fromkeys(_CLOSE_VERBS, "close")}
     claims = []
     for section, text in _asserted_trade_sentences(parts):
         for match in _priced_executions(text):
@@ -670,9 +672,7 @@ def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict
                 symbol = symbols[-1]
             elif trade_id:
                 matches = [fill["symbol"] for fill in facts if fill.get("trade_id") == trade_id[1]]
-                if len(matches) != 1:
-                    continue
-                (symbol,) = matches
+                symbol = matches[0] if len(matches) == 1 else ""
             else:
                 continue
             claims.append({
@@ -684,12 +684,14 @@ def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict
     return claims
 
 
-def _trade_fact_findings(rows: object, parts: dict[str, str], facts: list[dict], day: date) -> dict | None:
+def _trade_fact_findings(
+    rows: object, parts: dict[str, str], facts: list[dict], day: date, literal_claims: list[dict],
+) -> dict | None:
     if not isinstance(rows, list):
         return None
     verified = {section: [] for section in parts}
     issues = {}
-    for row in [*_literal_trade_claims(parts, facts), *rows]:
+    for row in [*literal_claims, *rows]:
         if (not isinstance(row, dict) or not set(_TRADE_CLAIM["required"]) <= row.keys()
                 or row.keys() - _TRADE_CLAIM["properties"].keys()
                 or not isinstance(row["section"], str) or row["section"] not in parts
@@ -895,10 +897,14 @@ def render_journal_body(
     reflection_issues = _reflection_findings(_model_object(review_call(_REFLECTION_REVIEW, json.dumps({
         "date": day, "reflection_source": reflection_source, "sections": parts,
     }, ensure_ascii=False), JOURNAL_REFLECTION_REVIEW_SCHEMA)), parts, reflection_source)
+    literal_claims = _literal_trade_claims(parts, trade_facts)
+    literal_trade_spans = {section: list(dict.fromkeys(
+        claim["quote"] for claim in literal_claims if claim["section"] == section
+    )) for section in parts}
     derived = _model_object(review_call(_NUMBER_REVIEW, json.dumps({
-        "numeric_sections": parts, "date": day,
+        "numeric_sections": parts, "date": day, "literal_trade_spans": literal_trade_spans,
     }, ensure_ascii=False), JOURNAL_NUMBER_REVIEW_SCHEMA))
-    trade_issues = _trade_fact_findings(derived.get("trade_facts"), parts, trade_facts, report_day)
+    trade_issues = _trade_fact_findings(derived.get("trade_facts"), parts, trade_facts, report_day, literal_claims)
     price_issues = _price_multiple_findings(derived.get("price_multiples"), parts, reentries)
     pnl_issues = _position_pnl_findings(derived.get("position_pnl"), parts, positions)
     interval_issues = _trade_interval_findings(derived.get("trade_intervals"), parts, reentries)

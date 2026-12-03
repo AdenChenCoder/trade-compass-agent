@@ -929,6 +929,11 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
 
     def review(_system, message, _schema):
         payload = json.loads(message)
+        if "numeric_sections" in payload:
+            spans = payload["literal_trade_spans"]
+            assert any(close_day in quote and price_text in quote for quote in spans["review"])
+            assert all(quote in payload["numeric_sections"][section]
+                       for section, quotes in spans.items() for quote in quotes)
         return journal_review_response(payload=payload, numbers={"trade_facts": [] if mode == "omitted" else claims})
 
     body, findings, _ = render_journal_body(
