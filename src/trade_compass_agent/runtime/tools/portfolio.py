@@ -520,6 +520,12 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
             elif rules.board not in ("科创板", "北交所") and quantity % rules.min_lot:
                 if quantity != current_portfolio._position_qty(symbol, acct):
                     raise TradeRejected("零股卖出须一次性卖出该标的剩余持仓", "invalid_lot_size")
+        if before_trade_commit := kwargs.get("_before_trade_commit"):
+            before_trade_commit(trade)
+            # Never extend authorization past a cancellation during the local write.
+            if execution_guard is not None:
+                execution_guard()
+            check_execution_active()
 
     try:
         portfolio.record(trade, before_record=validate_execution)

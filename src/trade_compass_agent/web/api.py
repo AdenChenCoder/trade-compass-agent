@@ -4,6 +4,7 @@ import json
 import logging
 import threading
 from datetime import date
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -1456,6 +1457,20 @@ def get_run_detail(run_id: str):
     from trade_compass_agent.ops.delivery_store import DeliveryStore
     payload["deliveries"] = DeliveryStore(config.data_dir / "scheduler.db").for_run(run_id)
     analysis = _analysis_from_steps()
+    if run.job_id == "autonomous_trading" and run.started_at:
+        from trade_compass_agent.ops.stock_review_store import read_saved_review
+        from trade_compass_agent.runtime.tools.short_stock_review import stock_review_section
+
+        review_day = run.started_at.date()
+        if run.artifact:
+            try:
+                review_day = date.fromisoformat(Path(run.artifact).stem)
+            except ValueError:
+                pass
+        if saved := read_saved_review(config.data_dir, review_day, run.id):
+            payload["short_stock_review"] = saved
+            if not analysis and run.finished_at:
+                analysis = stock_review_section(saved)[0].strip()
     if analysis:
         if run.job_id in {"eod_review", "weekly"}:
             from trade_compass_agent.ops.review_correction import with_review_correction

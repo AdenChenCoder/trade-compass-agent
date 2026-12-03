@@ -64,6 +64,8 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
     review = None
     if now.date() == ctx.date:
         review = await asyncio.to_thread(prepare_short_stock_review, ctx.config, morning_plan, now=_market_now)
+        if ctx.run_id:
+            review.persist(ctx.config.data_dir, ctx.date, ctx.run_id)
         ctx.short_stock_review = review
         ctx.report_evidence.extend(review.evidence)
         rows = [

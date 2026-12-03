@@ -1052,16 +1052,24 @@ class AgentLoop:
 
             stock_review = getattr(self._tools, "short_stock_review", None)
             if stock_review is not None:
+                from trade_compass_agent.llm.providers import _remaining_request_time, llm_request_deadline
                 from trade_compass_agent.runtime.tools.short_stock_review import short_stock_report_text
 
                 if not incomplete_reason:
-                    try:
-                        stock_review.complete_from_draft(final_text, read_only_report_call)
-                    except TurnInterruptedError:
-                        raise
-                    except Exception as exc:
-                        publication_active()
-                        logger.warning("Stock assessment completion failed (%s)", type(exc).__name__)
+                    remaining = _remaining_request_time()
+                    budget = min(150.0, remaining - 10.0) if remaining is not None else 150.0
+                    if budget > 0:
+                        deadline = time.monotonic() + budget
+                        for finish in (stock_review.complete_from_draft, stock_review.assess_omitted):
+                            try:
+                                with llm_request_deadline(deadline, is_cancelled=is_cancelled):
+                                    check_execution_active()
+                                    finish(final_text, read_only_report_call)
+                            except TurnInterruptedError:
+                                raise
+                            except Exception as exc:
+                                publication_active()
+                                logger.warning("Stock assessment completion failed (%s)", type(exc).__name__)
                 final_text = short_stock_report_text(final_text)
             period_status, period_finding, period_draft = None, None, None
             if self.review_period is not None:

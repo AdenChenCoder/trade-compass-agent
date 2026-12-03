@@ -2,19 +2,26 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from pathlib import Path
+from threading import RLock
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from trade_compass_agent.data.network import run_with_timeout
 from trade_compass_agent.llm.providers import (
-    LLMExecutionCancelled, _remaining_request_time, check_execution_active, llm_maintenance_mode,
+    LLMExecutionCancelled, _remaining_request_time, check_execution_active, llm_maintenance_mode, llm_response_contract,
 )
+from trade_compass_agent.ops.stock_review_store import review_path, write_review
 from trade_compass_agent.ops.trading_calendar import prev_trading_day
 from trade_compass_agent.portfolio.trading_policy import TradeRejected
+
+logger = logging.getLogger(__name__)
 
 TOOL = "record_short_stock_review"
 SCHEMA = {
@@ -94,6 +101,25 @@ _COMPLETION_SCHEMA = {
     "required": ["decisions"],
     "additionalProperties": False,
 }
+_ASSESSMENT_SCHEMA = {
+    "type": "object",
+    "properties": {"decisions": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "symbol": {"type": "string"},
+            "reason": {"type": "string"},
+            "plan_line": {"type": "integer"},
+            "metric": {"type": "string", "enum": ["price", "low", "high", "prev_close", "ma20", "last_close"]},
+            "value": {"type": "number"},
+            "failure_if": {"type": "string", "enum": ["lt", "lte", "gt", "gte"]},
+            "threshold": {"type": "number"},
+        },
+        "required": ["symbol", "reason", "plan_line", "metric", "value", "failure_if", "threshold"],
+        "additionalProperties": False,
+    }}},
+    "required": ["decisions"],
+    "additionalProperties": False,
+}
 
 
 def _payload(raw: object) -> dict:
@@ -156,8 +182,23 @@ class ShortStockReview:
     observed_at: str | None = None
     decisions: dict[str, dict] = field(default_factory=dict)
     orders: dict[str, dict] = field(default_factory=dict)
+    morning_analysis: str = field(default="", repr=False)
+    _orders_in_commit: dict[str, dict] = field(default_factory=dict, init=False, repr=False)
+    _journal: Path | None = field(default=None, init=False, repr=False)
+    _lock: RLock = field(default_factory=RLock, init=False, repr=False)
 
-    def record(self, args: dict) -> dict:
+    def persist(self, data_dir: Path, day: date, run_id: str) -> None:
+        with self._lock:
+            path = review_path(data_dir, day, run_id)
+            write_review(path, self.snapshot(), self._orders_in_commit, initial=True)
+            self._journal = path
+
+    def _save(self) -> None:
+        if self._journal is not None:
+            write_review(self._journal, self.snapshot(), self._orders_in_commit)
+
+    def record(self, args: dict, *, source: str | None = None, excerpt: str | None = None,
+               basis: dict | None = None) -> dict:
         symbol, outcome, reason = (args.get(key) for key in ("symbol", "outcome", "reason"))
         if not isinstance(symbol, str) or symbol not in self.candidates:
             return {"error": "请使用本轮评估列表中的股票代码"}
@@ -165,12 +206,56 @@ class ShortStockReview:
             return {"error": "请提供有效的评估结果及理由"}
         if self.candidates[symbol]["evidence_status"] != "ready" and outcome == "conditions_not_met":
             return {"error": "候选行情证据不完整，无法确认入场条件是否满足"}
-        if symbol in self.orders:
-            return {"error": "该标的已有下单回执，执行结果以回执为准"}
-        self.decisions[symbol] = {"outcome": outcome, "reason": reason.strip()[:350]}
-        return {"symbol": symbol, **self.decisions[symbol]}
+        with self._lock:
+            if symbol in self.orders or any(row["symbol"] == symbol for row in self._orders_in_commit.values()):
+                return {"error": "该标的已有下单记录，执行结果以回执为准"}
+            previous = self.decisions.get(symbol)
+            entry = {"outcome": outcome, "reason": reason.strip()[:350]}
+            if source is not None:
+                entry["decision_source"] = source
+            if excerpt is not None:
+                entry["decision_excerpt"] = excerpt
+            if basis is not None:
+                entry["decision_basis"] = basis
+            self.decisions[symbol] = entry
+            try:
+                self._save()
+            except OSError:
+                if previous is None:
+                    self.decisions.pop(symbol)
+                else:
+                    self.decisions[symbol] = previous
+                logger.warning("Could not save intraday assessment for %s", symbol)
+                return {"error": "候选评估暂未保存"}
+            return {"symbol": symbol, **entry}
 
-    def record_order(self, arguments, result: str) -> None:
+    def order_arguments(self, arguments):
+        """Give the candidate review and the ledger the same attempt ID."""
+        args = _payload(arguments)
+        symbol = args.get("symbol")
+        if (self._journal is None or not isinstance(symbol, str) or symbol not in self.candidates
+                or args.get("side") != "buy" or args.get("account", "short_stock") != "short_stock"):
+            return arguments, None
+        trade_id = str(args.get("trade_id") or uuid4().hex[:16])
+        return {**args, "trade_id": trade_id}, trade_id
+
+    def before_trade_commit(self, trade) -> None:
+        if (self._journal is None or trade.symbol not in self.candidates
+                or trade.account != "short_stock" or trade.side != "buy"):
+            return
+        with self._lock:
+            previous = self._orders_in_commit.get(trade.trade_id)
+            self._orders_in_commit[trade.trade_id] = {"symbol": trade.symbol, "timestamp": trade.timestamp.isoformat()}
+            try:
+                self._save()
+            except OSError as exc:
+                if previous is None:
+                    self._orders_in_commit.pop(trade.trade_id)
+                else:
+                    self._orders_in_commit[trade.trade_id] = previous
+                raise TradeRejected("候选成交关联暂未保存，本次订单未提交", "stock_review_write_failed") from exc
+
+    def record_order(self, arguments, result: str, *, attempt_id: str | None = None) -> None:
         args = _payload(arguments)
         receipt = _payload(result)
         symbol = receipt.get("symbol") or args.get("symbol")
@@ -178,16 +263,27 @@ class ShortStockReview:
                 or (receipt.get("account") or args.get("account", "short_stock")) != "short_stock"
                 or (receipt.get("side") or args.get("side", "buy")) != "buy"):
             return
-        if self.orders.get(symbol, {}).get("outcome") == "executed":
-            return
-        if (receipt.get("status") == "executed" and receipt.get("trade_id")
-                and receipt.get("symbol") == symbol and receipt.get("account") == "short_stock"):
-            self.orders[symbol] = {"outcome": "executed", "trade_id": receipt["trade_id"]}
-        elif receipt.get("trade_rejected") is True and receipt.get("error"):
-            if self.orders.get(symbol, {}).get("outcome") != "execution_unknown":
-                self.orders[symbol] = {"outcome": "rejected", "reason": str(receipt["error"])[:350]}
-        else:
-            self.orders[symbol] = {"outcome": "execution_unknown"}
+        with self._lock:
+            trade_id = receipt.get("trade_id")
+            previous = self.orders.get(symbol, {}).get("outcome")
+            if (receipt.get("status") == "executed" and isinstance(trade_id, str) and trade_id
+                    and receipt.get("symbol") == symbol and receipt.get("account") == "short_stock"):
+                if previous != "executed":
+                    self.orders[symbol] = {"outcome": "executed", "trade_id": trade_id}
+                self._orders_in_commit.pop(trade_id, None)
+            elif receipt.get("trade_rejected") is True and receipt.get("error"):
+                if attempt_id is not None:
+                    self._orders_in_commit.pop(attempt_id, None)
+                if previous not in {"execution_unknown", "executed"}:
+                    self.orders[symbol] = {"outcome": "rejected", "reason": str(receipt["error"])[:350]}
+            elif previous != "executed":
+                self.orders[symbol] = {"outcome": "execution_unknown"}
+            try:
+                self._save()
+            except OSError:
+                # The ledger may already have committed. Preserve its real receipt;
+                # the previously saved association allows read-side recovery.
+                logger.warning("Could not save intraday order receipt for %s", symbol)
 
     def complete_from_draft(self, draft: str, call) -> None:
         missing = {
@@ -211,6 +307,7 @@ class ShortStockReview:
                             "lines": {i: line for i, line in enumerate(lines, 1) if line.strip()}},
                            ensure_ascii=False),
             )
+        check_execution_active()
         rows = _payload(raw).get("decisions")
         if not isinstance(rows, list):
             return
@@ -224,49 +321,117 @@ class ShortStockReview:
             if (not isinstance(reason, str) or not reason.strip() or reason.strip() not in excerpt
                     or not re.search(rf"(?<!\d){symbol}(?!\d)", excerpt)):
                 continue
-            if "error" not in self.record(row):
-                self.decisions[symbol]["decision_source"] = "report_completion"
-                self.decisions[symbol]["decision_excerpt"] = excerpt
+            self.record(row, source="report_completion", excerpt=excerpt)
+
+    def assess_omitted(self, draft: str, call) -> None:
+        plan = {i: line for i, line in enumerate(self.morning_analysis.splitlines(), 1) if line.strip()}
+        if not plan:
+            return
+        pending = {symbol: row for symbol, row in self.candidates.items()
+                   if row["evidence_status"] == "ready" and symbol not in self.decisions and symbol not in self.orders
+                   and not re.search(rf"(?<!\d){symbol}(?!\d)", draft)}
+        if not pending:
+            return
+        with llm_response_contract(max_tokens=4096, response_schema=_ASSESSMENT_SCHEMA, precise=True):
+            raw = call(
+                "在盘中报告发布前补判主流程遗漏的候选。只能依据当日晨间计划中适用的明确入场条件，"
+                "用该股票本轮的已核实行情证明至少一项必要条件未满足。逐只复核。"
+                "只返回 JSON 对象 {decisions: [...]}。每项写 symbol、reason（中文，具体未达条件及数值）、"
+                "plan_line（条件所在原文行号）、metric（price/low/high/prev_close/ma20/last_close）、"
+                "value（该股票对应指标的原始数值）、threshold（计划条件原文中的数值）、"
+                "failure_if（value 相对 threshold 为 lt/lte/gt/gte 时，才算未达到该条件）。"
+                "ma20 是上一交易日计算的 20 日均线，"
+                "last_close 是 daily_bars.recent 最后一根已收盘日线的 C。"
+                "严格区分当日最低价、实时价与昨收。仅评级、无成交、持仓或未达到非必要条件均不能作为依据。"
+                "没有适用的明确条件、证据无法独立支持结论、条件可能满足时，省略该股票。"
+                "不得使用其他股票的数据、虚构条件或返回任何订单。",
+                json.dumps({"plan_lines": plan, "candidates": list(pending.values())}, ensure_ascii=False),
+            )
+        check_execution_active()
+        rows = _payload(raw).get("decisions")
+        if not isinstance(rows, list):
+            return
+        rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get("symbol"), str)]
+        counts = Counter(row["symbol"] for row in rows)
+        for row in rows:
+            symbol = row["symbol"]
+            if symbol not in pending or counts[symbol] != 1:
+                continue
+            number, metric, value = (row.get(key) for key in ("plan_line", "metric", "value"))
+            threshold, failure_if = row.get("threshold"), row.get("failure_if")
+            if (type(number) is not int or number not in plan or not isinstance(metric, str)
+                    or not _positive(value) or not _positive(threshold) or not isinstance(failure_if, str)):
+                continue
+            candidate = pending[symbol]
+            daily = candidate["daily_bars"]
+            quote = candidate["live_quote"]
+            values = {key: quote.get(key) for key in ("price", "low", "high", "prev_close")}
+            values.update(ma20=daily["ma20"], last_close=daily["recent"][-1]["C"])
+            if not _positive(values.get(metric)) or value != values[metric]:
+                continue
+            plan_symbols = set(re.findall(r"(?<!\d)\d{6}(?!\d)", plan[number]))
+            if plan_symbols and symbol not in plan_symbols:
+                continue
+            plan_numbers = re.findall(r"(?<![\d.])\d+(?:\.\d+)?(?![\d.])", plan[number])
+            if not any(number not in plan_symbols and float(number) == threshold for number in plan_numbers):
+                continue
+            if not {"lt": value < threshold, "lte": value <= threshold,
+                    "gt": value > threshold, "gte": value >= threshold}.get(failure_if, False):
+                continue
+            self.record(
+                {**row, "outcome": "conditions_not_met"},
+                source="candidate_assessment", excerpt=plan[number],
+                basis={"metric": metric, "value": value, "threshold": threshold, "failure_if": failure_if},
+            )
 
     def snapshot(self) -> dict:
-        return {
-            "discovery_status": self.discovery_status,
-            "observed_at": self.observed_at,
-            "candidates": [
-                {**candidate, **(self.orders.get(symbol) or self.decisions.get(symbol) or {
-                    "outcome": "decision_unrecorded" if candidate["evidence_status"] == "ready" else "data_unavailable"
-                })}
-                for symbol, candidate in self.candidates.items()
-            ],
+        with self._lock:
+            pending = {row["symbol"] for row in self._orders_in_commit.values()}
+            return {
+                "discovery_status": self.discovery_status,
+                "observed_at": self.observed_at,
+                "candidates": [
+                    {**candidate, **self._candidate_outcome(symbol, candidate, pending)}
+                    for symbol, candidate in self.candidates.items()
+                ],
+            }
+
+    def _candidate_outcome(self, symbol: str, candidate: dict, pending: set[str]) -> dict:
+        order = self.orders.get(symbol)
+        if symbol in pending and (not order or order["outcome"] != "executed"):
+            return {"outcome": "execution_unknown"}
+        return order or self.decisions.get(symbol) or {
+            "outcome": "decision_unrecorded" if candidate["evidence_status"] == "ready" else "data_unavailable"
         }
 
 
 
     def report_section(self):
-        from trade_compass_agent.runtime.report_contract import Finding
+        return stock_review_section(self.snapshot())
 
-        snapshot = self.snapshot()
-        candidates = snapshot["candidates"]
-        lines = []
-        findings = []
-        if snapshot["discovery_status"] == "unavailable":
-            message = "盘中新候选榜单未取得"
-            lines.append(f"- {message}。")
-            findings.append(Finding("data", "stock_discovery_unavailable", message))
-        for row in candidates:
-            outcome = row["outcome"]
-            detail = row.get("reason") or row.get("trade_id") or "、".join(row.get("gaps", []))
-            suffix = f"。{short_stock_report_text(' '.join(detail.split()))}" if detail else ""
-            message = f"{row['symbol']} · {_OUTCOME_LABELS[outcome]}{suffix}"
-            lines.append(f"- {message}")
-            if outcome == "data_unavailable":
-                findings.append(Finding("data", "stock_candidate_data_unavailable", message))
-            if outcome == "decision_unrecorded":
-                findings.append(Finding("report", "stock_candidate_decision_missing", message))
-            if outcome == "execution_unknown":
-                findings.append(Finding("execution", "outcome_unknown", message))
-        return ("\n\n## 短线股票新建仓核对\n\n" + "\n".join(lines) if lines else ""), findings
 
+def stock_review_section(snapshot: dict):
+    from trade_compass_agent.runtime.report_contract import Finding
+
+    lines = []
+    findings = []
+    if snapshot["discovery_status"] == "unavailable":
+        message = "盘中新候选榜单未取得"
+        lines.append(f"- {message}。")
+        findings.append(Finding("data", "stock_discovery_unavailable", message))
+    for row in snapshot["candidates"]:
+        outcome = row["outcome"]
+        detail = row.get("reason") or row.get("trade_id") or "、".join(row.get("gaps", []))
+        suffix = f"。{short_stock_report_text(' '.join(detail.split()))}" if detail else ""
+        message = f"{row['symbol']} · {_OUTCOME_LABELS[outcome]}{suffix}"
+        lines.append(f"- {message}")
+        if outcome == "data_unavailable":
+            findings.append(Finding("data", "stock_candidate_data_unavailable", message))
+        if outcome == "decision_unrecorded":
+            findings.append(Finding("report", "stock_candidate_decision_missing", message))
+        if outcome == "execution_unknown":
+            findings.append(Finding("execution", "outcome_unknown", message))
+    return ("\n\n## 短线股票新建仓核对\n\n" + "\n".join(lines) if lines else ""), findings
 
 
 def prepare_short_stock_review(config, plan: dict, *, now, execute=None) -> ShortStockReview:
@@ -317,8 +482,10 @@ def prepare_short_stock_review(config, plan: dict, *, now, execute=None) -> Shor
     flow = read("get_fund_flow", {"category": "main_force", "limit": 15}, 8.0)
     flow_rows = flow.get("main_force_top") or []
     market = [row.get("symbol") for row in flow_rows if isinstance(row, dict) and _positive(row.get("net_inflow_yi"))]
+    analysis = plan.get("analysis")
     review = ShortStockReview("available" if flow_rows and not flow.get("error") else "unavailable",
-                              evidence=evidence, observed_at=clock.isoformat())
+                              evidence=evidence, observed_at=clock.isoformat(),
+                              morning_analysis=analysis[:12000] if isinstance(analysis, str) else "")
     seen = set(held)
     selected = {}
     for source, symbols, limit in (("morning_screening", morning, len(morning)), ("intraday_flow", market, _FLOW_LIMIT)):
