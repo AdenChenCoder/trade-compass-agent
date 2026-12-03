@@ -17,6 +17,7 @@ from trade_compass_agent.config import AppConfig
 from trade_compass_agent.ops.job_definition import StepContext, StepExecutionError, StepOutput
 
 if TYPE_CHECKING:
+    from trade_compass_agent.runtime.review_period import ReviewPeriod
     from trade_compass_agent.runtime.tools.short_stock_review import ShortStockReview
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,7 @@ class ScheduledAgentSession:
         initial_findings: list[dict] | None = None,
         short_stock_review: ShortStockReview | None = None,
         report_appendix: str = "",
+        review_period: ReviewPeriod | None = None,
     ) -> None:
         self.config = replace(
             config,
@@ -102,6 +104,7 @@ class ScheduledAgentSession:
         self._initial_findings = list(initial_findings or [])
         self.short_stock_review = short_stock_review
         self.report_appendix = report_appendix
+        self.review_period = review_period
         self._verify_report_grounding = job_id in {"close", "eod_review", "postmarket", "weekly"} or (
             job_id == "premarket" and str(step_id or "").startswith("agent_briefing")
         )
@@ -175,6 +178,8 @@ class ScheduledAgentSession:
                 agent.initial_findings = self._initial_findings
                 agent.report_run_id = self.run_id
                 agent.report_appendix = self.report_appendix
+                if self.review_period is not None:
+                    agent.review_period = self.review_period
                 if self.job_id == "morning_plan" and self.step_id == "agent_plan":
                     from trade_compass_agent.portfolio.planning import premarket_reference_date
                     reference_date = premarket_reference_date(self.run_date)
@@ -183,7 +188,9 @@ class ScheduledAgentSession:
                 if self.short_stock_review is not None:
                     agent._tools.short_stock_review = self.short_stock_review
                 excluded = set(SCHEDULER_EXCLUDED_TOOLS)
-                if self._tool_whitelist is not None:
+                if self._tool_whitelist == set():
+                    agent._tools.disable_tools()
+                elif self._tool_whitelist is not None:
                     all_tools = {
                         s.get("function", s).get("name", "")
                         for s in agent._tools.schemas
@@ -198,7 +205,9 @@ class ScheduledAgentSession:
                 turn_options = {"is_cancelled": cancelled}
                 dated_prompt = (f"本次任务日期：{self.run_date.isoformat()}（{self.config.scheduler.timezone}）。"
                                 "本任务的今天及本周均以此日期为基准，工具取回时间不改变归档日。\n\n" + prompt)
-                response = agent.run_turn(wrap_scheduler_prompt(dated_prompt), session_id=self.session_id,
+                replay = self.review_period is not None and self.review_period.replay_sources is not None
+                request = dated_prompt if replay else wrap_scheduler_prompt(dated_prompt)
+                response = agent.run_turn(request, session_id=self.session_id,
                                           # Coverage belongs to the dated business task;
                                           # execution policy is not report content.
                                           report_task=dated_prompt,
@@ -265,6 +274,7 @@ async def run_agent_step(
         initial_findings=[*ctx.report_findings, *(asdict(f) for f in findings)],
         **({"short_stock_review": ctx.short_stock_review} if ctx.short_stock_review is not None else {}),
         **({"report_appendix": ctx.report_appendix} if ctx.report_appendix else {}),
+        **({"review_period": ctx.review_period} if ctx.review_period is not None else {}),
     )
     timeout = ctx.step_timeout_seconds or 1800
     try:

@@ -2,6 +2,13 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [0.5.22] - 2026-12-03
+
+- Limit end-of-day review attribution to the report day and weekly performance
+  to the current and previous seven-day periods in the simulation ledger.
+- Show replayed corrections alongside their original reviews, retaining the
+  original report and earlier correction revisions.
+
 ## [0.5.21] - 2026-12-03
 
 - Include all morning short-stock candidates in each intraday round and

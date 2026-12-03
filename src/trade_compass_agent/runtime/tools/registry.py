@@ -1055,6 +1055,7 @@ class ToolRegistry:
         self._skill_store = skill_store
         self._session_summary_store = session_summary_store
         self._obs_store = observation_store
+        self._tools_disabled = False
         self._exclude_tools: set[str] = exclude_tools or set()
         self._consecutive_failures: dict[str, int] = {}
         self._memory_actor: str = memory_actor
@@ -1129,8 +1130,13 @@ class ToolRegistry:
             supporting_context=self._trade_context_evidence,
         )
 
+    def disable_tools(self) -> None:
+        self._tools_disabled = True
+
     @property
     def schemas(self) -> list[dict[str, Any]]:
+        if self._tools_disabled:
+            return []
         schemas = [_refresh_dynamic_schema(schema) for schema in BASE_TOOL_SCHEMAS]
         schemas.extend(SCHEDULER_TOOL_SCHEMAS)
         if self.short_stock_review is not None and self.short_stock_review.candidates:
@@ -1165,7 +1171,7 @@ class ToolRegistry:
         from trade_compass_agent.runtime.exceptions import TurnInterruptedError
         check_execution_active()
 
-        if name in self._exclude_tools:
+        if self._tools_disabled or name in self._exclude_tools:
             return json.dumps({"error": f"Tool '{name}' is not available in this context"}, ensure_ascii=False)
         try:
             result = self._execute(name, arguments)

@@ -84,6 +84,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         aliases=(("run-job",), ("scheduler", "run-once")),
         mutates_state=True,
     ),
+    CommandSpec(("jobs", "correct-review"), "Regenerate a saved review from its original evidence and optionally attach the result.",
+                "automation", mutates_state=True),
     CommandSpec(
         ("jobs", "add"),
         "Create a custom prompt job.",

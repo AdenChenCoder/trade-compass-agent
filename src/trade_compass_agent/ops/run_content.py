@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 
-def read_morning_plan(data_dir: Path, as_of: str) -> dict[str, Any]:
+def read_morning_plan(data_dir: Path, as_of: str, *, cutoff: datetime | None = None) -> dict[str, Any]:
     """Read the latest exact-day plan with its original status and full caveats."""
     day = date.fromisoformat(as_of).isoformat()
     artifact = data_dir / "workflows" / "morning_plan" / f"{day}.jsonl"
@@ -29,6 +29,15 @@ def read_morning_plan(data_dir: Path, as_of: str) -> dict[str, Any]:
             return {**context, "status": "unavailable", "reason": "最新计划记录不完整"}
         if not isinstance(row, dict) or row.get("workflow_id") != "morning_plan" or row.get("as_of") != day:
             continue
+        if cutoff is not None:
+            try:
+                stamp = datetime.fromisoformat(row["created_at"])
+                if stamp.tzinfo is None:
+                    return {**context, "status": "unavailable", "reason": "原晨间计划生成时间未能核实"}
+                if stamp > cutoff:
+                    continue
+            except (KeyError, TypeError, ValueError):
+                return {**context, "status": "unavailable", "reason": "原晨间计划生成时间未能核实"}
         analysis = None if row.get("primary_output_failed") else _extract_analysis(row)
         data = row.get("data") if isinstance(row.get("data"), dict) else {}
         warnings = list(dict.fromkeys([*row.get("warnings", []), *data.get("warnings", [])]))

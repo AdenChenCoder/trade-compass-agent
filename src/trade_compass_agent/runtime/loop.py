@@ -6,6 +6,7 @@ from datetime import date, datetime
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from trade_compass_agent.config import AppConfig, load_app_config
@@ -47,6 +48,9 @@ from trade_compass_agent.memory.consolidation import ConsolidationWorker, shared
 
 import logging
 import re
+
+if TYPE_CHECKING:
+    from trade_compass_agent.runtime.review_period import ReviewPeriod
 
 logger = logging.getLogger(__name__)
 
@@ -290,6 +294,7 @@ class AgentLoop:
     initial_findings: list[dict] = field(default_factory=list)
     report_run_id: str = ""
     report_appendix: str = ""
+    review_period: ReviewPeriod | None = None
     _tools: ToolRegistry = field(init=False)
     _event_seq: int = field(init=False, default=0)
     _nudge: ReviewNudgeTracker = field(init=False)
@@ -523,6 +528,10 @@ class AgentLoop:
         from trade_compass_agent.runtime.bootstrap import build_trading_policy
 
         autonomous_trading_enabled = AutonomousTradingStore(self.config.data_dir).read()
+        replay = self.review_period is not None and self.review_period.replay_sources is not None
+        trading_policy = ("本轮仅分析原运行已保存的模拟交易资料。此次重跑的环境状态不提供任何原期授权、委托或资金事实。"
+                          if replay else build_trading_policy(autonomous_trading_enabled,
+                                                             interactive=self.memory_actor == "agent"))
         session = self.session_store.get_or_create(session_id)
         frozen_system, tool_schemas = self.session_store.frozen_prompt_prefix(
             session.session_id,
@@ -537,10 +546,7 @@ class AgentLoop:
             rules_enabled=self.config.rules.enabled,
             rules_char_limit=self.config.rules.char_limit,
             compression_config=self.config.context_compression,
-            trading_policy=build_trading_policy(
-                autonomous_trading_enabled,
-                interactive=self.memory_actor == "agent",
-            ),
+            trading_policy=trading_policy,
             frozen_system=frozen_system,
         )
         context_start = len(session.messages)
@@ -1130,6 +1136,7 @@ class AgentLoop:
             journal_draft = None
             journal_findings = []
             journal_review = None
+            period_status, period_finding, period_draft = None, None, None
             if self.prefetch_journal_portfolio and self.report_date:
                 from trade_compass_agent.ops.journal_actions import JOURNAL_ACTIVITY_REVIEW_SCHEMA, render_journal_body
 
@@ -1151,6 +1158,25 @@ class AgentLoop:
                     journal_draft, tool_calls_log, self.report_date, actions=json.loads(action_records),
                     review_call=journal_review_call,
                 )
+            elif self.review_period is not None:
+                from trade_compass_agent.runtime.report_contract import Finding
+
+                period_draft = final_text
+                try:
+                    period_status, period_finding = self.review_period.check_analysis(final_text, read_only_report_call)
+                except Exception as exc:
+                    publication_active()
+                    logger.warning("Trading review scope check failed (%s)", type(exc).__name__)
+                    period_status = "unavailable"
+                    period_finding = Finding("report", "period_scope_unconfirmed", "正文的复盘范围核对未完成。")
+                base = self.review_period.render()
+                if period_finding is None:
+                    final_text = self.review_period.with_ledger(final_text)
+                elif period_finding.category == "data":
+                    final_text = f"## 复盘账本 · {self.review_period.day}\n\n{base}"
+                else:
+                    final_text = (f"## 复盘账本 · {self.review_period.day}\n\n{base}\n\n"
+                                  f"{period_finding.message} 本次保留已核对的账本结果。")
             publication = publish_task_report(
                 task=message if report_task is None else report_task,
                 draft=final_text, tool_results=[*self.initial_evidence, *tool_calls_log],
@@ -1163,6 +1189,8 @@ class AgentLoop:
             if journal_draft is not None:
                 publication.artifact["composition_input"]["draft"] = journal_draft
                 publication.artifact["journal_activity_review"] = journal_review
+            if period_status is not None:
+                publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
             final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)
             verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
@@ -1188,6 +1216,8 @@ class AgentLoop:
                 stock_section, stock_findings = stock_review.report_section()
                 final_text += stock_section
             domain_findings = [*stock_findings, *journal_findings]
+            if period_finding is not None:
+                domain_findings.append(period_finding)
             if publication is not None:
                 from trade_compass_agent.runtime.report_contract import Finding, incomplete, verification_result
                 findings = [*verification["findings"], *self.initial_findings]
@@ -1197,7 +1227,8 @@ class AgentLoop:
                     findings.append(asdict(Finding("execution", "execution_incomplete", incomplete_reason)))
                 verification = verification_result(
                     findings,
-                    report="partial" if any(f.category == "report" for f in domain_findings) else verification["report"],
+                    report="partial" if period_finding or any(f.category == "report" for f in domain_findings)
+                    else verification["report"],
                     review_status=verification["review_status"],
                     execution="incomplete" if incomplete_reason or any(f.category == "execution" for f in domain_findings)
                     else verification["execution"],
