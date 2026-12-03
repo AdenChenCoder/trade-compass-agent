@@ -1013,13 +1013,25 @@ class AgentLoop:
                         self._emit("delta", {"text": chunk})
 
                 try:
-                    with llm_tool_choice("none" if is_last_round else None):
-                        completion = client.stream_complete(
-                            writer_messages(),
-                            tools=tool_schemas,
-                            on_delta=_on_delta,
-                            is_cancelled=is_cancelled,
+                    if (is_last_round and self.prefetch_journal_portfolio
+                            and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))):
+                        from trade_compass_agent.ops.journal_actions import (
+                            JOURNAL_DRAFT_SCHEMA, journal_terminal_draft, journal_terminal_messages,
                         )
+
+                        with llm_maintenance_mode(response_schema=JOURNAL_DRAFT_SCHEMA):
+                            completion = client.stream_complete(
+                                journal_terminal_messages(writer_messages()), tools=None, is_cancelled=is_cancelled,
+                            )
+                        completion = replace(completion, content=journal_terminal_draft(completion.content or ""))
+                    else:
+                        with llm_tool_choice("none" if is_last_round else None):
+                            completion = client.stream_complete(
+                                writer_messages(),
+                                tools=tool_schemas,
+                                on_delta=_on_delta,
+                                is_cancelled=is_cancelled,
+                            )
                 except LLMIncompleteResponseError:
                     final_text = ""
                     break
@@ -1145,12 +1157,14 @@ class AgentLoop:
             journal_issues = None
             period_status, period_finding, period_draft = None, None, None
             if self.prefetch_journal_portfolio and self.report_date:
-                from trade_compass_agent.ops.journal_actions import JOURNAL_ACTIVITY_REVIEW_SCHEMA, render_journal_body
+                from trade_compass_agent.ops.journal_actions import render_journal_body
 
-                def journal_review_call(system, user):
+                review_deadline = time.monotonic() + 20
+
+                def journal_review_call(system, user, schema):
                     try:
-                        with llm_request_deadline(time.monotonic() + 20), llm_maintenance_mode(
-                            max_tokens=256, response_schema=JOURNAL_ACTIVITY_REVIEW_SCHEMA,
+                        with llm_request_deadline(review_deadline), llm_maintenance_mode(
+                            max_tokens=512, response_schema=schema,
                         ):
                             return read_only_report_call(system, user)
                     except TurnInterruptedError:
@@ -1161,9 +1175,11 @@ class AgentLoop:
 
                 journal_draft = final_text
                 action_records = next((raw for name, raw in self.initial_evidence if name == "journal_action_records"), "{}")
+                reflections = next((raw for name, raw in self.initial_evidence if name == "journal_reflection_records"), "{}")
                 final_text, journal_findings, journal_issues = render_journal_body(
-                    journal_draft, tool_calls_log, self.report_date, actions=json.loads(action_records),
-                    review_call=journal_review_call,
+                    journal_draft, tool_calls_log, self.report_date, timezone=self.config.scheduler.timezone,
+                    actions=json.loads(action_records),
+                    reflections=json.loads(reflections), review_call=journal_review_call,
                 )
             elif self.review_period is not None:
                 from trade_compass_agent.runtime.report_contract import Finding
@@ -1195,10 +1211,12 @@ class AgentLoop:
             )
             if journal_draft is not None:
                 publication.artifact["composition_input"]["draft"] = journal_draft
+                activity_issues = journal_issues["activity"] if journal_issues is not None else None
                 publication.artifact["journal_activity_review"] = (
-                    {section: issue is None for section, issue in journal_issues.items()} if journal_issues is not None else None
+                    {section: issue is None for section, issue in activity_issues.items()} if activity_issues is not None else None
                 )
-                publication.artifact["journal_activity_issues"] = journal_issues
+                publication.artifact["journal_activity_issues"] = activity_issues
+                publication.artifact["journal_reflection_issues"] = journal_issues["reflection"] if journal_issues is not None else None
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
             final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)

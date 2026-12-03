@@ -1356,6 +1356,11 @@ async def resolve_reflections(ctx: StepContext) -> StepOutput:
         "resolved_count": total,
         "by_job": {job_id: len(resolved) for job_id, resolved in results.items()},
         "lessons": [r.lesson for resolved in results.values() for r in resolved],
+        "position_observations": [
+            {"job_id": job_id, "run_date": r.run_date, **position}
+            for job_id, resolved in results.items() for r in resolved
+            for position in r.actuals.get("positions", [])
+        ],
         "pending_count": pending,
         "pending_by_reason": pending_by_reason,
     })
@@ -1454,7 +1459,9 @@ def _review_execution_section(ctx: StepContext, *, days: int) -> str:
 
 async def agent_daily_journal(ctx: StepContext) -> StepOutput:
     """Agent operation: write a reflective daily trading journal."""
-    from trade_compass_agent.ops.journal_actions import JOURNAL_WRITER_FORMAT, journal_actions, render_journal_actions
+    from trade_compass_agent.ops.journal_actions import (
+        JOURNAL_WRITER_FORMAT, format_reflection_observations, journal_actions, render_journal_actions,
+    )
 
     audit = ctx.upstream.get("audit_summary", StepOutput.empty())
     reflection = ctx.upstream.get("reflection", StepOutput.empty())
@@ -1464,6 +1471,11 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
     ctx.report_evidence.append(("journal_action_records", json.dumps(actions, ensure_ascii=False)))
     ctx.report_appendix += render_journal_actions(actions)
     today_lessons = reflection.data.get("lessons") or []
+    observations = reflection.data.get("position_observations") or []
+    reflection_summary = format_reflection_observations(observations)
+    ctx.report_evidence.append(("journal_reflection_records", json.dumps({
+        "position_observations": observations, "lessons": today_lessons, "historical_context": ctx.reflection_context,
+    }, ensure_ascii=False)))
     prompt = (
         f"今日交易日记 {ctx.date.isoformat()}。请为日记写持仓解读和复盘教训。\n\n"
         f"## 今日数据\n"
@@ -1477,9 +1489,17 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
             if today_lessons
             else ""
         )
+        + (
+            f"## 随日记附上的反思核验\n{reflection_summary}\n\n"
+            if reflection_summary
+            else ""
+        )
         + "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成。"
         "你的部分只写持仓、历史成交和反思，不写全日活动概览。零成交不能据此判断没有操作、正常观望或检查正常。"
         "区分历史原仓平仓与后续新仓，不用当前持仓改写已保存的反思。账本估值未核实时不要写成当前行情。"
+        "反思核验会随日记发布，正文可解读，但无须重列数字。用完整中文说明口径，浮动盈亏率按持仓成本计算，"
+        "与基线之差以百分点计。核验日期并非股价涨跌的起止日。只按原记录表述收益周期，缺少依据时写周期未核实。"
+        "只把持仓盈亏的变化写为观测，缺少证据时不归因于量价或资金动向。"
         "首次 analyze_portfolio 只核对账本。有持仓且价格未更新时，可再次调用 analyze_portfolio 核对当前估值。"
         "金额注明所属账户或合计；运行记录或决策轨迹不足时，保留判断。\n\n"
         + JOURNAL_WRITER_FORMAT

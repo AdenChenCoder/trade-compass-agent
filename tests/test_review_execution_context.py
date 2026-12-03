@@ -11,6 +11,12 @@ from trade_compass_agent.ops.run_store import SqliteRunStore
 from trade_compass_agent.runtime.tools import builtin_operations as ops
 
 
+def journal_review_response(issue=None, *, reflection=False):
+    if reflection:
+        return json.dumps({"review": [], "lessons": [], "sources": []})
+    return json.dumps({"review": issue, "lessons": None})
+
+
 def config_with_runs(tmp_path):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     store = SqliteRunStore(config.data_dir / "scheduler.db")
@@ -150,13 +156,15 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
         if messages[-1].name is None and messages[0].content.startswith("只核对盘后日记"):
             assert kwargs["tools"] is None
             payload = json.loads(messages[-1].content)
+            if "reflection_source" in payload:
+                return ChatCompletion(content=journal_review_response(reflection=True))
             assert payload["date"] == day.isoformat() and payload["day_trade_count"] == 0
             assert all(bool(entries) is with_records for entries in payload["action_records"].values())
             assert payload["sections"]["lessons"] == "不能用零成交推断未发生委托，仍需核对回执。"
             if unsupported_overview == "invalid-review":
                 return ChatCompletion(content='{"review":null}')
             issue = {"kind": "overall_activity", "quote": unsupported_overview} if unsupported_overview else None
-            return ChatCompletion(content=json.dumps({"review": issue, "lessons": None}))
+            return ChatCompletion(content=journal_review_response(issue))
         assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
         prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
         assert "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成" in prompt
@@ -176,7 +184,7 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     body = output.data["analysis"]
     assert "本地账本记录当日无成交" in body
     if invalid_review:
-        assert "日记正文的当日操作核对未完成" in body
+        assert "日记正文的当日操作与反思观测核对未完成" in body
         assert output.data["degraded"] is True
     elif unsupported_overview:
         assert unsupported_overview not in body and "含有无法从记录核实的当日活动结论" in body
@@ -210,6 +218,91 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     records = next(row for row in artifact["receipts"] if row["tool"] == "journal_action_records")
     actions = json.loads(records["result"])
     assert all(bool(entries) is with_records for entries in actions.values())
+
+
+@pytest.mark.parametrize(("claim", "recorded_return", "unsupported"), [
+    ("000002 核验时的持仓浮盈率为 +10%。", "", False),
+    ("反思记录记载 000002 单日涨幅为 10%。", "", True),
+    ("反思记录记载 000002 单日涨幅为 10%。", "000002 在 2026-11-23 的单日股价涨幅为 10%。", False),
+    ("反思记录记载 000002 单日涨幅为 10%。", "000003 在 2026-11-23 的单日股价涨幅为 10%。", True),
+    ("反思记录记载 000002 单日涨幅为 10%。", "000002 截至 2026-11-23 的本周股价涨幅为 10%。", True),
+])
+def test_journal_preserves_observation_scope_from_reflection_to_publication(
+    tmp_path, monkeypatch, claim, recorded_return, unsupported,
+):
+    from trade_compass_agent.config import AgentConfig, LLMConfig
+    from trade_compass_agent.llm.providers import ChatCompletion
+    from trade_compass_agent.ops import reflection_resolver
+    from trade_compass_agent.ops.reflection import ResolvedReflection
+    from trade_compass_agent.runtime import loop
+    from trade_compass_agent.runtime.session import SessionStore
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
+                       agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
+    day = date(2026, 11, 24)
+    positions = [
+        {"symbol": "000001", "account": "short_stock", "status": "closed", "observed_on": "2026-11-23"},
+        {"symbol": "000002", "account": "short_stock", "actual_pnl_pct": 10.0,
+         "delta_pnl_pct": 10.0, "observed_on": day.isoformat()},
+    ]
+    saved = ResolvedReflection("close", "old", "2026-11-20", actuals={"positions": positions},
+                               lesson="000001 预测+0.0%→已平仓；000002 +0.0%→+10.0% (+10.0%)")
+    monkeypatch.setattr(reflection_resolver, "resolve_all_job_reflections", lambda *args, **kwargs: {"close": [saved]})
+    ctx = StepContext(config=config, date=day, run_id="journal-reflection", step_timeout_seconds=240,
+                      reflection_context=recorded_return)
+    ctx.upstream["reflection"] = asyncio.run(ops.resolve_reflections(ctx))
+    expected_observations = [{"job_id": "close", "run_date": saved.run_date, **row} for row in positions]
+    assert ctx.upstream["reflection"].data["position_observations"] == expected_observations
+    supporting = "000001 的原仓已平仓，后来新开的仓位单独核算。"
+    lessons = "按原仓与新仓分别记录反思。"
+    draft = f"## 持仓与复盘\n{supporting}{claim}\n\n## 教训与待核实\n{lessons}"
+    review_requests = []
+
+    def complete(messages, **kwargs):
+        if messages[0].content.startswith("只核对盘后日记"):
+            assert kwargs["tools"] is None
+            payload = json.loads(messages[-1].content)
+            review_requests.append(payload)
+            if "reflection_source" not in payload:
+                return ChatCompletion(content=journal_review_response())
+            claims = [{"quote": claim, "symbol": "000002", "percent": 10, "window": "day", "through": None}]
+            sources = [{"quote": recorded_return, "symbol": recorded_return[:6], "percent": 10,
+                        "window": "week" if "本周" in recorded_return else "day", "through": "2026-11-23"}]
+            return ChatCompletion(content=json.dumps({
+                "review": claims if "单日" in claim else [], "lessons": [], "sources": sources if recorded_return else [],
+            }))
+        prompt = next(message.content for message in messages
+                      if message.role == "user" and "今日交易日记" in message.content)
+        assert "2026-11-24 核验时相对持仓成本的浮动盈亏率为 +10%" in prompt
+        assert "2026-11-23 核验时原仓已平仓" in prompt
+        return ChatCompletion(content=draft)
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
+        name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    result = asyncio.run(ops.agent_daily_journal(ctx)).data
+    assert len(review_requests) == 2
+    records = {"position_observations": expected_observations, "lessons": [saved.lesson],
+               "historical_context": recorded_return}
+    assert "reflection_source" not in review_requests[0] and "action_records" not in review_requests[1]
+    assert review_requests[1]["reflection_source"] == "\n".join([recorded_return, saved.lesson]).strip()
+    body = result["analysis"]
+    assert lessons in body and (claim in body) is not unsupported
+    assert (result["verification"]["report"] == "partial") is unsupported
+    assert "000002（短线股票） · 2026-11-24 核验时相对持仓成本的浮动盈亏率为 +10%，该记录未核实股价涨跌周期" in body
+    assert "000001（短线股票） · 2026-11-23 核验时原仓已平仓" in body
+    if not unsupported:
+        assert supporting in body
+    persisted = SessionStore(config.data_dir / "agent_sessions").load(result["session_id"])
+    assert persisted.messages[-1].content == body
+    artifact = json.loads((config.data_dir / "report_artifacts" / f"{result['verification']['artifact_id']}.json").read_text())
+    assert artifact["composition_input"]["draft"] == draft
+    assert artifact["journal_reflection_issues"] == {"review": claim if unsupported else None, "lessons": None}
+    assert artifact["journal_activity_review"] == {"review": True, "lessons": True}
+    receipt = next(row for row in artifact["receipts"] if row["tool"] == "journal_reflection_records")
+    assert json.loads(receipt["result"]) == records
 
 
 @pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt", "recovered"])
@@ -246,19 +339,21 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
         return [replace(p, last_price=10.25, price_is_fresh=True, price_source="market_quote")
                 for p in portfolio.positions()]
 
-    def complete(messages, **_):
+    def complete(messages, **kwargs):
         if messages[0].content.startswith("只核对盘后日记"):
-            return ChatCompletion(content='{"review":null,"lessons":null}')
-        assert messages[-1].name == "analyze_portfolio"
-        receipt = json.loads(messages[-1].content)
-        if ledger == "recovered" and "ledger_date" not in receipt:
+            return ChatCompletion(content=journal_review_response(reflection="reflection_source" in messages[-1].content))
+        if messages[-1].name == "journal_final_sources":
+            assert ledger == "recovered" and kwargs["tools"] is None
+            assert all(not row.tool_calls and row.role != "tool" for row in messages)
+            receipts = json.loads(messages[-1].content)["receipts"]
+            assert [row["tool"] for row in receipts] == ["analyze_portfolio", "analyze_portfolio"]
+            previous, receipt = [json.loads(row["result"]) for row in receipts]
             assert refreshes == [True] and receipt["positions"][0]["price_is_fresh"] is True
             assert receipt["positions"][0]["last_price"] == 10.25
-            previous = [json.loads(row.content) for row in messages[:-1]
-                        if row.role == "tool" and row.name == "analyze_portfolio"]
-            assert len(previous) == 1 and previous[0]["day_trade_count"] == 0
-            assert "positions" not in previous[0] and "recent_trades" not in previous[0]
-            return ChatCompletion(content="## 持仓与复盘\n持仓估值已核实。\n\n## 教训与待核实\n按恢复行情核对持仓。")
+            assert previous["day_trade_count"] == 0 and "positions" not in previous and "recent_trades" not in previous
+            return ChatCompletion(content=json.dumps({"review": "持仓估值已核实。", "lessons": "按恢复行情核对持仓。"}))
+        assert messages[-1].name == "analyze_portfolio"
+        receipt = json.loads(messages[-1].content)
         if ledger in {"valid", "filled", "recovered"}:
             assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == (ledger == "filled")
             assert receipt["recent_trades"][0]["trade_id"] == "old-a"
@@ -317,9 +412,9 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
         return {tool.id: ('{"error":"本地账本读取超时","timed_out":true}' if tool.name == "analyze_portfolio"
                           else '{"execution_trades":[{"trade_id":"read-1"}]}')}
 
-    def complete(messages, **_):
+    def complete(messages, **kwargs):
         if messages[0].content.startswith("只核对盘后日记"):
-            return ChatCompletion(content='{"review":null,"lessons":null}')
+            return ChatCompletion(content=journal_review_response(reflection="reflection_source" in messages[-1].content))
         last = messages[-1]
         if last.role == "tool" and last.name == "analyze_portfolio":
             if read_other_source:
@@ -328,8 +423,9 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
                 ])
             return ChatCompletion(content=None)
         if read_other_source:
-            assert last.name == "search_decisions"
-            return ChatCompletion(content="## 持仓与复盘\n已取得成交明细。\n\n## 教训与待核实\n完整账本待核对。")
+            assert last.name == "journal_final_sources" and kwargs["tools"] is None
+            assert json.loads(last.content)["receipts"][-1]["tool"] == "search_decisions"
+            return ChatCompletion(content=json.dumps({"review": "已取得成交明细。", "lessons": "完整账本待核对。"}))
         assert "当日成交及操作状态由程序生成" in last.content
         assert "必须明确本轮未成交" not in last.content
         return ChatCompletion(content="## 持仓与复盘\n持仓未核实。\n\n## 教训与待核实\n完整账本待核对。")

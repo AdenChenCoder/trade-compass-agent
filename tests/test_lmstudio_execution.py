@@ -87,7 +87,9 @@ def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, 
         calls.append(_maintenance_mode.get())
         if journal and _maintenance_mode.get():
             assert not kwargs.get("tools")
-            return ChatCompletion(content='{"review":null,"lessons":null}')
+            content = ('{"review":[],"lessons":[],"sources":[]}' if "reflection_source" in messages[-1].content
+                       else '{"review":null,"lessons":null}')
+            return ChatCompletion(content=content)
         if not journal and len(calls) == 1:
             assert not kwargs.get("tools")
             return ChatCompletion(content='{"call":{"name":"get_bars","arguments_json":"{\\"symbol\\":\\"002415\\"}"}}')
@@ -121,7 +123,7 @@ def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, 
     assert "行情已查询" in step.run("查询002415的收盘价")
     history = SessionStore(config.data_dir / "agent_sessions").load(step.session_id)
     assert [row.content for row in history.messages if row.role == "tool"] == ([receipt] if journal else [receipt, fundamentals])
-    assert calls == ([False, True] if journal else [True, False, False])
+    assert calls == ([False, True, True] if journal else [True, False, False])
 
 
 @pytest.mark.parametrize("model", ["qwen3.5-35b-a3b", "qwen3.6-35b-a3b", "qwen3.8-27b"])
