@@ -222,6 +222,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         from trade_compass_agent.portfolio.planning import planning_close_references
         references = planning_close_references(stack.provider, [p.symbol for p in positions], planning_reference_date)
 
+    stale_journal_accounts = {p.account.value for p in positions if read_scope and not p.price_is_fresh}
     position_data = []
     review_symbols: list[str] = []
     for p in positions:
@@ -248,7 +249,12 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
             "pnl_pct": pnl_pct,
         }
         if not p.price_is_fresh:
-            entry["price_warning"] = "未获取到实时/最新行情，last_price 来自最近成交或成本回退；不要据此判断成本价持平"
+            if read_scope:
+                for field in ("last_price", "price_source", "market_value", "unrealized_pnl", "pnl_pct"):
+                    entry.pop(field)
+                entry["price_warning"] = "当前行情、持仓市值与浮动盈亏未核实。"
+            else:
+                entry["price_warning"] = "未获取到实时/最新行情，last_price 来自最近成交或成本回退；不要据此判断成本价持平"
         if p.symbol in references:
             entry["planning_reference"] = references[p.symbol]
             entry["price_warning"] = "盘前参考价见 planning_reference（含日期）；last_price 和盈亏字段不代表实时估值，交易前须重新核验报价"
@@ -293,6 +299,9 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         for s in summaries
         if s.position_count > 0 or s.realized_pnl != 0
     ]
+    for row in summary_data:
+        if row["account"] in stale_journal_accounts:
+            row["market_value"] = row["unrealized_pnl"] = None
 
     recent_closed = [
         {
@@ -401,12 +410,12 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
             "trade_history_truncated": len(portfolio.trades) > 20,
             "trades_as_of": _market_now().isoformat(),
             "trade_history_note": "total_trade_count 是完整本地账本的成交总数，不代表券商全部历史。recent_trades 是按成交时间倒序的最近20笔实际流水，数量和 trade_id 以此为准；recent_closed_trades 是 FIFO 分批结算，同一卖出可能对应多条，不代表多笔成交。更早成交可用 search_decisions 的 execution_trades 核对，未查询到不能推算或编造。",
-            "total_market_value": round(total_value, 2),
+            "total_market_value": None if stale_journal_accounts else round(total_value, 2),
             "total_account_capital": round(total_capital, 2),
             "total_available_cash": total_available,
             "total_positions": len(positions),
             "concentration_basis": "account_capital",
-            "concentration_top5": concentration,
+            "concentration_top5": None if stale_journal_accounts else concentration,
             "autonomous_trading_enabled": AutonomousTradingStore(stack.config.data_dir).read(),
             "account_balances": balances,
         },

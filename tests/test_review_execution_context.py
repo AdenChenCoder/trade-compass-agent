@@ -511,6 +511,9 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
             assert receipt["ledger_date"] == "2026-11-24" and receipt["day_trade_count"] == (ledger == "filled")
             assert receipt["recent_trades"][0]["trade_id"] == "old-a"
             assert receipt["positions"][0]["price_is_fresh"] is False
+            assert not {"last_price", "market_value", "unrealized_pnl", "pnl_pct"} & receipt["positions"][0].keys()
+            assert receipt["total_market_value"] is None and receipt["concentration_top5"] is None
+            assert receipt["account_summaries"][0]["unrealized_pnl"] is None
             assert not refreshes
             if ledger == "concurrent_fill":
                 storage.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side="buy",
@@ -875,7 +878,8 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("mode", ["correct", "wrong_date", "wrong_price", "wrong_account", "wrong_identity_extraction",
                                  "omitted", "correct_unitless", "wrong_unitless",
-                                 "correct_id", "wrong_id", "wrong_quantity", "correct_gap", "wrong_gap"])
+                                 "correct_id", "wrong_id", "wrong_quantity", "correct_gap", "wrong_gap",
+                                 "correct_comparison", "wrong_comparison"])
 def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.ops.journal_actions import render_journal_body
@@ -902,6 +906,9 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     label = "ETF 轮动" if mode == "wrong_account" else "短线股票"
     price_text = f"{sell_price}.0" if mode.endswith("unitless") else f"{sell_price} 元"
     old = f"{label} 000001 在 {close_day} 以 {price_text} 平仓"
+    if mode.endswith("_comparison"):
+        sale = 99 if mode == "wrong_comparison" else 11
+        old = f"000001 原仓以 10.0 元成本、{sale}.0 元卖出获利后"
     standalone = mode in {"correct_id", "wrong_id", "wrong_quantity"}
     separator, new = "，", "在 2026-11-23 按 20 元另开新仓"
     if standalone:
@@ -929,19 +936,21 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
 
     def review(_system, message, _schema):
         payload = json.loads(message)
-        if "numeric_sections" in payload:
+        if "numeric_sections" in payload and not mode.endswith("_comparison"):
             spans = payload["literal_trade_spans"]
             assert any(close_day in quote and price_text in quote for quote in spans["review"])
             assert all(quote in payload["numeric_sections"][section]
                        for section, quotes in spans.items() for quote in quotes)
-        return journal_review_response(payload=payload, numbers={"trade_facts": [] if mode == "omitted" else claims})
+        return journal_review_response(payload=payload, numbers={
+            "trade_facts": [] if mode == "omitted" or mode.endswith("_comparison") else claims
+        })
 
     body, findings, _ = render_journal_body(
         draft, [("analyze_portfolio", receipt)], day, timezone=config.scheduler.timezone,
         actions={}, reflections={}, review_call=review,
     )
     assert "000001在11.00元平仓后以20.00元重新建仓" in body
-    supported = mode in {"correct", "correct_unitless", "correct_id", "correct_gap"}
+    supported = mode in {"correct", "correct_unitless", "correct_id", "correct_gap", "correct_comparison"}
     assert (old in body and new in body) is supported
     assert [finding.code for finding in findings] == (
         [] if supported else ["journal_trade_interval_unsupported" if mode == "wrong_gap" else "journal_trade_fact_unsupported"]

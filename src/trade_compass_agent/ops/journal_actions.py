@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
-from itertools import pairwise
+from itertools import chain, pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -144,7 +144,9 @@ _TRADE_DATE = re.compile(r"(?<![0-9])(?:(?P<year>[0-9]{4})[-/.年]\s*)?(?P<month
 _CLOSED_OBSERVATION = re.compile(
     r"(?P<date>" + _TRADE_DATE.pattern + r")\s*(?:核验|复核|观察)时\s*(?:原仓|持仓|该仓位)?\s*(?:已经|已)(?:全部)?(?:平仓|清仓)"
 )
-_TRADE_PRICE = re.compile(r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
+_LABELED_TRADE_PRICE = re.compile(
+    r"(?P<label>成交|买入|卖出|平仓|清仓)价(?:格)?\s*(?:为|是|[：:=])?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)(?![0-9.])"
+)
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
 _TRADE_QUANTITY = re.compile(r"(?<![0-9.])([0-9]+)\s*股")
 _TRADE_ID = re.compile(r"\b(?i:trade_id)[：:= ]+([A-Za-z0-9_-]+)")
@@ -647,13 +649,14 @@ def _asserted_trade_sentences(parts: dict[str, str]):
 def _explicit_trade_fragments(text: str, reference: date):
     """Find literal checks missing from extraction, without inferring trading intent."""
     for clause in re.split(r"[，,；;]", text):
-        if not _TRADE_ACTION.search(clause):
+        labeled_prices = [match["price"] for match in _LABELED_TRADE_PRICE.finditer(clause)]
+        if not _TRADE_ACTION.search(clause) and not labeled_prices:
             continue
         closed_observations = {match.start(): _trade_claim_date(match["date"], reference)
                                for match in _CLOSED_OBSERVATION.finditer(clause)}
         dates = {_trade_claim_date(m[0], reference) for m in _TRADE_DATE.finditer(clause)
                  if m.start() not in closed_observations and (m["year"] or "-" in m[0] or "月" in m[0])}
-        prices = {float(value) for value in _TRADE_PRICE.findall(clause)}
+        prices = {float(value) for value in labeled_prices}
         prices.update(float(match["price"]) for match in _priced_executions(clause))
         trade_ids = set(_TRADE_ID.findall(clause))
         if dates or prices or trade_ids or closed_observations:
@@ -669,7 +672,10 @@ def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict
     actions = {"买入": "buy", "卖出": "sell", **dict.fromkeys(_CLOSE_VERBS, "close")}
     claims = []
     for section, text in _asserted_trade_sentences(parts):
-        for match in _priced_executions(text):
+        for match in chain(_priced_executions(text), _LABELED_TRADE_PRICE.finditer(text)):
+            fields = match.groupdict()
+            if fields.get("label") == "成交":
+                continue  # The wording alone does not specify an execution side.
             symbols = _TRADE_SYMBOL.findall(text[:match.start()])
             quote = match[0].strip()
             trade_id = _TRADE_ID.search(quote)
@@ -682,9 +688,9 @@ def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict
                 continue
             claims.append({
                 "section": section, "quote": quote, "symbol": symbol,
-                "action": actions.get(match["operation"], "reentry"), "date": match["date"],
+                "action": actions.get(fields.get("label") or fields.get("operation"), "reentry"), "date": fields.get("date"),
                 "price": float(match["price"]),
-                **({"quantity": int(match["quantity"])} if match["quantity"] is not None else {}),
+                **({"quantity": int(fields["quantity"])} if fields.get("quantity") is not None else {}),
             })
     return claims
 
