@@ -1157,13 +1157,14 @@ class AgentLoop:
             journal_issues = None
             period_status, period_finding, period_draft = None, None, None
             if self.prefetch_journal_portfolio and self.report_date:
-                from trade_compass_agent.ops.journal_actions import render_journal_body
+                from trade_compass_agent.ops.journal_actions import JOURNAL_NUMBER_REVIEW_SCHEMA, render_journal_body
 
                 review_deadline = time.monotonic() + 20
 
                 def journal_review_call(system, user, schema):
                     try:
-                        with llm_request_deadline(review_deadline), llm_maintenance_mode(
+                        deadline = time.monotonic() + 25 if schema is JOURNAL_NUMBER_REVIEW_SCHEMA else review_deadline
+                        with llm_request_deadline(deadline), llm_maintenance_mode(
                             max_tokens=512, response_schema=schema,
                         ):
                             return read_only_report_call(system, user)

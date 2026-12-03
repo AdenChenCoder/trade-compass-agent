@@ -263,10 +263,14 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
     lessons = "按原仓与新仓分别记录反思。"
     draft = f"## 持仓与复盘\n{supporting}{claim}\n\n## 教训与待核实\n{lessons}"
     review_requests = []
+    review_deadlines = []
 
     def complete(messages, **kwargs):
         if messages[0].content.startswith("只核对盘后日记"):
+            from trade_compass_agent.llm.providers import _request_deadline
+
             assert kwargs["tools"] is None
+            review_deadlines.append(_request_deadline.get())
             payload = json.loads(messages[-1].content)
             review_requests.append(payload)
             if "numeric_sections" in payload:
@@ -295,6 +299,7 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
     result = asyncio.run(ops.agent_daily_journal(ctx)).data
     assert len(review_requests) == 3
+    assert review_deadlines[0] == review_deadlines[1] < review_deadlines[2]
     records = {"position_observations": expected_observations, "lessons": [saved.lesson],
                "historical_context": recorded_return}
     assert "reflection_source" not in review_requests[0] and "action_records" not in review_requests[1]
