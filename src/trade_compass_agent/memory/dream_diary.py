@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 from trade_compass_agent.memory.insights import TradingInsight
 from trade_compass_agent.memory.patterns import TradingPattern
@@ -89,23 +90,32 @@ def run_procedure_extraction(
         f"- **{p.theme}** (strength={p.strength:.2f}, days={p.days_seen}): {p.description}"
         for p in strong_patterns
     )
-    prompt = PROCEDURE_EXTRACTION_PROMPT.format(strong_patterns=patterns_text)
+    day = run_date or datetime.now(ZoneInfo(config.scheduler.timezone)).date()
+    eligible = _settled_procedure_decisions(config, day)
+    if eligible:
+        prompt = (
+            f"本地账本截至 {day} 有 {len(set(eligible.values()))} 笔核对通过的独立结算。"
+            "是否属于候选流程由你按相关事实判断。\n\n"
+            + PROCEDURE_EXTRACTION_PROMPT.format(strong_patterns=patterns_text)
+        )
+        tools = {"session_search", "search_decisions", "skill_manage", "load_skill"}
+    else:
+        prompt = (
+            "本次没有可核对的独立结算决策。根据以下模式提出一个待验证的流程，"
+            "指出要补的实战证据；有资料缺口就保留。直接回复，不调用工具。\n\n"
+            + patterns_text
+        )
+        tools = set()
     job_id = "dreaming-weekly-procedural" if weekly else "dreaming-procedural"
     session = ScheduledAgentSession(
         config, job_id=job_id, memory_actor="dreaming", step_id=run_id or None, run_id=run_id, run_date=run_date,
-        tool_whitelist={"session_search", "search_decisions", "skill_manage", "load_skill"},
+        tool_whitelist=tools,
     )
     return session.run(prompt, timeout=int(config.llm.agent_timeout))
 
 
 def procedure_write_issue(config: AppConfig, as_of: date, action: str, evidence: object, confidence: object) -> str:
     """Check published trade evidence for a Dreaming skill proposal."""
-    from collections import Counter
-    from zoneinfo import ZoneInfo
-
-    from trade_compass_agent.memory.decision_store import DecisionStore
-    from trade_compass_agent.portfolio import JsonPaperPortfolio
-
     if action in {"list", "view", "versions"}:
         return ""
     if action not in {"create", "patch"}:
@@ -118,6 +128,20 @@ def procedure_write_issue(config: AppConfig, as_of: date, action: str, evidence:
     refs = set(evidence)
     if len(refs) < minimum:
         return f"需要至少 {minimum} 个不同的已结算交易决策 ID。"
+    confirmed = _settled_procedure_decisions(config, as_of)
+    if not refs <= confirmed.keys():
+        return "决策证据须对应截至本次做梦日期的完整账本结算。"
+    if len({confirmed[ref] for ref in refs}) != len(refs):
+        return "同一笔入场成交不能重复计算为独立决策证据。"
+    return ""
+
+
+def _settled_procedure_decisions(config: AppConfig, as_of: date) -> dict[str, str]:
+    from collections import Counter
+
+    from trade_compass_agent.memory.decision_store import DecisionStore
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+
     portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl", costs=config.trading_costs)
     zone = ZoneInfo(config.scheduler.timezone)
     portfolio.trades = [trade for trade in portfolio.trades
@@ -126,21 +150,17 @@ def procedure_write_issue(config: AppConfig, as_of: date, action: str, evidence:
     for row in portfolio.realized_trades():
         if row.entry_trade_id and row.exit_trade_id and row.entry_trade_id != row.exit_trade_id:
             quantities[row.entry_trade_id] += row.quantity
-    decisions = {row.id: row for row in DecisionStore(config.data_dir).search(side="buy", limit=None)}
+    decisions = DecisionStore(config.data_dir).search(side="buy", limit=None)
     entries = {trade.trade_id: trade for trade in portfolio.trades if trade.side == "buy" and trade.trade_id}
-    eligible_entries = set()
-    for ref in refs:
-        decision = decisions.get(ref)
-        entry = entries.get(decision.entry_trade_id) if decision else None
-        if (entry is None or (entry.decision_id and entry.decision_id != ref)
-                or (entry.symbol, entry.account.value, entry.quantity, entry.price)
-                != (decision.symbol, decision.account, decision.quantity, decision.price)
-                or quantities[entry.trade_id] != entry.quantity):
-            return "决策证据须对应截至本次做梦日期的完整账本结算。"
-        eligible_entries.add(entry.trade_id)
-    if len(eligible_entries) != len(refs):
-        return "同一笔入场成交不能重复计算为独立决策证据。"
-    return ""
+    confirmed = {}
+    for decision in decisions:
+        entry = entries.get(decision.entry_trade_id)
+        if (entry is not None and entry.decision_id in (None, decision.id)
+                and (entry.symbol, entry.account.value, entry.quantity, entry.price)
+                == (decision.symbol, decision.account, decision.quantity, decision.price)
+                and quantities[entry.trade_id] == entry.quantity):
+            confirmed[decision.id] = entry.trade_id
+    return confirmed
 
 
 # ------------------------------------------------------------------

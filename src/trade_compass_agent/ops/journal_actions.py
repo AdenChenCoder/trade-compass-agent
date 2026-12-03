@@ -39,7 +39,8 @@ _JOURNAL_LESSONS = "教训与待核实"
 JOURNAL_WRITER_FORMAT = (
     f"只写两个 Markdown 小节「## {_JOURNAL_REVIEW}」和「## {_JOURNAL_LESSONS}」，"
     "各一小段，共约 200–400 字。第一节概括持仓、历史成交和已保存的反思，第二节写具体教训及尚未核实的资料。"
-    "比较原仓平仓与重新建仓的时间时，优先按成交回执分别写明日期。"
+    "比较原仓平仓与重新建仓的时间时，优先按成交回执分别写明日期。用「待核实：」起句列出尚待取得的资料。"
+
     "日记标题、当日成交及操作状态由程序生成。"
 )
 _ACTIVITY_KINDS = ("fills", "orders", "take_profit_reviews", "stop_loss_adjustments", "overall_activity")
@@ -50,9 +51,9 @@ JOURNAL_DRAFT_SCHEMA = {
 }
 _QUOTE_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 160}
 _ACTIVITY_CLAIM = {
-    "type": "object", "required": ["kind", "quote"], "additionalProperties": False,
+    "type": "object", "required": ["kind"], "additionalProperties": False,
     "properties": {
-        "kind": {"type": "string", "enum": list(_ACTIVITY_KINDS)}, "quote": _QUOTE_SCHEMA,
+        "kind": {"type": "string", "enum": list(_ACTIVITY_KINDS)},
         "count": {"type": "integer", "minimum": 0},
         "symbol": {"type": "string"}, "side": {"type": "string", "enum": list(_SIDES)},
         "account": {"enum": [*_ACCOUNTS, "unknown"]}, "outcome": {"type": "string"},
@@ -61,7 +62,9 @@ _ACTIVITY_CLAIM = {
 }
 JOURNAL_ACTIVITY_REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": list(_REVIEW_SECTIONS),
-    "properties": dict.fromkeys(_REVIEW_SECTIONS, {"type": "array", "items": _ACTIVITY_CLAIM}),
+    "properties": dict.fromkeys(_REVIEW_SECTIONS, {
+        "type": "array", "items": {"type": "array", "items": _ACTIVITY_CLAIM},
+    }),
 }
 _RETURN_FIELDS = ("quote", "symbol", "percent", "window", "through")
 _RETURN_OBSERVATION = {
@@ -101,6 +104,14 @@ _TRADE_INTERVAL = {
         "unit": {"type": "string", "enum": ["calendar", "trading"]},
     },
 }
+_RELATIVE_DAY = {"同日": 0, "当天": 0, "次日": 1, "翌日": 1, "隔天": 1, "第二天": 1}
+_CHINESE_DAY = dict(zip("零一二三四五六七八九十两", (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 2)))
+_DATED_REENTRY = re.compile(
+    r"(?P<symbol>[0-9]{6})\s*(?:在|于)?\s*(?:(?P<year>[0-9]{4})\s*年\s*)?"
+    r"(?P<month>[0-9]{1,2})\s*月\s*(?P<day>[0-9]{1,2})\s*日\s*(?:平仓|清仓)[，,]\s*"
+    r"(?:(?P<relative>同日|当天|次日|翌日|隔天|第二天)|(?P<days>[0-9]{1,3}|[零一二三四五六七八九十两])\s*(?:天|日)后)"
+    r"\s*(?:以\s*[0-9]+(?:\.[0-9]+)?\s*元\s*)?(?:重新建仓|重新买入|另开新仓|再建仓)"
+)
 JOURNAL_REFLECTION_REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": list(_RETURN_GROUPS),
     "properties": dict.fromkeys(_RETURN_GROUPS, {"type": "array", "items": _RETURN_OBSERVATION}),
@@ -147,14 +158,16 @@ _ACTIVITY_REVIEW = (
     + _ACCOUNT_INSTRUCTION +
     "date 和 date_display 是同一天。只提取当日行为，不提取其他日期、对历史的反思、持仓估值、建议、条件或明确标注待核实的事项。"
     "日记日期为 05-04 时，「5 月 1 日平仓」和「当日新决议记录原仓已平仓」都不提取。"
-    "每条包含连续原文 quote、类别 kind：成交 fills、委托 orders、止盈审查 take_profit_reviews、"
+    "每条包含类别 kind：成交 fills、委托 orders、止盈审查 take_profit_reviews、"
     "止损调整 stop_loss_adjustments，全天活动或运行概况 overall_activity。"
     "明确数量用 count（无成交、无委托等填 0）。有具体操作时填写 symbol 和明确写出的 account、side（buy/sell）。"
     "outcome 只填明确写出的结果：委托为 executed、rejected 或 execution_unknown；"
     "止盈为 triggered、not_triggered 或 completed。"
     "有具体止损金额时填 previous_stop 和 new_stop。未写出的字段省略，不填猜测。"
-    "例如「全天正常观望」提取 overall_activity，「零成交」提取 fills 和 count=0。"
-    "只输出 JSON，键为 review 和 lessons，两者均为数组。没有相应断言返回空数组。"
+    "例如「全天正常观望」或「各账户全天未做任何交易和风控操作」提取 overall_activity；「零成交」提取 fills 和 count=0。"
+    "只输出 JSON，键为 review 和 lessons。每个键的数组与同名输入 sentences 严格一一对齐，"
+    "不能多写或少写。没有断言的句子填空数组。声称全天无操作的句子填 [{\"kind\":\"overall_activity\"}]。"
+    "「11 月 21 日平仓，11 月 23 日另开新仓」只陈述其他日期，两笔都不提取。"
 )
 
 
@@ -508,39 +521,75 @@ def _trade_interval_findings(
     return issues
 
 
+def _explicit_reentry_findings(sections: dict[str, str], reentries: list[dict]) -> dict[str, str]:
+    """Check the explicit date, close, relative calendar day, then reentry form."""
+    issues = {}
+    for section, text in sections.items():
+        for match in _DATED_REENTRY.finditer(text):
+            word = match["days"]
+            day_count = (_RELATIVE_DAY[match["relative"]] if match["relative"]
+                         else int(word) if word.isdecimal() else _CHINESE_DAY[word])
+            month_day = f"{int(match['month']):02d}-{int(match['day']):02d}"
+            matching = [row for row in reentries if row["symbol"] == match["symbol"]
+                    and row["sold_on"].endswith("-" + month_day)
+                    and (match["year"] is None or row["sold_on"].startswith(match["year"] + "-"))]
+            if len(matching) != 1 or _reentry_days(matching[0], "calendar") != day_count:
+                issues[section] = match[0]
+    return issues
+
+
+def _journal_sentences(parts: dict[str, str]) -> dict[str, list[str]]:
+    return {section: [sentence.strip() for sentence in re.split(r"(?<=[。！？!?])|\n+", text)
+                      if sentence.strip()] for section, text in parts.items()}
+
+
+def _activity_schema(sentences: dict[str, list[str]]) -> dict:
+    return {
+        **JOURNAL_ACTIVITY_REVIEW_SCHEMA,
+        "properties": {
+            section: {**schema, "minItems": len(sentences[section]), "maxItems": len(sentences[section])}
+            for section, schema in JOURNAL_ACTIVITY_REVIEW_SCHEMA["properties"].items()
+        },
+    }
+
+
 def _activity_findings(
-    claims: dict, sections: dict[str, str], trade_count: int | None, day_fills: list[dict], actions: dict,
+    claims: dict, sentences: dict[str, list[str]], trade_count: int | None, day_fills: list[dict], actions: dict,
 ) -> dict[str, dict | None] | None:
-    if claims.keys() != sections.keys():
+    if claims.keys() != sentences.keys():
         return None
-    issues = dict.fromkeys(sections)
-    for section, rows in claims.items():
-        if not isinstance(rows, list):
+    issues = dict.fromkeys(sentences)
+    for section, groups in claims.items():
+        source = sentences[section]
+        if not isinstance(groups, list) or len(groups) != len(source):
             return None
-        for row in rows:
-            if (not isinstance(row, dict) or not {"kind", "quote"} <= row.keys()
-                    or row.keys() - _ACTIVITY_CLAIM["properties"].keys()
-                    or row["kind"] not in _ACTIVITY_KINDS or not _is_quote(row["quote"], sections[section])
-                    or any(not isinstance(row[key], str) for key in ("symbol", "side", "account", "outcome") if key in row)
-                    or ("count" in row and (type(row["count"]) is not int or row["count"] < 0))
-                    or any(type(row[key]) not in (int, float) or not math.isfinite(row[key])
-                           for key in ("previous_stop", "new_stop") if key in row)):
+        for sentence, rows in zip(source, groups):
+            if not isinstance(rows, list):
                 return None
-            kind = row["kind"]
-            records = day_fills if kind == "fills" else actions.get(kind, [])
-            fields = row.keys() - {"kind", "quote", "count"}
-            matches = [record for record in records if all(
-                row[key] in (record.get(key), _ACCOUNTS.get(record.get(key))) if key == "account"
-                else row[key] == record.get(key) for key in fields
-            )]
-            if kind == "fills" and not fields and "count" in row:
-                supported = trade_count is not None and row["count"] == trade_count
-            else:
-                # Positive matching records do not establish the completeness of an audit stream.
-                supported = (kind != "overall_activity" and bool(fields) and bool(matches)
-                             and "count" not in row)
-            if not supported and issues[section] is None:
-                issues[section] = {"kind": kind, "quote": row["quote"]}
+            for row in rows:
+                if (not isinstance(row, dict) or "kind" not in row
+                        or row.keys() - _ACTIVITY_CLAIM["properties"].keys()
+                        or row["kind"] not in _ACTIVITY_KINDS
+                        or any(not isinstance(row[key], str) for key in ("symbol", "side", "account", "outcome") if key in row)
+                        or ("count" in row and (type(row["count"]) is not int or row["count"] < 0))
+                        or any(type(row[key]) not in (int, float) or not math.isfinite(row[key])
+                               for key in ("previous_stop", "new_stop") if key in row)):
+                    return None
+                kind = row["kind"]
+                records = day_fills if kind == "fills" else actions.get(kind, [])
+                fields = row.keys() - {"kind", "count"}
+                matches = [record for record in records if all(
+                    row[key] in (record.get(key), _ACCOUNTS.get(record.get(key))) if key == "account"
+                    else row[key] == record.get(key) for key in fields
+                )]
+                if kind == "fills" and not fields and "count" in row:
+                    supported = trade_count is not None and row["count"] == trade_count
+                else:
+                    # Positive matching records do not establish the completeness of an audit stream.
+                    supported = (kind != "overall_activity" and bool(fields) and bool(matches)
+                                 and "count" not in row)
+                if not supported and issues[section] is None:
+                    issues[section] = {"kind": kind, "quote": sentence[:160]}
     return issues
 
 
@@ -600,21 +649,28 @@ def render_journal_body(
         return f"{body}\n\n{message}{observation_section}", findings, None
 
     parts = {"review": sections[2].strip(), "lessons": sections[4].strip()}
+    sentences = _journal_sentences(parts)
+    # The writer uses this prefix for a list of missing evidence. Keep its
+    # semicolon-separated items together, without extending scope to the next sentence.
+    activity_sentences = {section: [text for text in rows if not text.startswith(("待核实：", "待核实:"))]
+                          for section, rows in sentences.items()}
     activity_claims = _model_object(review_call(_ACTIVITY_REVIEW, json.dumps({
         "date": day, "date_display": f"{report_day.month} 月 {report_day.day} 日",
-        "sections": parts,
-    }, ensure_ascii=False), JOURNAL_ACTIVITY_REVIEW_SCHEMA))
-    activity_issues = _activity_findings(activity_claims, parts, trade_count, day_fills, actions)
+        "sentences": activity_sentences,
+    }, ensure_ascii=False), _activity_schema(activity_sentences)))
+    activity_issues = _activity_findings(activity_claims, activity_sentences, trade_count, day_fills, actions)
     reflection_source = "\n".join([reflections.get("historical_context") or "", *reflections.get("lessons", [])]).strip()
     reflection_issues = _reflection_findings(_model_object(review_call(_REFLECTION_REVIEW, json.dumps({
         "date": day, "reflection_source": reflection_source, "sections": parts,
     }, ensure_ascii=False), JOURNAL_REFLECTION_REVIEW_SCHEMA)), parts, reflection_source)
     derived = _model_object(review_call(_NUMBER_REVIEW, json.dumps({
-        "numeric_sections": parts, "date": day,
+        "numeric_sections": parts, "sentences": sentences, "date": day,
     }, ensure_ascii=False), JOURNAL_NUMBER_REVIEW_SCHEMA))
     price_issues = _price_multiple_findings(derived.get("price_multiples"), parts, reentries)
     pnl_issues = _position_pnl_findings(derived.get("position_pnl"), parts, positions)
     interval_issues = _trade_interval_findings(derived.get("trade_intervals"), parts, reentries)
+    if interval_issues is not None:
+        interval_issues.update(_explicit_reentry_findings(parts, reentries))
     if any(issues is None for issues in (activity_issues, reflection_issues, price_issues, pnl_issues, interval_issues)):
         message = "日记正文的当日操作与反思观测核对未完成。"
         findings.append(Finding("report", "journal_activity_review_unavailable", message))

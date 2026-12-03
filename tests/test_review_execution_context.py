@@ -11,12 +11,20 @@ from trade_compass_agent.ops.run_store import SqliteRunStore
 from trade_compass_agent.runtime.tools import builtin_operations as ops
 
 
-def journal_review_response(issue=None, *, payload=None):
-    if payload and "numeric_sections" in payload:
-        return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": []})
-    if payload and "reflection_source" in payload:
+def journal_review_response(issue=None, *, payload, numbers=None):
+    if "reflection_source" in payload:
         return json.dumps({"review": [], "lessons": [], "sources": []})
-    return json.dumps({"review": [issue] if issue else [], "lessons": []})
+    if "numeric_sections" in payload:
+        return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": [], **(numbers or {})})
+    response = {section: [[] for sentence in sentences] for section, sentences in payload["sentences"].items()}
+    if issue:
+        for index, sentence in enumerate(payload["sentences"]["review"]):
+            if issue["quote"] in sentence:
+                response["review"][index].append({key: value for key, value in issue.items() if key != "quote"})
+                break
+        else:
+            response["review"].append([issue])
+    return json.dumps(response)
 
 
 def config_with_runs(tmp_path):
@@ -162,11 +170,11 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
                 return ChatCompletion(content=journal_review_response(payload=payload))
             assert payload["date"] == day.isoformat()
             assert "day_trade_count" not in payload and "action_records" not in payload
-            assert payload["sections"]["lessons"] == "不能用零成交推断未发生委托，仍需核对回执。"
+            assert payload["sentences"]["lessons"] == ["不能用零成交推断未发生委托，仍需核对回执。"]
             if unsupported_overview == "invalid-review":
                 return ChatCompletion(content='{"review":null}')
             issue = {"kind": "overall_activity", "quote": unsupported_overview} if unsupported_overview else None
-            return ChatCompletion(content=journal_review_response(issue))
+            return ChatCompletion(content=journal_review_response(issue, payload=payload))
         assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
         prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
         assert "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成" in prompt
@@ -289,12 +297,11 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
                 comparisons = [{"quote": claim, "section": "review", "symbol": "000001", "account": None,
                                 "basis": "exit_price", "price": 30 if multiple == 3 else 20,
                                 "base_price": 10 if multiple == 3 else 11, "multiple": multiple}]
-                return ChatCompletion(content=json.dumps({
-                    "price_multiples": comparisons if multiple is not None else [], "position_pnl": [],
-                    "trade_intervals": [],
-                }))
+                return ChatCompletion(content=journal_review_response(
+                    payload=payload, numbers={"price_multiples": comparisons if multiple is not None else []},
+                ))
             if "reflection_source" not in payload:
-                return ChatCompletion(content=journal_review_response())
+                return ChatCompletion(content=journal_review_response(payload=payload))
             claims = [{"quote": claim, "symbol": "000002", "percent": 10, "window": "day", "through": None}]
             sources = [{"quote": recorded_return, "symbol": recorded_return[:6], "percent": 10,
                         "window": "week" if "本周" in recorded_return else "day", "through": "2026-11-23"}]
@@ -358,9 +365,7 @@ def test_journal_checks_individual_pnl_even_when_total_is_right(claimed):
         payload = json.loads(user)
         if "numeric_sections" not in payload:
             return journal_review_response(payload=payload)
-        return json.dumps({
-            "price_multiples": [],
-            "trade_intervals": [],
+        return journal_review_response(payload=payload, numbers={
             "position_pnl": [
                 {"quote": f"000001 浮盈 {claimed} 元", "section": "review", "symbol": "000001", "account": None, "amount": claimed},
                 {"quote": "000002 浮盈 20 元", "section": "review", "symbol": "000002", "account": None, "amount": 20},
@@ -380,6 +385,7 @@ def test_journal_checks_individual_pnl_even_when_total_is_right(claimed):
         assert issues["position_pnl"] == {"review": "000001 浮盈 20 元"}
 
 
+@pytest.mark.parametrize("extract_interval", [True, False])
 @pytest.mark.parametrize(("phrase", "days", "buy_date", "account", "sold_quantity", "supported"), [
     ("次日重新买入", 1, "2026-11-22", "short_stock", 200, False),
     ("两天后重新买入", 2, "2026-11-22", "short_stock", 200, True),
@@ -389,7 +395,7 @@ def test_journal_checks_individual_pnl_even_when_total_is_right(claimed):
     ("11 月 23 日重新买入", None, "2026-11-22", "short_stock", 200, True),
 ])
 def test_journal_checks_reentry_interval_using_local_fill_days(
-    tmp_path, phrase, days, buy_date, account, sold_quantity, supported,
+    tmp_path, phrase, days, buy_date, account, sold_quantity, supported, extract_interval,
 ):
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.ops.journal_actions import render_journal_body
@@ -417,11 +423,11 @@ def test_journal_checks_reentry_interval_using_local_fill_days(
         payload = json.loads(user)
         if "numeric_sections" not in payload:
             return journal_review_response(payload=payload)
-        intervals = [] if days is None else [{
+        intervals = [] if days is None or not extract_interval else [{
             "section": "review", "quote": claim, "symbol": "000001", "account": None,
             "sold_on": "2026-11-21", "bought_on": None, "days": days, "unit": "calendar",
         }]
-        return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": intervals})
+        return journal_review_response(payload=payload, numbers={"trade_intervals": intervals})
 
     body, findings, issues = render_journal_body(
         draft, receipts, day, timezone="Asia/Shanghai", actions={}, reflections={}, review_call=review,
@@ -429,7 +435,7 @@ def test_journal_checks_reentry_interval_using_local_fill_days(
     assert (claim in body) is supported
     assert "分别核算原仓与新仓" in body
     assert [finding.code for finding in findings] == ([] if supported else ["journal_trade_interval_unsupported"])
-    assert issues["trade_intervals"] == ({} if supported else {"review": claim})
+    assert issues["trade_intervals"] == ({} if supported else {"review": claim.rstrip("。")})
 
 
 @pytest.mark.parametrize("ledger", ["valid", "filled", "missing", "corrupt", "recovered"])
@@ -735,3 +741,51 @@ def test_reentry_trading_interval_uses_session_dates(monkeypatch):
     assert _reentry_days({"sold_on": "2026-11-20", "bought_on": "2026-11-23"}, "trading") == 1
     assert _reentry_days({"sold_on": "2026-11-21", "bought_on": "2026-11-23"}, "trading") is None
     assert _reentry_days({"sold_on": "2026-11-20", "bought_on": "2026-11-23"}, "calendar") == 3
+
+
+def test_journal_retains_ledger_when_reviewer_skips_a_sentence():
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    draft = "## 持仓与复盘\n原仓已平。各账户全天无操作。\n\n## 教训与待核实\n核对原始回执。"
+    ledger = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0}
+
+    def review(_, user, __):
+        payload = json.loads(user)
+        response = json.loads(journal_review_response(payload=payload))
+        if "sentences" in payload and "numeric_sections" not in payload:
+            response["review"].pop()
+        return json.dumps(response)
+
+    body, findings, issues = render_journal_body(
+        draft, [("analyze_portfolio", json.dumps(ledger))], day, timezone="Asia/Shanghai",
+        actions={}, reflections={}, review_call=review,
+    )
+    assert "本地账本记录当日无成交" in body
+    assert "各账户全天无操作" not in body
+    assert [finding.code for finding in findings] == ["journal_activity_review_unavailable"]
+    assert issues is None
+
+
+def test_journal_marks_a_list_of_missing_evidence_without_skipping_later_activity():
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    draft = ("## 持仓与复盘\n原仓已平。\n\n## 教训与待核实\n"
+             "待核实：新仓策略依据；止损参数。各账户全天无操作。")
+    ledger = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0}
+
+    def review(_, user, __):
+        payload = json.loads(user)
+        if "sentences" in payload and "numeric_sections" not in payload:
+            assert payload["sentences"]["lessons"] == ["各账户全天无操作。"]
+            return '{"review":[[]],"lessons":[[{"kind":"overall_activity"}]]}'
+        return journal_review_response(payload=payload)
+
+    body, findings, issues = render_journal_body(
+        draft, [("analyze_portfolio", json.dumps(ledger))], day, timezone="Asia/Shanghai",
+        actions={}, reflections={}, review_call=review,
+    )
+    assert "各账户全天无操作" not in body and "原仓已平" in body
+    assert issues["activity"]["lessons"]["quote"] == "各账户全天无操作。"
+    assert [finding.code for finding in findings] == ["journal_activity_unsupported"]

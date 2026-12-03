@@ -71,6 +71,7 @@ def test_procedure_extraction_uses_dreaming_skill_actor(monkeypatch, tmp_path):
         def __init__(self, config, *, job_id, memory_actor=None, **kwargs):
             captured["job_id"] = job_id
             captured["memory_actor"] = memory_actor
+            captured["tools"] = kwargs["tool_whitelist"]
 
         def run(self, prompt, *, timeout):
             captured["timeout"] = timeout
@@ -81,7 +82,7 @@ def test_procedure_extraction_uses_dreaming_skill_actor(monkeypatch, tmp_path):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
                        llm=LLMConfig(agent_timeout=3600))
     assert run_procedure_extraction(config=config, strong_patterns=[]) == "ok"
-    assert captured == {"job_id": "dreaming-procedural", "memory_actor": "dreaming", "timeout": 3600}
+    assert captured == {"job_id": "dreaming-procedural", "memory_actor": "dreaming", "timeout": 3600, "tools": set()}
 
     def test_mark_promoted(self, tmp_path: Path):
         store = self._make_store(tmp_path)
