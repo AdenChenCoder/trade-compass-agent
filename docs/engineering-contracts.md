@@ -740,6 +740,9 @@ Regression entry points:
 
 ## Execution budgets and sessions
 
+The [Agent execution policy](agent-execution-policy.md) defines turn limits,
+operation timeouts, health observation and recovery for Agent tasks.
+
 - Parent deadlines and cancellation reach nested tools, research, memory review,
   reflection preflight, summary calls and subprocess writes as well as reads.
   An HTTP read timeout alone is not a wall-clock budget. Avoid unbounded thread
