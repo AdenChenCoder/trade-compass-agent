@@ -1458,7 +1458,7 @@ def get_run_detail(run_id: str):
     payload["deliveries"] = DeliveryStore(config.data_dir / "scheduler.db").for_run(run_id)
     analysis = _analysis_from_steps()
     if run.job_id == "autonomous_trading" and run.started_at:
-        from trade_compass_agent.ops.stock_review_store import read_saved_review
+        from trade_compass_agent.ops.stock_review_store import merge_reviews, read_saved_review
         from trade_compass_agent.runtime.tools.short_stock_review import stock_review_section
 
         review_day = run.started_at.date()
@@ -1467,7 +1467,10 @@ def get_run_detail(run_id: str):
                 review_day = date.fromisoformat(Path(run.artifact).stem)
             except ValueError:
                 pass
-        if saved := read_saved_review(config.data_dir, review_day, run.id):
+        finalized = next((review for step in reversed(payload["step_runs"])
+                          if isinstance(data := step.get("data"), dict)
+                          and isinstance(review := data.get("short_stock_review"), dict)), None)
+        if saved := merge_reviews(finalized, read_saved_review(config.data_dir, review_day, run.id)):
             payload["short_stock_review"] = saved
             if not analysis and run.finished_at:
                 analysis = stock_review_section(saved)[0].strip()

@@ -822,6 +822,7 @@ class AgentLoop:
             native_tool_result(tc, result)
             return result
 
+        api_rounds_used = 0
         try:
             native = isinstance(client, NativeAgentClient)
             try:
@@ -868,6 +869,7 @@ class AgentLoop:
                 incomplete_reason = completion.incomplete_reason or incomplete_reason
             for _round in range(0 if native else max_rounds):
                 _check_cancelled()
+                api_rounds_used += 1
                 is_last_round = (_round == max_rounds - 1)
                 if _round:
                     compact_context(in_turn=True, request_tools=tool_schemas)
@@ -987,6 +989,7 @@ class AgentLoop:
                     logger.warning("Stripped %d unparsable DSML tool call(s) from final text", len(_leftover))
                 break
 
+            agent_has_draft = bool(final_text)
             if not final_text:
                 _check_cancelled()
                 self._emit("status", {"text": "整理已有工具结果…"})
@@ -1053,26 +1056,57 @@ class AgentLoop:
             stock_review = getattr(self._tools, "short_stock_review", None)
             if stock_review is not None:
                 from trade_compass_agent.llm.providers import _remaining_request_time, llm_request_deadline
-                from trade_compass_agent.runtime.tools.short_stock_review import short_stock_report_text
+                from trade_compass_agent.runtime.tools.short_stock_review import TOOL, short_stock_report_text
 
-                if not incomplete_reason:
+                pending = stock_review.pending_symbols()
+                review_tools = [schema for schema in self._tools.schemas
+                                if schema.get("function", schema).get("name") == TOOL]
+                tool_calls_left = self.config.llm.native_max_tool_calls - len(tool_calls_log)
+                can_continue = tool_calls_left > 0 if native else api_rounds_used < max_rounds
+                if pending and review_tools and agent_has_draft and not incomplete_reason and can_continue:
                     remaining = _remaining_request_time()
                     budget = min(150.0, remaining - 10.0) if remaining is not None else 150.0
                     if budget > 0:
-                        deadline = time.monotonic() + budget
-                        for finish, args in (
-                            (stock_review.complete_from_draft, (final_text, read_only_report_call)),
-                            (stock_review.assess_unresolved, (read_only_report_call,)),
-                        ):
+                        feedback = ChatMessage(role="user", content=(
+                            f"本轮候选仍缺少已接受的判断：{'、'.join(pending)}。"
+                            "仅使用本轮已有的行情和晨间计划，逐只核对后调用候选评估记录工具提交。"
+                            "证据不足时如实记录，不能确认的判断保持待定。"
+                            "只能补交上述标的的判断，无需重写报告或提交订单。"
+                        ))
+                        submission_messages = [*messages, ChatMessage(role="assistant", content=final_text), feedback]
+
+                        def submit_candidate(tc):
+                            check_execution_active()
                             try:
-                                with llm_request_deadline(deadline, is_cancelled=is_cancelled):
-                                    check_execution_active()
-                                    finish(*args)
-                            except TurnInterruptedError:
-                                raise
-                            except Exception as exc:
-                                publication_active()
-                                logger.warning("Stock assessment completion failed (%s)", type(exc).__name__)
+                                arguments = json.loads(tc.arguments)
+                            except (TypeError, ValueError):
+                                arguments = None
+                            if (tc.name != TOOL or not isinstance(arguments, dict)
+                                    or arguments.get("symbol") not in stock_review.pending_symbols()):
+                                return json.dumps({"error": "只能补交本轮尚无判断的候选"}, ensure_ascii=False)
+                            return native_tool(tc)
+
+                        try:
+                            with llm_request_deadline(time.monotonic() + budget):
+                                if native:
+                                    client.run_agent(
+                                        submission_messages, tools=review_tools, execute_tool=submit_candidate,
+                                        is_cancelled=is_cancelled, max_calls=min(len(pending), tool_calls_left),
+                                    )
+                                else:
+                                    completion = client.stream_complete(
+                                        submission_messages, tools=review_tools, is_cancelled=is_cancelled,
+                                    )
+                                    calls = completion.tool_calls
+                                    if not calls:
+                                        _, calls = _parse_dsml_tool_calls(completion.content or "")
+                                    for tc in calls:
+                                        submit_candidate(tc)
+                        except TurnInterruptedError:
+                            raise
+                        except (LLMExecutionCancelled, Exception) as exc:
+                            publication_active()
+                            logger.warning("Stock review submission ended (%s)", type(exc).__name__)
                 final_text = short_stock_report_text(final_text)
             period_status, period_finding, period_draft = None, None, None
             if self.review_period is not None:

@@ -77,10 +77,34 @@ def load_review(data_dir: Path, path: Path) -> dict:
         trade = ledger.get((trade_id, order["timestamp"]))
         if (row is not None and row.get("outcome") != "executed" and trade
                 and trade.symbol == order["symbol"] and trade.account == "short_stock" and trade.side == "buy"):
-            row.update(outcome="executed", trade_id=trade_id)
-            for key in ("reason", "decision_source", "decision_excerpt", "decision_basis"):
-                row.pop(key, None)
+            _apply_ledger_fill(row, trade_id)
     return review
+
+
+def _apply_ledger_fill(row: dict, trade_id: str) -> None:
+    if row.get("outcome") in ("conditions_not_met", "data_unavailable") and row.get("reason") and "decision" not in row:
+        keys = ("outcome", "reason", "decision_source", "decision_excerpt", "decision_basis")
+        row["decision"] = {key: row[key] for key in keys if key in row}
+    row.pop("reason", None)
+    row.update(outcome="executed", trade_id=trade_id,
+               execution={"outcome": "executed", "trade_id": trade_id, "source": "paper_ledger"})
+
+
+def merge_reviews(finalized: dict | None, journal: dict | None) -> dict | None:
+    """Use committed workflow results and recover only additional candidate or ledger facts."""
+    if not finalized or not journal:
+        return finalized or journal
+    candidates = {row["symbol"]: dict(row) for row in finalized.get("candidates", [])
+                  if isinstance(row, dict) and isinstance(row.get("symbol"), str)}
+    for saved in journal["candidates"]:
+        symbol = saved["symbol"]
+        if symbol not in candidates:
+            candidates[symbol] = saved
+        elif (candidates[symbol].get("outcome") != "executed"
+              and isinstance(execution := saved.get("execution"), dict)
+              and execution.get("source") == "paper_ledger" and saved.get("trade_id")):
+            _apply_ledger_fill(candidates[symbol], saved["trade_id"])
+    return {**journal, **finalized, "candidates": list(candidates.values())}
 
 
 def read_saved_review(data_dir: Path, day: date, run_id: str) -> dict | None:
