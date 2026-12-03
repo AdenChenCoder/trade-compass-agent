@@ -195,3 +195,45 @@ def test_dreaming_skill_create_keeps_dreaming_origin(tmp_path: Path) -> None:
     assert rec.usage.created_by == "dreaming"
     assert rec.usage.curator_managed is True
     assert "origin: dreaming" in store.read_full("dreaming-skill", record_view=False)
+
+
+def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path):
+    from datetime import date, datetime, timedelta
+    import json
+
+    from trade_compass_agent.config import AppConfig
+    from trade_compass_agent.domain import AccountKind, PaperTrade
+    from trade_compass_agent.memory.decision_store import DecisionStore
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime.market_stack import MarketStack
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    decisions = DecisionStore(config.data_dir)
+    anchor = datetime(2026, 11, 12, 10)
+    refs = []
+    for index in range(6):
+        start = anchor + timedelta(days=index * 2)
+        entry_id = f"entry-{index}"
+        decision = decisions.store_decision("000001", "buy", 100, 10, "short_stock", entry_trade_id=entry_id)
+        refs.append(decision.id)
+        for side, trade_id, when in (("buy", entry_id, start), ("sell", f"exit-{index}", start + timedelta(days=1))):
+            portfolio.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side=side,
+                                        quantity=100, price=10, timestamp=when,
+                                        reason="隔离模拟成交", trade_id=trade_id,
+                                        decision_id=decision.id if side == "buy" else None))
+    registry = ToolRegistry(MarketStack.from_config(config), skill_store=SkillStore(config.memory_dir / "skills"),
+                            skill_actor="dreaming")
+    registry.dreaming_procedure_date = date(2026, 11, 22)
+    args = {"action": "create", "name": "dream-review", "content": _skill("dream-review"),
+            "reason": "有独立结算证据的流程", "confidence": 0.7}
+    for evidence, confidence in (
+        (refs[:4] * 2, 0.7), (refs[:4] + ["invented"], 0.7), (refs[:4] + [refs[5]], 0.7), (refs[:5], 0.69),
+    ):
+        receipt = json.loads(registry.execute("skill_manage", {**args, "evidence": evidence, "confidence": confidence}))
+        assert receipt["ok"] is False and receipt["code"] == "procedure_evidence_unverified"
+    assert registry._skill_store.get("dream-review") is None
+    receipt = json.loads(registry.execute("skill_manage", {**args, "evidence": refs[:5] + refs[:1]}))
+    assert receipt["ok"] is True
+    assert registry._skill_store.get("dream-review").usage.created_by == "dreaming"

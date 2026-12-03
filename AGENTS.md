@@ -43,6 +43,9 @@ user-visible impact cannot be explained.
 
 ## Implementation decisions
 
+- Follow the [responsibility boundary](docs/engineering-contracts.md#agent-runtime-and-deterministic-tools).
+  The Agent interprets and proposes. The runtime owns execution and recovery.
+  Domain tools own authoritative facts, calculations, eligibility and commits.
 - Make the smallest coherent change that satisfies the contract. Avoid speculative
   abstractions, features or configuration, and preserve unrelated work.
 - Fix failures at the responsible data, ownership or lifecycle boundary.

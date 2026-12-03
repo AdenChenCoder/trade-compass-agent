@@ -93,7 +93,7 @@ def test_scheduled_report_first_read_keeps_authoritative_tool_receipt(tmp_path, 
             elif "reflection_source" in packet:
                 content = '{"review":[],"lessons":[],"sources":[]}'
             else:
-                content = '{"review":null,"lessons":null}'
+                content = '{"review":[],"lessons":[]}'
             return ChatCompletion(content=content)
         if not journal and len(calls) == 1:
             assert not kwargs.get("tools")

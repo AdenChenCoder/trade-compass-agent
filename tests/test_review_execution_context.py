@@ -16,7 +16,7 @@ def journal_review_response(issue=None, *, payload=None):
         return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": []})
     if payload and "reflection_source" in payload:
         return json.dumps({"review": [], "lessons": [], "sources": []})
-    return json.dumps({"review": issue, "lessons": None})
+    return json.dumps({"review": [issue] if issue else [], "lessons": []})
 
 
 def config_with_runs(tmp_path):
@@ -160,8 +160,8 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
             payload = json.loads(messages[-1].content)
             if "reflection_source" in payload or "numeric_sections" in payload:
                 return ChatCompletion(content=journal_review_response(payload=payload))
-            assert payload["date"] == day.isoformat() and payload["day_trade_count"] == 0
-            assert all(bool(entries) is with_records for entries in payload["action_records"].values())
+            assert payload["date"] == day.isoformat()
+            assert "day_trade_count" not in payload and "action_records" not in payload
             assert payload["sections"]["lessons"] == "不能用零成交推断未发生委托，仍需核对回执。"
             if unsupported_overview == "invalid-review":
                 return ChatCompletion(content='{"review":null}')
@@ -230,6 +230,7 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
     ("反思记录记载 000002 单日涨幅为 10%。", "000002 截至 2026-11-23 的本周股价涨幅为 10%。", None, True),
     ("000001 新仓成本20元是原仓卖出价11元的两倍。", "", 2, True),
     ("000001 新仓成本20元约为原仓卖出价11元的1.82倍。", "", 1.82, False),
+    ("000001 新仓成本30元是原仓卖出价10元的3倍。", "", 3, True),
     ("000001 原仓卖出价11元，新仓成本20元。", "", None, False),
 ])
 def test_journal_preserves_observation_scope_from_reflection_to_publication(
@@ -246,6 +247,17 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
                        llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
                        agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
     day = date(2026, 11, 24)
+    from trade_compass_agent.domain import AccountKind, PaperTrade
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for trade_id, side, price, stamp in (
+        ("original", "buy", 10, datetime(2026, 11, 20, 10)),
+        ("exit", "sell", 11, datetime(2026, 11, 21, 10)),
+        ("new", "buy", 20, datetime(2026, 11, 22, 10)),
+    ):
+        portfolio.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side=side,
+                                    quantity=100, price=price, timestamp=stamp, reason=trade_id, trade_id=trade_id))
     positions = [
         {"symbol": "000001", "account": "short_stock", "status": "closed", "observed_on": "2026-11-23"},
         {"symbol": "000002", "account": "short_stock", "actual_pnl_pct": 10.0,
@@ -274,7 +286,9 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
             payload = json.loads(messages[-1].content)
             review_requests.append(payload)
             if "numeric_sections" in payload:
-                comparisons = [{"quote": claim, "section": "review", "price": 20, "base_price": 11, "multiple": multiple}]
+                comparisons = [{"quote": claim, "section": "review", "symbol": "000001", "account": None,
+                                "basis": "exit_price", "price": 30 if multiple == 3 else 20,
+                                "base_price": 10 if multiple == 3 else 11, "multiple": multiple}]
                 return ChatCompletion(content=json.dumps({
                     "price_multiples": comparisons if multiple is not None else [], "position_pnl": [],
                     "trade_intervals": [],
@@ -366,27 +380,38 @@ def test_journal_checks_individual_pnl_even_when_total_is_right(claimed):
         assert issues["position_pnl"] == {"review": "000001 浮盈 20 元"}
 
 
-@pytest.mark.parametrize(("phrase", "days", "buy_date", "account", "supported"), [
-    ("次日重新买入", 1, "2026-11-22", "short_stock", False),
-    ("两天后重新买入", 2, "2026-11-22", "short_stock", True),
-    ("隔天重新买入", 1, "2026-11-21", "short_stock", True),
-    ("两天后重新买入", 2, "2026-11-22", "etf_rotation", False),
-    ("11 月 23 日重新买入", None, "2026-11-22", "short_stock", True),
+@pytest.mark.parametrize(("phrase", "days", "buy_date", "account", "sold_quantity", "supported"), [
+    ("次日重新买入", 1, "2026-11-22", "short_stock", 200, False),
+    ("两天后重新买入", 2, "2026-11-22", "short_stock", 200, True),
+    ("隔天重新买入", 1, "2026-11-21", "short_stock", 200, True),
+    ("两天后重新买入", 2, "2026-11-22", "etf_rotation", 200, False),
+    ("两天后重新买入", 2, "2026-11-22", "short_stock", 100, False),
+    ("11 月 23 日重新买入", None, "2026-11-22", "short_stock", 200, True),
 ])
-def test_journal_checks_reentry_interval_using_local_fill_days(phrase, days, buy_date, account, supported):
+def test_journal_checks_reentry_interval_using_local_fill_days(
+    tmp_path, phrase, days, buy_date, account, sold_quantity, supported,
+):
+    from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.ops.journal_actions import render_journal_body
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime.market_stack import MarketStack
+    from trade_compass_agent.runtime.tools.portfolio import journal_ledger_read, tool_analyze_portfolio
 
     day = "2026-11-24"
     claim = f"000001 在 11 月 21 日平仓，{phrase}。"
     draft = f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n分别核算原仓与新仓。"
-    fills = [
-        {"symbol": "000001", "account": "short_stock", "side": "sell", "timestamp": "2026-11-20T16:30:00Z"},
-        {"symbol": "000001", "account": account, "side": "buy", "timestamp": f"{buy_date}T16:45:00Z"},
-    ]
-    receipts = [
-        ("analyze_portfolio", json.dumps({"ledger_available": True, "ledger_date": day, "day_trade_count": 0})),
-        ("search_decisions", json.dumps([{"execution_trades": fills}])),
-    ]
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for trade_id, side, quantity, kind, timestamp in (
+        ("open", "buy", 200, "short_stock", "2026-11-18T16:30:00Z"),
+        ("sell", "sell", sold_quantity, "short_stock", "2026-11-20T16:30:00Z"),
+        ("buy", "buy", 100, account, f"{buy_date}T16:45:00Z"),
+    ):
+        portfolio.record(PaperTrade(symbol="000001", account=AccountKind(kind), side=side,
+                                    quantity=quantity, price=10, timestamp=datetime.fromisoformat(timestamp),
+                                    reason=trade_id, trade_id=trade_id))
+    with journal_ledger_read(date.fromisoformat(day)):
+        receipts = [("analyze_portfolio", tool_analyze_portfolio(MarketStack.from_config(config)))]
 
     def review(_system, user, _schema):
         payload = json.loads(user)
@@ -394,7 +419,7 @@ def test_journal_checks_reentry_interval_using_local_fill_days(phrase, days, buy
             return journal_review_response(payload=payload)
         intervals = [] if days is None else [{
             "section": "review", "quote": claim, "symbol": "000001", "account": None,
-            "sold_on": "2026-11-21", "bought_on": None, "days": days,
+            "sold_on": "2026-11-21", "bought_on": None, "days": days, "unit": "calendar",
         }]
         return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": intervals})
 
@@ -418,6 +443,7 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.domain import AccountKind, PaperTrade
 
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio.is_historical_journal", lambda *_: False)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
                        agent=AgentConfig(max_tool_rounds=2, llm_session_titles=False))
@@ -506,13 +532,17 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
                        agent=AgentConfig(max_tool_rounds=2, llm_session_titles=False))
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio.is_historical_journal", lambda *_: False)
     reads = []
 
     def execute(calls, *_args):
         tool, = calls
         reads.append(tool.name)
-        return {tool.id: ('{"error":"本地账本读取超时","timed_out":true}' if tool.name == "analyze_portfolio"
-                          else '{"execution_trades":[{"trade_id":"read-1"}]}')}
+        result = ('{"error":"本地账本读取超时","timed_out":true}' if tool.name == "analyze_portfolio"
+                  else '{"execution_trades":[{"trade_id":"read-1"}]}')
+        if callback := _args[-1]:
+            callback(tool, result)
+        return {tool.id: result}
 
     def complete(messages, **kwargs):
         if messages[0].content.startswith("只核对盘后日记"):
@@ -618,8 +648,90 @@ def test_review_steps_expose_fact_reads_without_trading_or_memory_mutations(tmp_
         return StepOutput(message="review")
 
     monkeypatch.setattr(ops, "run_agent_step", run)
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio.is_historical_journal", lambda *_: False)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     asyncio.run(operation(StepContext(config=config, date=date(2026, 10, 21))))
     assert "get_bars" in seen[0]
     assert {"analyze_portfolio", "search_decisions", "get_risk_status"} <= seen[0]
     assert not seen[0] & {"place_paper_trade", "batch_paper_trades", "write_memory", "memory_write", "emit_signal"}
+
+
+def test_historical_journal_portfolio_stops_at_local_report_day(tmp_path, monkeypatch):
+    from datetime import datetime
+    from trade_compass_agent.domain import AccountKind, PaperTrade
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime.market_stack import MarketStack
+    from trade_compass_agent.runtime.tools import portfolio as tools
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    day = date(2026, 11, 23)
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for trade_id, symbol, side, stamp in (
+        ("original", "000001", "buy", "2026-11-22T16:00:00+00:00"),
+        ("future-exit", "000001", "sell", "2026-11-23T16:00:00+00:00"),
+        ("future-open", "000002", "buy", "2026-11-23T16:01:00+00:00"),
+    ):
+        portfolio.record(PaperTrade(symbol=symbol, account=AccountKind.SHORT_STOCK, side=side,
+                                    quantity=100, price=10, timestamp=datetime.fromisoformat(stamp),
+                                    reason=trade_id, trade_id=trade_id))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("历史账本回放不应读取当前行情或资金")
+
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", forbidden)
+    monkeypatch.setattr(tools, "account_balances", forbidden)
+    stack = MarketStack.from_config(config)
+    for ledger_only in (True, False):
+        with tools.journal_ledger_read(day, ledger_only=ledger_only):
+            receipt = json.loads(tools.tool_analyze_portfolio(stack))
+        assert receipt["day_trade_count"] == receipt["total_trade_count"] == 1
+        assert [row["trade_id"] for row in receipt["recent_trades"]] == ["original"]
+        assert receipt["recent_closed_trades"] == []
+        assert [(row["symbol"], row["quantity"], row["price_is_fresh"]) for row in receipt["positions"]] == [
+            ("000001", 100, False),
+        ]
+        assert "total_available_cash" not in receipt and "account_balances" not in receipt
+    assert len(JsonPaperPortfolio(portfolio.path).trades) == 3
+
+
+@pytest.mark.parametrize(("claim", "fields", "supported"), [
+    ("今日无成交。", {"kind": "fills", "count": 0}, True),
+    ("今日成交两笔。", {"kind": "fills", "count": 2}, False),
+    ("今日无委托。", {"kind": "orders", "count": 0}, False),
+    ("600001 今天卖出委托被拒。", {"kind": "orders", "symbol": "600001", "side": "sell", "outcome": "rejected"}, True),
+    ("600001 今天的卖出已成交。", {"kind": "orders", "symbol": "600001", "side": "sell", "outcome": "executed"}, False),
+    ("600001 止损由 8 元调至 9 元。", {"kind": "stop_loss_adjustments", "symbol": "600001",
+                                     "previous_stop": 8, "new_stop": 9}, True),
+    ("600001 止损由 8 元调至 10 元。", {"kind": "stop_loss_adjustments", "symbol": "600001",
+                                      "previous_stop": 8, "new_stop": 10}, False),
+])
+def test_journal_program_verifies_extracted_activity(claim, fields, supported):
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    receipt = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0}
+    actions = {
+        "orders": [{"symbol": "600001", "side": "sell", "outcome": "rejected", "account": "short_stock"}],
+        "stop_loss_adjustments": [{"symbol": "600001", "previous_stop": 8, "new_stop": 9}],
+    }
+
+    def review(_, user, __):
+        data = json.loads(user)
+        return journal_review_response({"quote": claim, **fields}, payload=data)
+
+    body, findings, _ = render_journal_body(
+        f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n保留原始回执。",
+        [("analyze_portfolio", json.dumps(receipt))],
+        day, timezone="Asia/Shanghai", actions=actions, reflections={}, review_call=review,
+    )
+    assert (claim in body) is supported
+    assert [finding.code for finding in findings] == ([] if supported else ["journal_activity_unsupported"])
+
+
+def test_reentry_trading_interval_uses_session_dates(monkeypatch):
+    from trade_compass_agent.ops.journal_actions import _reentry_days
+
+    monkeypatch.setattr("trade_compass_agent.ops.trading_calendar.is_trading_day", lambda day: day.weekday() < 5)
+    assert _reentry_days({"sold_on": "2026-11-20", "bought_on": "2026-11-23"}, "trading") == 1
+    assert _reentry_days({"sold_on": "2026-11-21", "bought_on": "2026-11-23"}, "trading") is None
+    assert _reentry_days({"sold_on": "2026-11-20", "bought_on": "2026-11-23"}, "calendar") == 3

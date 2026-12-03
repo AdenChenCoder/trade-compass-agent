@@ -1462,6 +1462,12 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
     from trade_compass_agent.ops.journal_actions import (
         JOURNAL_WRITER_FORMAT, format_reflection_observations, journal_actions, render_journal_actions,
     )
+    from trade_compass_agent.ops.reflection import JobReflection
+    from trade_compass_agent.ops.reflection_resolver import BUILTIN_JOB_IDS
+    from trade_compass_agent.runtime.tools.portfolio import is_historical_journal
+
+    historical = is_historical_journal(ctx.date, ctx.config.scheduler.timezone)
+    tool_whitelist = {"analyze_portfolio", "load_skill"} if historical else _REVIEW_TOOL_WHITELIST
 
     audit = ctx.upstream.get("audit_summary", StepOutput.empty())
     reflection = ctx.upstream.get("reflection", StepOutput.empty())
@@ -1472,6 +1478,15 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
     ctx.report_appendix += render_journal_actions(actions)
     today_lessons = reflection.data.get("lessons") or []
     observations = reflection.data.get("position_observations") or []
+    saved_reflections = JobReflection(ctx.config.memory_dir).resolved_on(
+        BUILTIN_JOB_IDS, ctx.date, ctx.config.scheduler.timezone,
+    )
+    if saved_reflections:
+        today_lessons = [r.lesson for r in saved_reflections]
+        observations = [
+            {"job_id": r.job_id, "run_date": r.run_date, **position}
+            for r in saved_reflections for position in r.actuals.get("positions", [])
+        ]
     reflection_summary = format_reflection_observations(observations)
     ctx.report_evidence.append(("journal_reflection_records", json.dumps({
         "position_observations": observations, "lessons": today_lessons, "historical_context": ctx.reflection_context,
@@ -1481,11 +1496,11 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
         f"## 今日数据\n"
         f"- Agent 对话次数: {audit.data.get('agent_turns', '未核实')}\n"
         f"- 记忆压缩: {memory.message}\n"
-        f"- 反思决议: {reflection.message}\n\n"
+        f"- 本次反思决议: {reflection.message}\n\n"
         f"{_review_execution_section(ctx, days=1)}"
         f"{_reflection_section(ctx)}"
         + (
-            f"## 今日新决议\n{json.dumps(today_lessons, ensure_ascii=False)}\n\n"
+            f"## 当日已保存的决议\n{json.dumps(today_lessons, ensure_ascii=False)}\n\n"
             if today_lessons
             else ""
         )
@@ -1497,17 +1512,20 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
         + "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成。"
         "你的部分只写持仓、历史成交和反思，不写全日活动概览。零成交不能据此判断没有操作、正常观望或检查正常。"
         "区分历史原仓平仓与后续新仓，不用当前持仓改写已保存的反思。账本估值未核实时不要写成当前行情。"
-        "比较历史成交价与新仓成本时，优先并列账本中的原始价格。"
+        "比较历史成交价与新仓成本时，按账本并列原始价格；原仓成本与原仓卖出价分别注明。"
+        "比较平仓与新开仓的日期时，写账本上的两个日期。只有交易日历已核实才可写相隔多少交易日。"
         "逐只引用最新持仓回执的浮盈亏金额。该回执的单只金额与账户合计是不同记录。"
         "反思核验会随日记发布，正文可解读，但无须重列数字。用完整中文说明口径，浮动盈亏率按持仓成本计算，"
         "与基线之差以百分点计。核验日期并非股价涨跌的起止日。只按原记录表述收益周期，缺少依据时写周期未核实。"
         "只把持仓盈亏的变化写为观测，缺少证据时不归因于量价或资金动向。"
-        "首次 analyze_portfolio 只核对账本。有持仓且价格未更新时，可再次调用 analyze_portfolio 核对当前估值。"
-        "金额注明所属账户或合计；运行记录或决策轨迹不足时，保留判断。\n\n"
+        + ("analyze_portfolio 仅提供截至日记日期的账本持仓和成交，历史估值与账户资金未核实。"
+           if historical else
+           "首次 analyze_portfolio 只核对账本。有持仓且价格未更新时，可再次调用 analyze_portfolio 核对当前估值。")
+        + "金额注明所属账户或合计；运行记录或决策轨迹不足时，保留判断。\n\n"
         + JOURNAL_WRITER_FORMAT
     )
     return await run_agent_step(ctx, prompt, "postmarket", step_id=f"agent_daily_journal-{ctx.run_id or uuid4().hex}",
-                                tool_whitelist=_REVIEW_TOOL_WHITELIST)
+                                tool_whitelist=tool_whitelist)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -204,7 +204,7 @@ class DecisionStore:
         symbol: str | None = None,
         side: str | None = None,
         status: str | None = None,
-        limit: int = 20,
+        limit: int | None = 20,
     ) -> list[TradeDecision]:
         """Search decisions with optional filters."""
         results = self._load_all()
@@ -214,7 +214,7 @@ class DecisionStore:
             results = [d for d in results if d.side == side]
         if status:
             results = [d for d in results if d.status == status]
-        return results[-limit:]
+        return results if limit is None else results[-limit:]
 
     def stats(self) -> dict[str, Any]:
         """Compute decision statistics."""

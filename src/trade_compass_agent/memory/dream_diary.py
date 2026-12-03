@@ -65,6 +65,8 @@ PROCEDURE_EXTRACTION_PROMPT = """\
 2. 如果主题、触发条件或工具序列与已有 skill 重叠，先 skill_manage(action="view") 查看全文。
 3. 能增量修正已有 skill 时，必须 skill_manage(action="patch")；patch 比 create 优先。
 4. 只有没有相近 skill，且 evidence_count >= 5 且 confidence >= 0.7，才 skill_manage(action="create")。
+   evidence 填 search_decisions 给出的独立、已经结算的决策 ID；confidence 填你对候选流程的评估。程序会核对账本，重复 ID 只算一次。
+   patch 也需要至少一个与修订有关的已结算决策 ID。没有写入成功回执时，只在回复描述候选流程。
 5. 其他不够成熟的流程，只在回复中描述即可，不需要写入工具。
 """
 
@@ -91,8 +93,54 @@ def run_procedure_extraction(
     job_id = "dreaming-weekly-procedural" if weekly else "dreaming-procedural"
     session = ScheduledAgentSession(
         config, job_id=job_id, memory_actor="dreaming", step_id=run_id or None, run_id=run_id, run_date=run_date,
+        tool_whitelist={"session_search", "search_decisions", "skill_manage", "load_skill"},
     )
     return session.run(prompt, timeout=int(config.llm.agent_timeout))
+
+
+def procedure_write_issue(config: AppConfig, as_of: date, action: str, evidence: object, confidence: object) -> str:
+    """Check published trade evidence for a Dreaming skill proposal."""
+    from collections import Counter
+    from zoneinfo import ZoneInfo
+
+    from trade_compass_agent.memory.decision_store import DecisionStore
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+
+    if action in {"list", "view", "versions"}:
+        return ""
+    if action not in {"create", "patch"}:
+        return "做梦流程只可创建或增量修订技能。"
+    minimum = 5 if action == "create" else 1
+    if action == "create" and (type(confidence) not in (int, float) or not 0.7 <= confidence <= 1):
+        return "创建技能需要提供 0.7 至 1 之间的置信度评估。"
+    if not isinstance(evidence, list) or any(not isinstance(ref, str) or not ref.strip() for ref in evidence):
+        return "请提供已结算交易的决策 ID。"
+    refs = set(evidence)
+    if len(refs) < minimum:
+        return f"需要至少 {minimum} 个不同的已结算交易决策 ID。"
+    portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl", costs=config.trading_costs)
+    zone = ZoneInfo(config.scheduler.timezone)
+    portfolio.trades = [trade for trade in portfolio.trades
+                        if (trade.timestamp.astimezone(zone) if trade.timestamp.tzinfo else trade.timestamp).date() <= as_of]
+    quantities = Counter()
+    for row in portfolio.realized_trades():
+        if row.entry_trade_id and row.exit_trade_id and row.entry_trade_id != row.exit_trade_id:
+            quantities[row.entry_trade_id] += row.quantity
+    decisions = {row.id: row for row in DecisionStore(config.data_dir).search(side="buy", limit=None)}
+    entries = {trade.trade_id: trade for trade in portfolio.trades if trade.side == "buy" and trade.trade_id}
+    eligible_entries = set()
+    for ref in refs:
+        decision = decisions.get(ref)
+        entry = entries.get(decision.entry_trade_id) if decision else None
+        if (entry is None or (entry.decision_id and entry.decision_id != ref)
+                or (entry.symbol, entry.account.value, entry.quantity, entry.price)
+                != (decision.symbol, decision.account, decision.quantity, decision.price)
+                or quantities[entry.trade_id] != entry.quantity):
+            return "决策证据须对应截至本次做梦日期的完整账本结算。"
+        eligible_entries.add(entry.trade_id)
+    if len(eligible_entries) != len(refs):
+        return "同一笔入场成交不能重复计算为独立决策证据。"
+    return ""
 
 
 # ------------------------------------------------------------------
@@ -218,7 +266,10 @@ def run_dream_diary(
     template = WEEKLY_DIARY_PROMPT if weekly else DREAM_DIARY_PROMPT
     prompt = template.format(dreaming_summary=dreaming_summary[:4000])
     job_id = "dreaming-weekly-diary" if weekly else "dreaming-diary"
-    session = ScheduledAgentSession(config, job_id=job_id, step_id=run_id or None, run_id=run_id, run_date=run_date)
+    session = ScheduledAgentSession(
+        config, job_id=job_id, step_id=run_id or None, run_id=run_id, run_date=run_date,
+        tool_whitelist={"session_search", "search_memory"},
+    )
     return session.run(prompt, timeout=int(config.llm.agent_timeout))
 
 

@@ -248,6 +248,7 @@ def resolve_all_job_reflections(
             resolve_fn=resolve_fn,
             mem_store=mem_store,
             config=config,
+            as_of=as_of,
         )
         if resolved:
             results[job_id] = resolved

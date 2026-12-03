@@ -331,6 +331,8 @@ SKILL_MANAGE_SCHEMA["parameters"]["properties"].update({
     "expected_version": {"type": "string", "description": "view 返回的基准版本；修改时必填"},
     "reason": {"type": "string", "description": "源任务中可定位的缺陷或新证据；不以扩写次数代表改进"},
     "evidence": {"type": "array", "items": {"type": "string"}},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1,
+                   "description": "做梦提炼创建流程技能时，对候选流程的置信度评估"},
     "reference": {"type": "string", "description": "参考文档名，不带路径或 .md"},
     "version": {"type": "string", "description": "restore_version 指定 versions 返回的历史版本"},
 })

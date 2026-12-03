@@ -50,6 +50,9 @@ flowchart LR
 
 ## Extension boundaries
 
+The [responsibility contract](engineering-contracts.md#agent-runtime-and-deterministic-tools)
+defines how the Agent, orchestration and deterministic tools share work.
+
 - Add reusable workflow guidance as a Skill.
 - Add deterministic data access or calculation as a runtime tool.
 - Add a focused reasoning role as a specialist asset.

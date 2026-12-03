@@ -167,6 +167,8 @@ class ScheduledAgentSession:
                     skill_actor=self._skill_actor,
                 )
                 agent.report_date = self.run_date.isoformat()
+                if self.job_id in {"dreaming-procedural", "dreaming-weekly-procedural"}:
+                    agent._tools.dreaming_procedure_date = self.run_date
                 agent.verify_report_grounding = self._verify_report_grounding
                 agent.capture_task_report_completion = self.job_id.startswith("prompt-")
                 agent.plan_scheduled_report_reads = agent.capture_task_report_completion

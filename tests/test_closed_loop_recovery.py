@@ -1077,7 +1077,7 @@ def test_postmarket_keeps_deferred_quote_and_original_closure(tmp_path, monkeypa
     journal_input = replace(ctx, upstream={"reflection": waiting})
     prompt = asyncio.run(builtin_operations.agent_daily_journal(journal_input)).data["prompt"]
     assert "待处理 1 条" in prompt and "1 条等待有效行情" in prompt
-    assert "今日新决议" not in prompt
+    assert "当日已保存的决议" not in prompt
 
     if reopen_when == "between-runs":
         trade("000001", "new-a", 20, 3)
@@ -1089,6 +1089,14 @@ def test_postmarket_keeps_deferred_quote_and_original_closure(tmp_path, monkeypa
     assert old_a["symbol"] == "000001" and old_a["status"] == "closed"
     assert old_a["observed_on"] == "2026-11-23" and "actual_pnl_pct" not in old_a
     assert updated_b["symbol"] == "000002" and updated_b["observed_on"] == "2026-11-24"
+
+    rerun = StepContext(config=config, date=date(2026, 11, 24), run_id="journal-rerun")
+    rerun.upstream["reflection"] = asyncio.run(builtin_operations.resolve_reflections(rerun))
+    assert rerun.upstream["reflection"].data["resolved_count"] == 0
+    prompt = asyncio.run(builtin_operations.agent_daily_journal(rerun)).data["prompt"]
+    assert "当日已保存的决议" in prompt and "2026-11-23 核验时原仓已平仓" in prompt
+    assert "2026-11-24 核验时相对持仓成本的浮动盈亏率" in prompt
+    assert len((config.memory_dir / "reflections/close/resolved.jsonl").read_text().splitlines()) == 1
 
 
 @pytest.mark.parametrize("price_recovers", [False, True])

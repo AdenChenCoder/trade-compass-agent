@@ -5,6 +5,32 @@ define business meaning and lifecycle boundaries; they do not certify that a
 development feature has shipped. Concrete accepted and rejected examples belong
 in the linked regression tests, not in expanding prose exception lists.
 
+## Agent, runtime, and deterministic tools
+
+| Owner | Responsibilities |
+| --- | --- |
+| Agent and specialists | Interpret the task and ambiguous evidence, select useful reads, identify claims in prose, explain uncertainty, and propose analysis, lessons or Skills with their sources. |
+| Agent Loop and workflows | Enforce tool permissions and parent budgets, dispatch calls, record completed and uncertain outcomes, order steps, reopen owned checkpoints, and publish the appropriate completion state. |
+| Deterministic domain tools | Read authoritative records at the requested cutoff, resolve identity and units, compute and verify factual claims, enforce fixed eligibility and write rules, and return durable receipts. |
+
+Numeric operands, calendar intervals, position identity, the existence of a fill
+and the adoption of a Skill must be established at their owning boundary.
+Natural-language extraction can identify what a statement claims. The
+application validates typed claims against authoritative records and retains
+unknown, ambiguous, partial and rejected states. A mathematically valid
+calculation still needs source-bound operands. A sell and a later buy establish
+order in time and require position evidence to establish closure and reentry.
+
+The Agent can explain whether evidence supports a strategy or reusable lesson.
+Program thresholds govern only the explicit criteria for facts, permissions
+and writes. Model judgments such as semantic overlap and usefulness remain
+judgments, with their scope and supporting evidence preserved.
+
+A stop prevents subsequent operations. Completed tool receipts remain part of
+the session, including completed operations in a partial batch. A continuation
+reopens persisted evidence by the report's ownership and effective date, so a
+successful upstream step can be recovered without repeating its writes.
+
 ## Report and market evidence
 
 Ordinary task answers are delivered as written by the agent. They do not pass
@@ -719,6 +745,14 @@ Regression entry points:
   evidence day needs matching observations. Count days and select archives in the
   scheduler timezone while preserving raw UTC timestamps, observation IDs and
   legacy naive calendar dates.
+- Dreaming proposes procedures and assesses their fit, limitations and overlap
+  with existing Skills. The scheduled procedural write tool verifies independent
+  decisions against dated FIFO settlements. A new Skill requires at least five
+  distinct fully settled entry fills and a proposed confidence of at least 0.7.
+  An incremental patch needs at least one settled example and the existing
+  version check. A numeric confidence threshold governs adoption of a proposal;
+  it does not establish effectiveness or win rate. The dream diary reads and
+  summarizes evidence, and its workflow saves the diary after the Agent returns.
 - Count accepted writes separately from archived or rejected reviews. A completed
   review is not adoption. Commit against store-owned snapshot versions atomically;
   model judgments identify exact entries, and any returned version must match.

@@ -34,17 +34,21 @@ from trade_compass_agent.portfolio.trading_policy import (
 from trade_compass_agent.runtime.market_stack import MarketStack
 
 logger = logging.getLogger(__name__)
-_journal_ledger_day: ContextVar[date | None] = ContextVar("journal_ledger_day", default=None)
+_journal_read: ContextVar[tuple[date, bool] | None] = ContextVar("journal_read", default=None)
+
+
+def is_historical_journal(day: date, timezone: str) -> bool:
+    return day < datetime.now(ZoneInfo(timezone)).date()
 
 
 @contextmanager
-def journal_ledger_read(day: date):
-    """Scope journal portfolio receipts to local sources."""
-    token = _journal_ledger_day.set(day)
+def journal_ledger_read(day: date, *, ledger_only: bool = True):
+    """Carry the reporting cutoff through every portfolio read in the journal turn."""
+    token = _journal_read.set((day, ledger_only))
     try:
         yield
     finally:
-        _journal_ledger_day.reset(token)
+        _journal_read.reset(token)
 
 _EXECUTION_PRICE_SOURCES = {
     "market_quote",
@@ -190,14 +194,21 @@ def _fetch_exit_review_market_context(symbols: list[str]) -> dict[str, Any]:
 
 def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date | None = None) -> str:
     """Return comprehensive portfolio analysis: positions, P&L, and stats."""
-    journal_day = _journal_ledger_day.get()
+    read_scope = _journal_read.get()
+    journal_day, ledger_only = read_scope if read_scope else (None, False)
+    timezone = stack.config.scheduler.timezone
+    historical = journal_day is not None and is_historical_journal(journal_day, timezone)
+    local_only = ledger_only or historical
     ledger_path = stack.config.data_dir / "paper_trades.jsonl"
-    if journal_day is not None and not ledger_path.is_file():
+    if local_only and not ledger_path.is_file():
         return json.dumps({"error": "本地成交账本不可用，无法核实当日成交", "ledger_available": False},
                           ensure_ascii=False)
     portfolio = _get_portfolio(stack)
+    if journal_day is not None:
+        zone = ZoneInfo(timezone)
+        portfolio.trades = [trade for trade in portfolio.trades if _trade_day(trade, zone) <= journal_day]
     try:
-        positions = (portfolio.positions() if planning_reference_date or journal_day is not None else
+        positions = (portfolio.positions() if planning_reference_date or local_only else
                      portfolio.positions_with_market_prices(provider=stack.provider))
         if positions and not isinstance(positions[0].market_value, (int, float)):
             raise TypeError("non-numeric position data")
@@ -205,6 +216,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         positions = portfolio.positions()
     summaries = portfolio.account_summaries(positions)
     realized = portfolio.realized_trades()
+    journal_facts = {"reentry_records": _journal_reentries(portfolio, realized, ZoneInfo(timezone))} if read_scope else {}
     references = {}
     if planning_reference_date:
         from trade_compass_agent.portfolio.planning import planning_close_references
@@ -218,7 +230,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         is_min_lot = p.quantity <= rules.min_lot
         rebalance = suggest_rebalance_for_pnl(p.quantity, rules.min_lot, pnl_pct)
         exit_review = pnl_exit_review_candidate(pnl_pct)
-        if exit_review and not planning_reference_date and journal_day is None:
+        if exit_review and not planning_reference_date and not local_only:
             review_symbols.append(p.symbol)
         entry = {
             "symbol": p.symbol,
@@ -242,9 +254,9 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
             entry["price_warning"] = "盘前参考价见 planning_reference（含日期）；last_price 和盈亏字段不代表实时估值，交易前须重新核验报价"
         if is_min_lot:
             entry["lot_note"] = f"持仓{p.quantity}股=最小手数，无法部分减仓，只能全部卖出或继续持有"
-        if rebalance and not planning_reference_date and journal_day is None:
+        if rebalance and not planning_reference_date and not local_only:
             entry["rebalance_hint"] = rebalance
-        if exit_review and not planning_reference_date and journal_day is None:
+        if exit_review and not planning_reference_date and not local_only:
             entry["exit_review"] = exit_review
             entry["exit_review_suggested"] = True
         position_data.append(entry)
@@ -298,6 +310,21 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         }
         for r in realized[-10:]
     ]
+
+    if historical:
+        return json.dumps({
+            **_journal_ledger_facts(portfolio, journal_day, timezone),
+            **journal_facts,
+            "positions": [{key: row[key] for key in (
+                "symbol", "name", "account", "quantity", "avg_cost", "price_is_fresh",
+            )} for row in position_data],
+            "recent_trades": portfolio.trade_history(limit=20),
+            "recent_closed_trades": recent_closed,
+            "total_trade_count": len(portfolio.trades),
+            "trade_history_truncated": len(portfolio.trades) > 20,
+            "total_positions": len(positions),
+            "valuation_scope": "历史账本截至日记日期，历史行情估值和账户资金未核实",
+        }, ensure_ascii=False)
 
     total_value = sum(p.market_value for p in positions)
     accounts = AccountStore(stack.config.data_dir / "accounts.json").list()
@@ -363,7 +390,8 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
 
     return json.dumps(
         {
-            **_journal_ledger_facts(portfolio, journal_day, stack.config.scheduler.timezone),
+            **_journal_ledger_facts(portfolio, journal_day if ledger_only else None, timezone),
+            **journal_facts,
             "positions": position_data,
             "account_summaries": summary_data,
             "recent_closed_trades": recent_closed,
@@ -385,13 +413,54 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
     )
 
 
+def _trade_day(trade: PaperTrade, zone: ZoneInfo) -> date:
+    stamp = trade.timestamp
+    return (stamp.astimezone(zone) if stamp.tzinfo else stamp).date()
+
+
+def _journal_reentries(portfolio: JsonPaperPortfolio, realized: list, zone: ZoneInfo) -> list[dict]:
+    """Project full-close/reopen pairs from fills in the same symbol and account."""
+    quantities = {}
+    exits = {}
+    result = []
+    settled = {}
+    for row in realized:
+        if row.exit_trade_id:
+            settled.setdefault(row.exit_trade_id, []).append(row)
+
+    def instant(trade):
+        return trade.timestamp if trade.timestamp.tzinfo else trade.timestamp.replace(tzinfo=zone)
+
+    for trade in sorted(portfolio.trades, key=instant):
+        key = (trade.symbol, trade.account)
+        before = quantities.get(key, 0)
+        if trade.side == "sell":
+            quantities[key] = max(0, before - trade.quantity)
+            if trade.quantity == before and trade.trade_id:
+                exits[key] = trade
+        elif trade.side == "buy":
+            quantities[key] = before + trade.quantity
+            if before != 0 or (exit_trade := exits.pop(key, None)) is None or not trade.trade_id:
+                continue
+            lots = settled.get(exit_trade.trade_id, [])
+            cost = (round(sum(lot.entry_price * lot.quantity for lot in lots) / exit_trade.quantity, 3)
+                    if sum(lot.quantity for lot in lots) == exit_trade.quantity else None)
+            result.append({
+                "symbol": trade.symbol, "account": trade.account.value,
+                "sold_on": _trade_day(exit_trade, zone).isoformat(), "bought_on": _trade_day(trade, zone).isoformat(),
+                "exit_trade_id": exit_trade.trade_id, "entry_trade_id": trade.trade_id,
+                "exit_price": exit_trade.price, "entry_price": trade.price, "prior_cost": cost,
+            })
+    return result[-20:]
+
+
 def _journal_ledger_facts(portfolio: JsonPaperPortfolio, day: date | None, timezone: str) -> dict:
     if day is None:
         return {}
     zone = ZoneInfo(timezone)
     trades = [
         trade for trade in portfolio.trades
-        if (trade.timestamp.astimezone(zone) if trade.timestamp.tzinfo else trade.timestamp).date() == day
+        if _trade_day(trade, zone) == day
     ]
     return {
         "ledger_available": True,

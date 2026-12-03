@@ -1060,6 +1060,7 @@ class ToolRegistry:
         self._consecutive_failures: dict[str, int] = {}
         self._memory_actor: str = memory_actor
         self._skill_actor: str = skill_actor
+        self.dreaming_procedure_date = None
         self._trade_user_message = ""
         self._completed_user_orders: list[dict] = []
         self._trade_authorization: dict | None = None
@@ -1313,6 +1314,15 @@ class ToolRegistry:
             )
         if name == "skill_manage" and self._skill_store:
             from trade_compass_agent.runtime.tools.self_improve import tool_skill_manage
+            if self.dreaming_procedure_date is not None:
+                from trade_compass_agent.memory.dream_diary import procedure_write_issue
+                issue = procedure_write_issue(
+                    self.stack.config, self.dreaming_procedure_date, str(args.get("action", "")),
+                    args.get("evidence"), args.get("confidence"),
+                )
+                if issue:
+                    return json.dumps({"ok": False, "code": "procedure_evidence_unverified", "error": issue},
+                                      ensure_ascii=False)
             return tool_skill_manage(
                 self._skill_store,
                 action=str(args.get("action", "")),

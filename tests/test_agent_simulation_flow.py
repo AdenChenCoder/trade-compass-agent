@@ -132,3 +132,68 @@ def test_declared_sample_quote_cannot_become_an_autonomous_fill(tmp_path, monkey
         "quantity": 100, "account": "etf_rotation", "reason": "显式样例拒绝案例"}))
     assert result.get("code") == "sample_quote"
     assert not JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades
+
+
+def test_cancel_after_fill_keeps_receipt_and_stops_next_order(tmp_path, monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    monkeypatch.setattr("trade_compass_agent.ops.trading_calendar.is_trading_day", lambda _: True)
+    now = datetime(2026, 10, 30, 10, 5)
+    monkeypatch.setattr(portfolio_tools, "_market_now", lambda: now)
+    bar = Bar(symbol="511880", timestamp=now, open=100, high=100, low=100, close=100, volume=1000,
+              source="fixture")
+    stack = replace(MarketStack.from_config(config), provider=SimpleNamespace(
+        name="acceptance_fixture", get_bars=lambda *a, **kw: [bar],
+    ))
+    instruction = "用模拟账户 ETF 轮动按当前市场价买入 511880，每笔 100 股，提交两笔。"
+    monkeypatch.setattr("trade_compass_agent.runtime.trade_authorization.create_chat_client", lambda _: SimpleNamespace(
+        complete=lambda *a, **kw: ChatCompletion(content=json.dumps({
+            "authorized": True, "instruction": instruction, "reason": "明确的模拟委托",
+        }, ensure_ascii=False)),
+    ))
+    AccountStore(config.data_dir / "accounts.json").update("etf_rotation", capital=30000)
+    stopped = Event()
+    executed = []
+    original = ToolRegistry.execute
+
+    def cancel_after_execution(registry, name, arguments):
+        result = original(registry, name, arguments)
+        if name == "place_paper_trade":
+            assert json.loads(result).get("status") == "executed", result
+            executed.append(json.loads(result)["trade_id"])
+            stopped.set()
+        return result
+
+    args = {"symbol": "511880", "side": "buy", "quantity": 100, "user_instruction": instruction,
+            "account": "etf_rotation", "record_decision": False, "reason": "回执中断测试"}
+    monkeypatch.setattr(ToolRegistry, "execute", cancel_after_execution)
+    monkeypatch.setattr(loop_module, "create_chat_client", lambda _: SimpleNamespace(
+        stream_complete=lambda *a, **kw: ChatCompletion(content=None, tool_calls=[
+            ToolCall("first", "place_paper_trade", json.dumps(args)),
+            ToolCall("second", "place_paper_trade", json.dumps(args)),
+        ]),
+    ))
+    agent = loop_module.AgentLoop(config=config, stack=stack,
+                                  session_store=SessionStore(config.data_dir / "agent_sessions"))
+    result = agent.run_turn(instruction, session_id="cancel-after-fill", is_cancelled=stopped.is_set)
+    history = SessionStore(config.data_dir / "agent_sessions").load(result.session_id)
+    (receipt,) = [(m.tool_call_id, json.loads(m.content)) for m in history.messages if m.role == "tool"]
+    (trade,) = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades
+    assert result.interrupted
+    assert executed == [trade.trade_id]
+    assert receipt[0] == "first" and receipt[1]["trade_id"] == trade.trade_id
+
+    def inspect_history(messages, **kwargs):
+        sources = {m.tool_call_id: m.content for m in messages if m.role == "tool"}
+        assert json.loads(sources["first"])["trade_id"] == trade.trade_id
+        assert "调用未完成" in sources["second"]
+        return ChatCompletion(content="已核对一笔成交，另一笔执行中断。")
+
+    monkeypatch.setattr(loop_module, "create_chat_client", lambda _: SimpleNamespace(stream_complete=inspect_history))
+    reopened = loop_module.AgentLoop(config=config, stack=stack,
+                                     session_store=SessionStore(config.data_dir / "agent_sessions"))
+    followup = reopened.run_turn("只核对上一轮的回执。", session_id=result.session_id)
+    assert "一笔成交" in followup.summary
+    assert len(JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades) == 1

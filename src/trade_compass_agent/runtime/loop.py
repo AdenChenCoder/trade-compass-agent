@@ -167,6 +167,7 @@ def _execute_tool_calls(
     prior_tool_results=(),
     reference_date=None,
     memory_report=None,
+    on_result: Callable[[ToolCall, str], None] | None = None,
 ) -> dict[str, str]:
     """Execute tool calls with selective parallelism.
 
@@ -178,6 +179,11 @@ def _execute_tool_calls(
     from contextvars import copy_context
 
     results: dict[str, str] = {}
+
+    def accept_result(call, result):
+        results[call.id] = result
+        if on_result is not None:
+            on_result(call, result)
 
     parallel = [(i, tc) for i, tc in enumerate(tool_calls) if tc.name in PARALLEL_SAFE_TOOLS]
     sequential = [(i, tc) for i, tc in enumerate(tool_calls) if tc.name not in PARALLEL_SAFE_TOOLS]
@@ -193,24 +199,23 @@ def _execute_tool_calls(
             args = json.loads(tc.arguments) if isinstance(tc.arguments, str) else tc.arguments or {}
             result = json.dumps({"error": str(exc), "timed_out": True,
                 **{k: args[k] for k in ("symbol", "query", "timeframe") if k in args}}, ensure_ascii=False)
-        return tc.id, result
+        return result
 
     if len(parallel) > 1:
         workers = min(_MAX_PARALLEL_WORKERS, len(parallel))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tool_par") as pool:
             futures = {pool.submit(copy_context().run, _run_parallel, tc): tc for _, tc in parallel}
             for future in as_completed(futures):
+                if not future.cancelled():
+                    accept_result(futures[future], future.result())
                 if is_cancelled and is_cancelled():
-                    pool.shutdown(wait=False, cancel_futures=True)
-                    break
-                tc_id, result = future.result()
-                results[tc_id] = result
+                    for pending in futures:
+                        pending.cancel()
     else:
         for _, tc in parallel:
             if is_cancelled and is_cancelled():
                 break
-            tc_id, result = _run_parallel(tc)
-            results[tc_id] = result
+            accept_result(tc, _run_parallel(tc))
 
     for _, tc in sequential:
         if is_cancelled and is_cancelled():
@@ -232,9 +237,9 @@ def _execute_tool_calls(
                     publication = memory_report(arguments["content"], evidence)
                 memory_verification = publication.verification
                 if memory_verification["status"] != "complete":
-                    results[tc.id] = json.dumps({"error": "记忆尚未通过核验，未保存", "fact_check_failed": True,
+                    accept_result(tc, json.dumps({"error": "记忆尚未通过核验，未保存", "fact_check_failed": True,
                         "scope": arguments.get("scope", ""), "verification": memory_verification,
-                        "issues": [row["message"] for row in memory_verification["findings"]]}, ensure_ascii=False)
+                        "issues": [row["message"] for row in memory_verification["findings"]]}, ensure_ascii=False))
                     continue
                 execution_arguments = json.dumps({**arguments, "content": publication.text}, ensure_ascii=False)
         elif tc.name == "write_memory":
@@ -247,26 +252,27 @@ def _execute_tool_calls(
             except (ValueError, TypeError):
                 issues = []  # Normal tool argument validation owns malformed arguments.
             if issues:
-                results[tc.id] = json.dumps({"error": "记忆内容与本轮事实不一致，未保存；请修正后再提交",
-                    "scope": arguments.get("scope", ""), "fact_check_failed": True, "issues": issues}, ensure_ascii=False)
+                accept_result(tc, json.dumps({"error": "记忆内容与本轮事实不一致，未保存；请修正后再提交",
+                    "scope": arguments.get("scope", ""), "fact_check_failed": True, "issues": issues}, ensure_ascii=False))
                 continue
         if tc.name in {"batch_get_bars", "batch_get_fundamentals", "batch_search_news"}:
             try:
-                results[tc.id] = run_with_timeout(
+                result = run_with_timeout(
                     lambda tc=tc: tools.execute(tc.name, tc.arguments),
                     _BATCH_TOOL_TIMEOUT_SECONDS, f"tool:{tc.name}",
                 )
             except TimeoutError as exc:
-                results[tc.id] = json.dumps({"error": str(exc), "timed_out": True}, ensure_ascii=False)
+                result = json.dumps({"error": str(exc), "timed_out": True}, ensure_ascii=False)
         else:
-            results[tc.id] = tools.execute(tc.name, execution_arguments)
+            result = tools.execute(tc.name, execution_arguments)
             if memory_verification:
                 try:
-                    receipt = json.loads(results[tc.id])
+                    receipt = json.loads(result)
                     if isinstance(receipt, dict):
-                        results[tc.id] = json.dumps({**receipt, "verification": memory_verification}, ensure_ascii=False)
+                        result = json.dumps({**receipt, "verification": memory_verification}, ensure_ascii=False)
                 except (ValueError, TypeError):
                     pass
+        accept_result(tc, result)
 
     for tc in tool_calls:
         if tc.id not in results:
@@ -846,15 +852,17 @@ class AgentLoop:
         validate_durable_memory._accepts_scope = True  # type: ignore[attr-defined]
         memory_report = validate_durable_memory if self.memory_actor == "scheduler" else None
 
-        def execute_turn_tools(calls, *, ledger_only=False):
+        def execute_turn_tools(calls, *, ledger_only=False, on_result=None):
             ledger_scope = nullcontext()
-            if ledger_only:
+            if self.prefetch_journal_portfolio:
                 from trade_compass_agent.runtime.tools.portfolio import journal_ledger_read
 
                 as_of = date.fromisoformat(self.report_date) if self.report_date else date.today()
-                ledger_scope = journal_ledger_read(as_of)
+                ledger_scope = journal_ledger_read(as_of, ledger_only=ledger_only)
             with ledger_scope:
-                return _execute_tool_calls(calls, self._tools, is_cancelled, tool_calls_log, self.report_date, memory_report)
+                return _execute_tool_calls(
+                    calls, self._tools, is_cancelled, tuple(tool_calls_log), self.report_date, memory_report, on_result,
+                )
 
         def accept_tool_calls(completion, *, ledger_only=False):
             calls = completion.tool_calls
@@ -871,24 +879,26 @@ class AgentLoop:
                 role="assistant", content=completion.content or "", timestamp=datetime.now(),
                 tool_calls=assistant_tool_calls, reasoning_content=reasoning,
             ))
-            results_by_id = execute_turn_tools(calls, ledger_only=ledger_only)
-            _check_cancelled()
             tool_batch_timed_out = False
-            for tc in calls:
-                result = results_by_id[tc.id]
+
+            def save_result(tc, result):
+                nonlocal tool_batch_timed_out
+                self.session_store.append(session, SessionMessageRecord(
+                    role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name,
+                ))
+                tool_calls_log.append((tc.name, result))
+                messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
                 try:
                     tool_batch_timed_out |= bool(json.loads(result).get("timed_out"))
                 except (AttributeError, TypeError, ValueError):
                     pass
-                tool_calls_log.append((tc.name, result))
                 started = time.monotonic()
                 self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
                 self._emit("tool_end", build_tool_end_payload(tc.name, started, result))
-                messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
-                self.session_store.append(session, SessionMessageRecord(
-                    role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name,
-                ))
                 record_tool_effects(tc.name, tc.arguments, result)
+
+            execute_turn_tools(calls, ledger_only=ledger_only, on_result=save_result)
+            _check_cancelled()
             return tool_batch_timed_out
 
         def prefetch_report():

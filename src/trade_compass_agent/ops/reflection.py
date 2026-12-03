@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from trade_compass_agent.concurrency import atomic_write, file_transaction
 
@@ -53,6 +54,7 @@ class ResolvedReflection:
     actuals: dict[str, Any] = field(default_factory=dict)
     lesson: str = ""
     resolved_at: str = ""
+    resolved_for: str = ""
 
 
 class JobReflection:
@@ -101,6 +103,7 @@ class JobReflection:
         *,
         mem_store: "MemoryStore | None" = None,
         config: "AppConfig | None" = None,
+        as_of: date | None = None,
     ) -> list[ResolvedReflection]:
         """Resolve all pending reflections for a job.
 
@@ -113,9 +116,43 @@ class JobReflection:
                 stack.enter_context(file_transaction(pending_path.with_suffix(".resolve.lock"), blocking=False))
             except BlockingIOError:
                 return []  # The other resolver owns this job's pending rows.
-            return self._resolve_pending(pending_path, job_id, resolve_fn, mem_store, config)
+            return self._resolve_pending(pending_path, job_id, resolve_fn, mem_store, config, as_of)
 
-    def _resolve_pending(self, pending_path, job_id, resolve_fn, mem_store, config) -> list[ResolvedReflection]:
+    def _resolved_records(self, job_id: str) -> list[ResolvedReflection]:
+        path = self.base_dir / job_id / "resolved.jsonl"
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return []
+        fields = ResolvedReflection.__dataclass_fields__
+        records = []
+        for line in raw.splitlines():
+            try:
+                entry = json.loads(line)
+                if isinstance(entry, dict):
+                    records.append(ResolvedReflection(**{key: value for key, value in entry.items() if key in fields}))
+            except (ValueError, TypeError):
+                logger.warning("Ignoring incomplete resolved reflection for %s", job_id)
+        return records
+
+    def resolved_on(self, job_ids: tuple[str, ...], day: date, timezone: str) -> list[ResolvedReflection]:
+        """Read durable results belonging to a report day, including earlier attempts."""
+        zone = ZoneInfo(timezone)
+        records = {}
+        for job_id in job_ids:
+            for row in self._resolved_records(job_id):
+                effective = row.resolved_for
+                if not effective:
+                    try:
+                        stamp = datetime.fromisoformat(row.resolved_at)
+                    except (TypeError, ValueError):
+                        continue
+                    effective = (stamp.astimezone(zone) if stamp.tzinfo else stamp).date().isoformat()
+                if effective == day.isoformat():
+                    records.setdefault((row.job_id, row.run_id), row)
+        return list(records.values())
+
+    def _resolve_pending(self, pending_path, job_id, resolve_fn, mem_store, config, as_of) -> list[ResolvedReflection]:
         with file_transaction(pending_path.with_suffix(".lock")):
             lines = pending_path.read_text(encoding="utf-8").splitlines() if pending_path.exists() else []
         if not lines:
@@ -123,6 +160,7 @@ class JobReflection:
 
         resolved_list: list[ResolvedReflection] = []
         remaining: list[str] = []
+        committed = {record.run_id for record in self._resolved_records(job_id)}
 
         _pending_fields = {f.name for f in PendingReflection.__dataclass_fields__.values()}
         for line in lines:
@@ -131,6 +169,8 @@ class JobReflection:
             raw = json.loads(line)
             filtered = {k: v for k, v in raw.items() if k in _pending_fields}
             pending = PendingReflection(**filtered)
+            if pending.run_id in committed:
+                continue
 
             if resolve_fn:
                 result = resolve_fn(pending)
@@ -181,6 +221,7 @@ class JobReflection:
                 actuals=feedback_actuals,
                 lesson=lesson,
                 resolved_at=datetime.now().isoformat(),
+                resolved_for=as_of.isoformat() if as_of else "",
             )
             if mem_store is not None and config is not None:
                 from trade_compass_agent.ops.outcome_feedback import apply_outcome_feedback
