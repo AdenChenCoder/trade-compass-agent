@@ -30,6 +30,17 @@ def test_scheduled_prompt_requires_comparable_rank_evidence() -> None:
     assert "历史对话只能作线索" in prompt
 
 
+def test_scheduled_prompt_cites_evidence_within_the_requested_report_scope() -> None:
+    from trade_compass_agent.ops.agent_session import wrap_scheduler_prompt
+
+    task = "查询候选池，报告只交付 002415 与明确指定的对照标的。"
+    prompt = wrap_scheduler_prompt(task)
+    assert "批量取数的其他代码、代码区间和入参保留在工具记录中" in prompt
+    assert "正文的依据和注释只写任务要求交付的对象" in prompt
+    assert "用户要求的对照对象一并报告" in prompt
+    assert prompt.endswith(task)
+
+
 def test_session_store_creates_directory(tmp_path: Path) -> None:
     sessions_dir = tmp_path / "data" / "agent_sessions"
     assert not sessions_dir.exists()
