@@ -104,6 +104,20 @@ def test_chinese_terms_find_new_archive_beside_old_index_hits(tmp_path):
         assert hits[0]["path"] == saved["path"]
 
 
+@pytest.mark.parametrize("mode", ["reopen", "rebuild", "fallback"])
+def test_security_code_search_finds_unspaced_learning_after_reopen(tmp_path, monkeypatch, mode):
+    old = json.loads(tool_write_memory(tmp_path, "insights", "002415 收盘价观察，旧记录。"))
+    current = json.loads(tool_write_memory(tmp_path, "insights", "2026-11-11，002415日线收盘价为23元。"))
+    longer = json.loads(tool_write_memory(tmp_path, "insights", "模拟委托编号00024150已保存。"))
+    if mode == "rebuild":
+        reindex_memory_vault(tmp_path)
+    elif mode == "fallback":
+        monkeypatch.setattr(MemorySearchIndex, "search", lambda *args, **kwargs: [])
+    hits = json.loads(tool_search_memory(tmp_path, "002415"))["results"]
+    assert {hit["path"] for hit in hits} == {old["path"], current["path"]}
+    assert longer["path"] not in {hit["path"] for hit in hits}
+
+
 def test_chinese_keyword_retrieval_keeps_explicit_date_constraint(tmp_path):
     old = json.loads(tool_write_memory(tmp_path, "notes", "2026-10-20 研究资料不足时，应标注未知。"))
     current = json.loads(tool_write_memory(tmp_path, "notes", "2026-10-21 研究资料不足时，应标注未知。"))

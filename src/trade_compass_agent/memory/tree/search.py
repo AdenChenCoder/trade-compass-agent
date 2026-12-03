@@ -15,6 +15,12 @@ _CJK_RANGE = re.compile(
 _PUNCT_ONLY = re.compile(r"^[\s\W]+$")
 
 
+def _security_code_pattern(query: str) -> re.Pattern[str] | None:
+    if re.fullmatch(r"[0-9]{6}", query):
+        return re.compile(rf"(?<![0-9]){query}(?![0-9])")
+    return None
+
+
 def _sanitize_fts5_query(raw: str) -> str:
     """Convert a raw user query into a safe FTS5 query.
 
@@ -114,6 +120,16 @@ class MemorySearchIndex:
             return []
         try:
             with self._connect() as conn:
+                if code := _security_code_pattern(q):
+                    # unicode61 treats a code next to Chinese text as part of
+                    # the same token. Check digit boundaries on the original text.
+                    conn.create_function("contains_security_code", 1, lambda value: bool(code.search(value or "")),
+                                         deterministic=True)
+                    rows = conn.execute(
+                        "SELECT scope, content, path FROM chunks_fts WHERE instr(content, ?) > 0 "
+                        "AND contains_security_code(content) ORDER BY rowid DESC LIMIT ?", (q, limit),
+                    ).fetchall()
+                    return [MemorySearchHit(row["scope"], row["content"], row["path"], 0.0) for row in rows]
                 # The default tokenizer does not split Chinese into bigrams.
                 # Keep an exact phrase ahead of unrelated broad OR matches.
                 exact = conn.execute(
@@ -237,11 +253,12 @@ def _fallback_scan(memory_dir: Path, query: str, *, limit: int) -> list[MemorySe
     tree_root = memory_dir / "tree"
     if not tree_root.is_dir():
         return []
-    needle = query.lower()
+    needle = query.strip().lower()
+    code = _security_code_pattern(needle)
     results: list[MemorySearchHit] = []
     for path in sorted(tree_root.rglob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True):
         text = path.read_text(encoding="utf-8")
-        if needle not in text.lower():
+        if not (code.search(text) if code else needle in text.lower()):
             continue
         scope = path.parent.name
         # Apply the consumer's explicit size limit after lookup, consistently
