@@ -150,19 +150,29 @@ def _settled_procedure_decisions(config: AppConfig, as_of: date) -> dict[str, st
     for row in portfolio.realized_trades():
         if row.entry_trade_id and row.exit_trade_id and row.entry_trade_id != row.exit_trade_id:
             quantities[row.entry_trade_id] += row.quantity
-    decisions = DecisionStore(config.data_dir).search(side="buy", limit=None)
+    decisions = {row.id: row for row in DecisionStore(config.data_dir).search(limit=None)}
     entries = {trade.trade_id: trade for trade in portfolio.trades if trade.side == "buy" and trade.trade_id}
     linked_counts = Counter(trade.decision_id for trade in entries.values() if trade.decision_id)
+
+    def matches(entry, decision):
+        return (entry.symbol, entry.account.value, entry.side, entry.quantity, entry.price) == (
+            decision.symbol, decision.account, decision.side, decision.quantity, decision.price,
+        )
+
     # Explicit links on the ledger remain usable while the decision projection
     # is missing. The read tool can rebuild that projection when it is opened.
-    confirmed = {entry.decision_id: entry.trade_id for entry in entries.values()
-                 if entry.decision_id and linked_counts[entry.decision_id] == 1
-                 and quantities[entry.trade_id] == entry.quantity}
-    for decision in decisions:
+    confirmed = {}
+    for entry in entries.values():
+        decision_id = entry.decision_id
+        if not decision_id or linked_counts[decision_id] != 1 or quantities[entry.trade_id] != entry.quantity:
+            continue
+        decision = decisions.get(decision_id)
+        if decision is None or (decision.entry_trade_id in (None, entry.trade_id) and matches(entry, decision)):
+            confirmed[decision_id] = entry.trade_id
+    for decision in decisions.values():
         entry = entries.get(decision.entry_trade_id)
         if (entry is not None and not entry.decision_id and decision.id not in linked_counts
-                and (entry.symbol, entry.account.value, entry.quantity, entry.price)
-                == (decision.symbol, decision.account, decision.quantity, decision.price)
+                and matches(entry, decision)
                 and quantities[entry.trade_id] == entry.quantity):
             confirmed[decision.id] = entry.trade_id
     return confirmed

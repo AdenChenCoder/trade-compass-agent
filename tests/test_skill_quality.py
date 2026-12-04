@@ -247,6 +247,15 @@ def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path, monkeypatch, 
                 return "核对完成"
 
         monkeypatch.setattr("trade_compass_agent.ops.agent_session.ScheduledAgentSession", CheckingSession)
+        conflicting_id = refs[0]
+        decisions.store_decision("000002", "buy", 100, 10, "short_stock", decision_id=conflicting_id)
+        rejected = json.loads(registry.execute("skill_manage", {
+            "action": "create", "name": "wrong-identity", "content": _skill("wrong-identity"),
+            "reason": "决策身份冲突", "confidence": 0.7, "evidence": refs[:5],
+        }))
+        assert rejected["code"] == "procedure_evidence_unverified"
+        # Restore the projection before exercising the missing-file recovery path.
+        decisions._file.unlink()
         for _ in range(2):
             assert run_procedure_extraction(config, [], run_date=date(2026, 11, 22)) == "核对完成"
         assert portfolio.path.read_bytes() == original
