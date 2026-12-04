@@ -1079,28 +1079,34 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     )
 
 
-@pytest.mark.parametrize(("phrase", "observed_on", "supported"), [
-    ("核验时原仓已平仓", "2026-11-23", True),
-    ("核验时原仓已平仓", "2026-11-22", False),
-    ("核验时原仓已平仓", None, False),
-    ("已平仓", "2026-11-23", False),
+@pytest.mark.parametrize(("statement", "asserted_on", "observed_on", "supported"), [
+    ("已保存反思显示 000001 在 2026-11-23 核验时原仓已平仓。", "2026-11-23", "2026-11-23", True),
+    ("000001 原仓已于 2026-11-23 核验时确认平仓。", "2026-11-23", "2026-11-23", True),
+    ("000001 2026-11-23 复核时确认原仓已经清仓。", "2026-11-23", "2026-11-23", True),
+    ("000001 原仓已于 2026-11-23 核验时确认平仓。", "2026-11-23", "2026-11-22", False),
+    ("000001 原仓已于 2026-11-23 核验时确认平仓。", "2026-11-23", None, False),
+    ("000001 在 2026-11-23 已平仓。", "2026-11-23", "2026-11-23", False),
+    ("000001 在 2026-11-23 核验时以11元卖出平仓。", "2026-11-23", "2026-11-23", False),
+    ("000001 在 2026-11-21 以11元卖出平仓。", "2026-11-21", "2026-11-23", True),
 ])
-def test_journal_checks_observed_close_and_execution_dates_against_their_own_records(phrase, observed_on, supported):
+@pytest.mark.parametrize("model_extracts", [True, False])
+def test_journal_checks_observed_close_and_execution_dates_against_their_own_records(
+    statement, asserted_on, observed_on, supported, model_extracts,
+):
     from trade_compass_agent.ops.journal_actions import render_journal_body
 
     day = "2026-11-24"
-    statement = f"已保存反思显示 000001 在 2026-11-23 {phrase}。"
     receipt = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0,
                "journal_trade_facts": [{"symbol": "000001", "account": "short_stock", "side": "sell",
-                                        "role": "close", "date": "2026-11-21", "trade_id": "real-close"}]}
+                                        "role": "close", "date": "2026-11-21", "trade_id": "real-close", "price": 11}]}
     observations = ([{"symbol": "000001", "account": "short_stock", "status": "closed", "observed_on": observed_on}]
                     if observed_on else [])
 
     def review(_system, message, _schema):
-        # A model's incorrect interpretation of the date must not override the explicit observation wording.
+        # Explicit observation wording has its own source even when the model extracts it as an execution.
         claims = [{"section": "review", "quote": statement, "symbol": "000001", "action": "close",
-                   "date": "2026-11-23"}]
-        return journal_review_response(payload=json.loads(message), numbers={"trade_facts": claims})
+                   "date": asserted_on}]
+        return journal_review_response(payload=json.loads(message), numbers={"trade_facts": claims if model_extracts else []})
 
     body, findings, _ = render_journal_body(
         f"## 持仓与复盘\n{statement}\n\n## 教训与待核实\n分开核对观察日和成交日。",

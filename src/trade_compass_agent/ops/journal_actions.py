@@ -142,8 +142,11 @@ _TRADE_CLAIM = {
 _TRADE_ACTION = re.compile(r"买入(?!价)|卖出(?!价)|平(?:掉原)?仓|清仓|(?:开|建)(?:新)?仓|成交价")
 _TRADE_DATE = re.compile(r"(?<![0-9])(?:(?P<year>[0-9]{4})[-/.年]\s*)?(?P<month>[0-9]{1,2})"
                          r"(?:[-/.]|\s*月\s*)(?P<day>[0-9]{1,2})(?:\s*日)?(?![0-9.])")
+_OBSERVED_POSITION = r"(?:原仓|持仓|该仓位)?\s*"
 _CLOSED_OBSERVATION = re.compile(
-    r"(?P<date>" + _TRADE_DATE.pattern + r")\s*(?:核验|复核|观察)时\s*(?:原仓|持仓|该仓位)?\s*(?:已经|已)(?:全部)?(?:平仓|清仓)"
+    rf"(?P<date>{_TRADE_DATE.pattern})\s*(?:核验|复核|观察)时\s*{_OBSERVED_POSITION}"
+    # The observation must explicitly describe a completed state or the verification of that state.
+    rf"(?:(?:已经|已)\s*|(?:确认|核实)\s*{_OBSERVED_POSITION}(?:(?:已经|已)\s*)?)(?:全部)?(?:平仓|清仓)"
 )
 _LABELED_TRADE_PRICE = re.compile(
     r"(?P<label>成交|买入|卖出|平仓|清仓)价(?:格)?\s*(?:为|是|[：:=])?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)(?![0-9.])"
