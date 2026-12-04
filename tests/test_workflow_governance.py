@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import threading
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 
@@ -1296,6 +1297,38 @@ def test_workflow_api_visibility(client, monkeypatch):
     assert rows[-1]["workflow_id"] == "idea_generation_cn"
     assert "steps" not in rows[-1]
     assert rows[-1]["ideas"][0]["symbol"] == "600519"
+
+
+@pytest.mark.parametrize(
+    ("schema_text", "expected_checks"),
+    [
+        pytest.param(None, {"output_schema": False}, id="missing"),
+        pytest.param("{", {"output_schema": True, "output_schema_schema": False}, id="broken-json"),
+        pytest.param('{"type":87}', {"output_schema": True, "output_schema_schema": False}, id="invalid-schema"),
+    ],
+)
+def test_workflow_validation_reports_schema_failure(client, monkeypatch, tmp_path, schema_text, expected_checks):
+    from trade_compass_agent.web import api
+
+    schema_path = tmp_path / "output.schema.json"
+    if schema_text is not None:
+        schema_path.write_text(schema_text, encoding="utf-8")
+    manifest = replace(
+        load_workflow_assets()["catalyst_calendar_cn"],
+        path=tmp_path / "workflow.yaml",
+        output_schema=schema_path.name,
+    )
+    monkeypatch.setattr(api, "_workflow_catalog", lambda: {manifest.id: manifest})
+
+    response = client.get(f"/api/workflows/{manifest.id}/validation")
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert {
+        check["name"]: check["ok"]
+        for check in response.json()["checks"]
+        if check["name"].startswith("output_schema")
+    } == expected_checks
 
 
 def test_agent_tool_schemas_use_llm_safe_function_names():
