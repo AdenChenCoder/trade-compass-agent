@@ -16,6 +16,8 @@ def journal_review_response(issue=None, *, payload, numbers=None):
         return json.dumps({"review": [], "lessons": [], "sources": []})
     if "numeric_sections" in payload:
         return json.dumps({"price_multiples": [], "position_pnl": [], "trade_intervals": [], "trade_facts": [], **(numbers or {})})
+    if "overall_activity_sentences" in payload:
+        return json.dumps({section: [True] * len(rows) for section, rows in payload["overall_activity_sentences"].items()})
     response = {section: [[] for sentence in sentences] for section, sentences in payload["sentences"].items()}
     if issue:
         for index, sentence in enumerate(payload["sentences"]["review"]):
@@ -278,7 +280,7 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
         if messages[-1].name is None and messages[0].content.startswith("只核对盘后日记"):
             assert kwargs["tools"] is None
             payload = json.loads(messages[-1].content)
-            if "reflection_source" in payload or "numeric_sections" in payload:
+            if any(key in payload for key in ("reflection_source", "numeric_sections", "overall_activity_sentences")):
                 return ChatCompletion(content=journal_review_response(payload=payload))
             assert payload["date"] == day.isoformat()
             assert "day_trade_count" not in payload and "action_records" not in payload
@@ -916,6 +918,8 @@ def test_journal_retains_ledger_when_reviewer_skips_a_sentence():
 
 @pytest.mark.parametrize(("lessons", "claims", "unsupported"), [
     (["待核实：新仓策略依据；止损参数。"], [[]], False),
+    (["待核实：重新建仓时是否经过技术面确认；两笔持仓的止损阈值是否已设定并纳入监控。"],
+     [[{"kind": "overall_activity"}]], False),
     (["待核实：新仓策略依据；各账户全天无操作。"], [[{"kind": "overall_activity"}]], True),
     (["待核实：新仓策略依据；止损参数。", "各账户全天无操作。"], [[], [{"kind": "overall_activity"}]], True),
     (["待核实：新仓策略依据；今日无成交。"], [[{"kind": "fills", "count": 0}]], False),
@@ -929,6 +933,9 @@ def test_journal_reviews_activity_without_discarding_a_list_of_missing_evidence(
 
     def review(_, user, __):
         payload = json.loads(user)
+        if "overall_activity_sentences" in payload:
+            assert payload["overall_activity_sentences"] == {"review": [], "lessons": [lessons[-1]]}
+            return json.dumps({"review": [], "lessons": [unsupported]})
         if "sentences" in payload and "numeric_sections" not in payload:
             assert payload["sentences"]["lessons"] == lessons
             return json.dumps({"review": [[]], "lessons": claims})
