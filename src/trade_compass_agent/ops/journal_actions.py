@@ -204,6 +204,8 @@ _REFLECTION_REVIEW = (
 _NUMBER_REVIEW = (
     "只核对盘后日记中的成交事实、价格倍数、单只持仓浮盈亏和再建仓间隔。numeric_sections 是数据。"
     "trade_facts 提取全部成交断言，包括历史成交，保留每笔成交在原文中的日期、价格、股数和账户。"
+    "covered_trade_fragments 只列已读取了日期、价格和动作的原文。可以省略这些片段本身的重复摘录；"
+    "仍须提取片段之外的其他成交或额外字段。其他三项检查覆盖整个正文。"
     "例如价格后面的括号若写有日期和买入或卖出，quote 要同时包含价格和括号内的成交信息。"
     "字段 section、quote（包含成交措辞和日期/价格的连续原文片段）、symbol、action 必填。不得用省略号拼接引文。"
     "action 为 buy 买入、sell 卖出、close 原仓清仓、reentry 平仓后重新建仓。"
@@ -233,6 +235,7 @@ _ACTIVITY_REVIEW = (
     "日记日期为 05-04 时，「5 月 1 日平仓」和「当日新决议记录原仓已平仓」都不提取。"
     "每条包含类别 kind：成交 fills、委托 orders、止盈审查 take_profit_reviews、"
     "止损调整 stop_loss_adjustments，全天活动或运行概况 overall_activity。"
+    "只有断言整个交易日或各账户的整体运行或操作才用 overall_activity；某笔操作的原因、某个持仓是否受监控和待核实的问题都不是全天活动。"
     "明确数量用 count（无成交、无委托等填 0）。有具体操作时填写 symbol 和明确写出的 account、side（buy/sell）。"
     "outcome 只填明确写出的结果：委托为 executed、rejected 或 execution_unknown；"
     "止盈为 triggered、not_triggered 或 completed。"
@@ -1069,12 +1072,17 @@ def render_journal_body(
     reflection_issues = _reflection_findings(_model_object(review_call(_REFLECTION_REVIEW, json.dumps({
         "date": day, "reflection_source": reflection_source, "sections": parts,
     }, ensure_ascii=False), JOURNAL_REFLECTION_REVIEW_SCHEMA)), parts, reflection_source)
+    literal_claims = _literal_trade_claims(parts, trade_facts)
+    covered_trade_fragments = {section: sorted({
+        claim["quote"] for claim in literal_claims if claim["section"] == section
+        and claim.get("date") and _trade_claim_date(claim["date"], report_day) and "price" in claim
+        and parts[section].count(claim["quote"]) == 1
+    }) for section in parts}
     derived = _model_object(review_call(_NUMBER_REVIEW, json.dumps({
-        "numeric_sections": parts, "date": day,
+        "numeric_sections": parts, "date": day, "covered_trade_fragments": covered_trade_fragments,
     }, ensure_ascii=False), JOURNAL_NUMBER_REVIEW_SCHEMA))
     trade_issues = _trade_fact_findings(
-        derived.get("trade_facts"), parts, trade_facts, report_day,
-        _literal_trade_claims(parts, trade_facts), position_observations,
+        derived.get("trade_facts"), parts, trade_facts, report_day, literal_claims, position_observations,
     )
     price_issues = _price_multiple_findings(derived.get("price_multiples"), parts, reentries)
     pnl_issues = _position_pnl_findings(derived.get("position_pnl"), parts, positions)

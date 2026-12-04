@@ -1073,6 +1073,9 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
 
     def review(_system, message, _schema):
         payload = json.loads(message)
+        if "numeric_sections" in payload and not mode.endswith("_comparison"):
+            assert any(close_day in quote and price_text in quote
+                       for quote in payload["covered_trade_fragments"]["review"])
         return journal_review_response(payload=payload, numbers={
             "trade_facts": [] if mode == "omitted" or mode.endswith("_comparison") else claims
         })
@@ -1112,7 +1115,7 @@ def test_journal_extracts_complete_trades_when_dates_follow_the_price(exit_date)
         claims = []
         if "numeric_sections" in payload:
             assert payload["numeric_sections"]["review"] == review
-            assert "literal_trade_spans" not in payload
+            assert payload["covered_trade_fragments"]["review"] == []
             claims = [
                 {"section": "review", "quote": quote, "symbol": "000001", "account": "short_stock",
                  "action": side, "date": stamp, "price": price}
