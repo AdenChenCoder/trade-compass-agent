@@ -12,7 +12,7 @@ from __future__ import annotations
 from contextlib import ExitStack
 import json
 import logging
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -120,9 +120,46 @@ class JobReflection:
                 stack.enter_context(file_transaction(pending_path.with_suffix(".resolve.lock"), blocking=False))
             except BlockingIOError:
                 return []  # The other resolver owns this job's pending rows.
+            existing = self._resolved_records(job_id)
+            if historical:
+                pending_path = self._historical_pending_path(job_id, as_of)
+                self._stage_historical_pending(job_id, as_of, pending_path, existing)
             return self._resolve_pending(
-                pending_path, job_id, resolve_fn, mem_store, config, as_of, historical,
+                pending_path, job_id, resolve_fn, mem_store, config, as_of, historical, existing,
             )
+
+    def _historical_pending_path(self, job_id: str, as_of: date) -> Path:
+        return self._job_dir(job_id) / "historical" / f"{as_of.isoformat()}.jsonl"
+
+    def _stage_historical_pending(
+        self, job_id: str, as_of: date, path: Path, existing: list[ResolvedReflection],
+    ) -> None:
+        """Snapshot eligible live predictions without borrowing their checkpoints."""
+        cutoff = as_of.isoformat()
+        live_path = self._job_dir(job_id) / "pending.jsonl"
+        with file_transaction(live_path.with_suffix(".lock")):
+            source = live_path.read_text(encoding="utf-8").splitlines() if live_path.exists() else []
+        if not source:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with file_transaction(path.with_suffix(".lock")):
+            staged = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+            known = {json.loads(line)["run_id"] for line in staged if line.strip()}
+            known.update(record.run_id for record in existing if record.resolved_for == cutoff)
+            additions = []
+            for line in source:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row["run_id"] not in known and row["run_date"] < cutoff:
+                    known.add(row["run_id"])
+                    row.pop("deferred", None)
+                    additions.append(json.dumps(row, ensure_ascii=False))
+            if additions:
+                from trade_compass_agent.llm.providers import check_execution_active
+
+                check_execution_active()
+                atomic_write(path, "".join(line + "\n" for line in [*staged, *additions]))
 
     def _resolved_records(self, job_id: str) -> list[ResolvedReflection]:
         path = self.base_dir / job_id / "resolved.jsonl"
@@ -166,7 +203,11 @@ class JobReflection:
                     records.setdefault((row.job_id, row.run_id), row)
         return list(records.values())
 
-    def _resolve_pending(self, pending_path, job_id, resolve_fn, mem_store, config, as_of, historical) -> list[ResolvedReflection]:
+    def _resolve_pending(
+        self, pending_path, job_id, resolve_fn, mem_store, config, as_of, historical, existing,
+    ) -> list[ResolvedReflection]:
+        if not pending_path.is_file():
+            return []
         with file_transaction(pending_path.with_suffix(".lock")):
             lines = pending_path.read_text(encoding="utf-8").splitlines() if pending_path.exists() else []
         if not lines:
@@ -175,11 +216,9 @@ class JobReflection:
         resolved_list: list[ResolvedReflection] = []
         remaining: list[str] = []
         cutoff = as_of.isoformat() if as_of else ""
-        existing = self._resolved_records(job_id)
         committed = {record.run_id for record in existing
                      if (record.resolved_for == cutoff if historical else not record.historical)}
         indexed_lines = []
-        repair_historical_index = False
 
         _pending_fields = {f.name for f in PendingReflection.__dataclass_fields__.values()}
         for line in lines:
@@ -189,28 +228,16 @@ class JobReflection:
             filtered = {k: v for k, v in raw.items() if k in _pending_fields}
             pending = PendingReflection(**filtered)
             if pending.run_id in committed:
-                if historical:
-                    remaining.append(line)
-                    repair_historical_index = True
-                else:
-                    indexed_lines.append(line)
+                indexed_lines.append(line)
                 continue
 
-            if historical:
-                previous = raw.get("historical_deferred", {}).get(cutoff, {})
-                pending = replace(pending, deferred=previous)
             if resolve_fn:
                 result = resolve_fn(pending)
                 if result is None:
                     remaining.append(line)
                     continue
                 if isinstance(result, DeferredReflection):
-                    checkpoint = asdict(result)
-                    if historical:
-                        raw["historical_deferred"] = {**raw.get("historical_deferred", {}), cutoff: checkpoint}
-                    else:
-                        raw["deferred"] = checkpoint
-                    remaining.append(json.dumps(raw, ensure_ascii=False))
+                    remaining.append(json.dumps({**raw, "deferred": asdict(result)}, ensure_ascii=False))
                     continue
                 actuals, lesson = result
             else:
@@ -262,16 +289,7 @@ class JobReflection:
                 apply_outcome_feedback(pending, feedback_actuals, lesson, mem_store, config)
             resolved_list.append(resolved)
             committed.add(pending.run_id)
-            if historical:
-                prior = raw.get("historical_deferred", {})
-                if cutoff in prior:
-                    del prior[cutoff]
-                    if not prior:
-                        raw.pop("historical_deferred", None)
-                    line = json.dumps(raw, ensure_ascii=False)
-                remaining.append(line)
-            else:
-                indexed_lines.append(line)
+            indexed_lines.append(line)
 
         # Write resolved and index to chunks.db for search_memory
         from trade_compass_agent.llm.providers import check_execution_active
@@ -281,7 +299,7 @@ class JobReflection:
             with open(resolved_path, "a", encoding="utf-8") as f:
                 for r in resolved_list:
                     f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
-        if (indexed_lines or resolved_list or repair_historical_index) and not self._index_resolved(
+        if indexed_lines and not self._index_resolved(
                 job_id, [*existing, *resolved_list],
         ):
             # Keep a retry marker until the derived index commits. The durable
@@ -346,32 +364,24 @@ class JobReflection:
             return 0
         return len(path.read_text(encoding="utf-8").strip().splitlines())
 
-    def pending_reasons(self, job_id: str, *, historical_cutoff: str = "") -> dict[str, int]:
-        path = self._job_dir(job_id) / "pending.jsonl"
+    def pending_reasons(self, job_id: str, *, historical_cutoff: date | None = None) -> dict[str, int]:
+        path = (self._historical_pending_path(job_id, historical_cutoff) if historical_cutoff
+                else self._job_dir(job_id) / "pending.jsonl")
         reasons: dict[str, int] = {}
-        with file_transaction(path.with_suffix(".lock")):
-            if path.exists():
+        if path.is_file():
+            with file_transaction(path.with_suffix(".lock")):
                 for line in path.read_text(encoding="utf-8").splitlines():
                     if not line.strip():
                         continue
-                    row = json.loads(line)
-                    if historical_cutoff:
-                        if row.get("run_date", "") >= historical_cutoff:
-                            continue
-                        history = row.get("historical_deferred", {}).get(historical_cutoff)
-                        if not history:
-                            continue
-                        reason = history.get("reason", "awaiting_follow_up")
-                    else:
-                        reason = (row.get("deferred") or {}).get("reason", "awaiting_follow_up")
+                    reason = (json.loads(line).get("deferred") or {}).get("reason", "awaiting_follow_up")
                     reasons[reason] = reasons.get(reason, 0) + 1
         return reasons
 
     def clear(self, job_id: str) -> None:
         """Clear all reflections for a job (for testing)."""
         d = self._job_dir(job_id)
-        for f in d.glob("*.jsonl"):
-            f.unlink()
+        for path in [*d.glob("*.jsonl"), *d.glob("historical/*.jsonl")]:
+            path.unlink()
 
 
 ResolveFunction = Any  # Callable[[PendingReflection], tuple[dict, str] | DeferredReflection | None]

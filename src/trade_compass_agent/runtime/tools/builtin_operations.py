@@ -1344,7 +1344,7 @@ async def resolve_reflections(ctx: StepContext) -> StepOutput:
         BUILTIN_JOB_IDS, is_historical_reflection, resolve_all_job_reflections,
     )
 
-    historical_cutoff = ctx.date.isoformat() if is_historical_reflection(ctx.config, ctx.date) else ""
+    historical_cutoff = ctx.date if is_historical_reflection(ctx.config, ctx.date) else None
     results = resolve_all_job_reflections(ctx.config.memory_dir, ctx.config, as_of=ctx.date)
     total = sum(len(v) for v in results.values())
     reflection = JobReflection(ctx.config.memory_dir)

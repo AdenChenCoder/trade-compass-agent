@@ -274,14 +274,14 @@ def test_reflection_can_recover_same_cutoff_quote_after_midnight(config, monkeyp
     reflection = JobReflection(config.memory_dir)
     assert reflection.resolve_pending("close", resolve, as_of=cutoff, historical=True) == []
     assert reflection.pending_reasons("close") == {"stale_quote": 1}
-    assert reflection.pending_reasons("close", historical_cutoff=cutoff.isoformat()) == {"historical_quote_unavailable": 1}
+    assert reflection.pending_reasons("close", historical_cutoff=cutoff) == {"historical_quote_unavailable": 1}
     assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
     market_ready = True
     (resolved,) = reflection.resolve_pending("close", resolve, as_of=cutoff, historical=True)
     assert resolved.actuals["positions"][0]["actual_pnl_pct"] == 10
     assert resolved.actuals["positions"][0]["observed_on"] == cutoff.isoformat()
     assert reflection.pending_count("close") == 1
-    assert reflection.pending_reasons("close", historical_cutoff=cutoff.isoformat()) == {}
+    assert reflection.pending_reasons("close", historical_cutoff=cutoff) == {}
     assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == [resolved]
 
 
@@ -320,7 +320,7 @@ def test_unavailable_ledger_remains_pending_until_the_same_cutoff_can_be_verifie
         ledger.path.write_bytes(original_bytes + invalid_row.encode() + b"\n")
     assert reflection.resolve_pending("close", resolve, as_of=cutoff, historical=historical) == []
     assert reflection.pending_reasons(
-        "close", historical_cutoff=cutoff.isoformat() if historical else "",
+        "close", historical_cutoff=cutoff if historical else None,
     ) == {"ledger_unavailable": 1}
     assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
     assert reflection.pending_count("close") == 1
@@ -374,7 +374,7 @@ def test_history_retry_does_not_overwrite_or_consume_online_reflection(config, m
     assert resolve(historical_day) == {}
     assert resolve(date(2026, 11, 21)) == {}
     reflection = JobReflection(config.memory_dir)
-    assert reflection.pending_reasons("close", historical_cutoff=historical_day.isoformat()) == {
+    assert reflection.pending_reasons("close", historical_cutoff=historical_day) == {
         "historical_quote_unavailable": 1,
     }
     assert reflection.pending_reasons("close") == {"stale_quote": 1}
@@ -397,6 +397,15 @@ def test_history_retry_does_not_overwrite_or_consume_online_reflection(config, m
     assert reflection.pending_count("close") == 0
     assert feedback == [("same-run", live.actuals)]
     assert reflection.resolved_on(("close",), historical_day, config.scheduler.timezone) == [historical]
+    other_day = date(2026, 11, 21)
+    reflection = JobReflection(config.memory_dir)
+    assert reflection.pending_reasons("close", historical_cutoff=other_day) == {"historical_quote_unavailable": 1}
+    monkeypatch.setattr("trade_compass_agent.portfolio.planning.dated_close_references",
+                        lambda _, symbols, *_a, **_kw: {symbol: {"close": 12} for symbol in symbols})
+    (other_history,) = resolve(other_day)["close"]
+    assert other_history.historical and other_history.resolved_for == other_day.isoformat()
+    assert reflection.pending_reasons("close", historical_cutoff=other_day) == {}
+    assert feedback == [("same-run", live.actuals)]
 
 
 def test_historical_reflection_uses_effective_execution_days_across_timezones(config, monkeypatch):
