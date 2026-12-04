@@ -9,11 +9,14 @@ from collections.abc import Collection
 import json
 import logging
 import sqlite3
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
+
+from trade_compass_agent.concurrency import file_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -286,59 +289,46 @@ class SqliteRunStore:
             ).fetchone()
         return row[0] > 0
 
-    def reap_stale_runs(
-        self,
-        job_timeouts: dict[str, int],
-        *,
-        grace_seconds: int = 300,
-        now: datetime | None = None,
-    ) -> list[str]:
-        """Mark orphaned runs stuck in ``running`` past job timeout as failed.
+    def _job_owner(self, job_id: str):
+        key = sha256(job_id.encode()).hexdigest()
+        path = self.db_path.with_name(self.db_path.name + ".owners") / key
+        return file_transaction(path, blocking=False, reentrant=False)
 
-        Process restarts during agent steps leave ``running`` rows in SQLite;
-        overlap guard then blocks future scheduled runs until they are cleared.
-        """
-        ts = now or datetime.now()
-        reaped: list[str] = []
+    @contextmanager
+    def own_run(self, run: RunRecord):
+        """Keep ownership while this invocation can still commit results."""
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._job_owner(run.job_id))
+            except BlockingIOError:
+                yield False
+                return
+            self._reap_job_runs(run.job_id, datetime.now())
+            yield self.start_run_if_idle(run)
+
+    def _reap_job_runs(self, job_id: str, ts: datetime) -> list[str]:
         with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT id, job_id, started_at FROM job_runs WHERE status = 'running'",
-            ).fetchall()
-            for row in rows:
-                started = _parse_dt(row["started_at"])
-                if started is None:
-                    continue
-                limit = job_timeouts.get(row["job_id"], 600) + grace_seconds
-                if (ts - started).total_seconds() <= limit:
-                    continue
-                reaped.extend(
-                    self._mark_run_interrupted(conn, row["id"], ts, reason="exceeded job timeout")
-                )
-        if reaped:
-            logger.warning("Reaped %d stale job run(s): %s", len(reaped), reaped)
-        return reaped
+            rows = conn.execute("SELECT id FROM job_runs WHERE job_id = ? AND status = 'running'",
+                                (job_id,)).fetchall()
+            return [run_id for row in rows for run_id in self._mark_run_interrupted(
+                conn, row["id"], ts, reason="execution owner exited while job was running")]
 
     def reap_interrupted_runs(self, *, now: datetime | None = None) -> list[str]:
-        """Mark every ``running`` run as failed — call on scheduler/process startup.
-
-        A fresh process cannot be executing runs left over from a crashed predecessor.
-        """
+        """Close orphaned jobs once their process-level owner has released the lock."""
         ts = now or datetime.now()
-        reaped: list[str] = []
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id FROM job_runs WHERE status = 'running'",
+                "SELECT DISTINCT job_id FROM job_runs WHERE status = 'running' AND job_id != 'background-review'"
             ).fetchall()
-            for row in rows:
-                reaped.extend(
-                    self._mark_run_interrupted(
-                        conn, row["id"], ts, reason="process restarted while job was running",
-                    )
-                )
+        reaped = []
+        for row in rows:
+            try:
+                with self._job_owner(row["job_id"]):
+                    reaped.extend(self._reap_job_runs(row["job_id"], ts))
+            except BlockingIOError:
+                continue
         if reaped:
-            logger.warning(
-                "Reaped %d interrupted job run(s) on startup: %s", len(reaped), reaped,
-            )
+            logger.warning("Reaped %d interrupted job run(s): %s", len(reaped), reaped)
         return reaped
 
     def reap_orphan_step_runs(self, *, now: datetime | None = None) -> int:

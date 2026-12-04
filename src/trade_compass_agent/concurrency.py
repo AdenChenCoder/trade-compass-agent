@@ -10,7 +10,9 @@ import errno
 import os
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
+from typing import Callable
 
 import fcntl
 from pathlib import Path
@@ -50,10 +52,25 @@ def atomic_write(path: Path, content: str) -> None:
 
 
 _transaction_depth = threading.local()
+_LOCK_RETRY_SECONDS = .05
+
+
+def _acquire_file_lock(fd: int, *, blocking: bool, check: Callable[[], None] | None) -> None:
+    if not blocking or check is None:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        return
+    while True:
+        check()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(_LOCK_RETRY_SECONDS)
 
 
 @contextmanager
-def file_transaction(path: Path, *, blocking: bool = True):
+def file_transaction(path: Path, *, blocking: bool = True, reentrant: bool = True,
+                     check: Callable[[], None] | None = None):
     """Serialize a store across threads, instances and processes; allow nesting.
 
     The lock file is permanent: replacing/unlinking it would split the lock domain.
@@ -63,6 +80,8 @@ def file_transaction(path: Path, *, blocking: bool = True):
     if depths is None:
         depths = _transaction_depth.paths = {}
     if depths.get(key, 0):
+        if not reentrant:
+            raise BlockingIOError(errno.EAGAIN, "File transaction is busy")
         depths[key] += 1
         try:
             yield
@@ -71,11 +90,15 @@ def file_transaction(path: Path, *, blocking: bool = True):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = get_path_lock(path)
-    if not lock.acquire(blocking=blocking):
+    if blocking and check is not None:
+        check()
+        while not lock.acquire(timeout=_LOCK_RETRY_SECONDS):
+            check()
+    elif not lock.acquire(blocking=blocking):
         raise BlockingIOError(errno.EAGAIN, "File transaction is busy")
     try:
         with path.open("a+") as handle:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            _acquire_file_lock(handle.fileno(), blocking=blocking, check=check)
             depths[key] = 1
             try:
                 yield

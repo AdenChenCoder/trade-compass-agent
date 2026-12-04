@@ -33,7 +33,7 @@ class TurnRegistry:
             self._session_turn[session_id] = turn_id
 
         def is_cancelled() -> bool:
-            return self.is_cancelled(turn_id)
+            return turn.cancel_event.is_set()
 
         return is_cancelled
 
@@ -69,6 +69,8 @@ class TurnRegistry:
     def unregister(self, turn_id: str) -> None:
         with self._lock:
             turn = self._turns.pop(turn_id, None)
+            if turn:
+                turn.cancel_event.set()
             if turn and self._session_turn.get(turn.session_id) == turn_id:
                 self._session_turn.pop(turn.session_id, None)
 

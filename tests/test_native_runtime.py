@@ -47,7 +47,7 @@ def test_agent_continuation_uses_private_runtime_without_inheriting_desktop_iden
     monkeypatch.setenv("CODEX_SQLITE_HOME", str(source / "desktop-db"))
     monkeypatch.setattr(AgentLoop, "_maybe_background_review", lambda *a, **kw: None)
     config = AppConfig(data_dir=tmp_path / "data-a", memory_dir=tmp_path / "memory-a", data_provider="sample",
-                       llm=LLMConfig(provider="codex", cli_path=str(binary), timeout=5, agent_timeout=5))
+                       llm=LLMConfig(provider="codex", cli_path=str(binary), timeout=5))
     first = AgentLoop.from_config(config).run_turn("查询合成日线")
     reopened = AgentLoop.from_config(config)
     cursor = NativeConversation(config.data_dir, first.session_id, [])

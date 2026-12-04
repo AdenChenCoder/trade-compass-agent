@@ -20,10 +20,19 @@ from trade_compass_agent.llm.providers import (
 )
 from trade_compass_agent.llm.usage import LLMCallAudit, ProviderTokenUsage
 from trade_compass_agent.runtime.exceptions import AgentUnavailableError, TurnInterruptedError
+from trade_compass_agent.runtime.turn_health import current_turn_health
 
 
 class _ToolBudgetExhausted(Exception):
-    """Only a tool-phase limit may request a new, tool-free summary."""
+    """A scoped tool phase reached its execution boundary."""
+
+
+class _ToolOperationUnconfirmed(_ToolBudgetExhausted):
+    """A tool timed out before its outcome could be confirmed."""
+
+
+class _ToolLoopStalled(_ToolBudgetExhausted):
+    """Tool requests repeatedly returned the same evidence or failure."""
 
 
 def _usage_total(value):
@@ -101,20 +110,12 @@ class NativeAgentClient:
         if tools:
             raise AgentUnavailableError("原生 Agent 的工具调用需要通过业务执行入口运行。")
         return self.run_agent(messages, tools=[], execute_tool=None, on_delta=on_delta,
-                              is_cancelled=is_cancelled, timeout=self.config.llm.timeout)
+                              is_cancelled=is_cancelled)
 
     def run_agent(self, messages, *, tools, execute_tool, on_delta=None,
                   is_cancelled=None, max_calls=None, timeout=None, conversation=None,
                   on_tool_interrupted=None):
-        remaining = _remaining_request_time()
-        budget = timeout if timeout is not None else self.config.llm.agent_timeout
-        if remaining is not None:
-            budget = min(budget, remaining)
-        deadline = time.monotonic() + budget
-        # Reserve part of this same deadline for a conclusion. A parent deadline
-        # still wins; neither a summary nor nested agents receive a fresh budget.
-        tool_deadline = deadline - min(self.config.llm.timeout, budget * .25)
-        summarizing = not tools
+        deadline = time.monotonic() + timeout if timeout is not None else None
         chunks: list[str] = []
         calls = 0
         receipts = {}
@@ -126,10 +127,6 @@ class NativeAgentClient:
             if is_cancelled and is_cancelled():
                 raise TurnInterruptedError("".join(chunks))
             _remaining_request_time()
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Agent 执行超时；已有记录已保留，可稍后继续。")
-            if not summarizing and time.monotonic() >= tool_deadline:
-                raise _ToolBudgetExhausted()
 
         def delta(text):
             check()
@@ -147,24 +144,19 @@ class NativeAgentClient:
                 return result
             if name not in schemas or execute_tool is None:
                 return json.dumps({"error": "Tool is not available in this context"})
-            if calls >= (max_calls if max_calls is not None else self.config.llm.native_max_tool_calls):
+            if max_calls is not None and calls >= max_calls:
                 raise _ToolBudgetExhausted()
             calls += 1
             if not isinstance(arguments, dict):
                 return json.dumps({"error": "Tool arguments must be an object"})
             tc = ToolCall(id=call_id, name=name, arguments=json.dumps(arguments, ensure_ascii=False))
-            interrupted = False
+            unconfirmed = False
             try:
-                with llm_request_deadline(tool_deadline):
-                    result = execute_tool(tc)
-            except (TimeoutError, LLMExecutionCancelled):
-                if is_cancelled and is_cancelled():
-                    raise TurnInterruptedError("".join(chunks)) from None
-                _remaining_request_time()  # Parent/total expiry must never start a summary.
-                if time.monotonic() < tool_deadline:
-                    raise
-                interrupted = True
-                result = json.dumps({"error": "工具执行超时，结果未确认；请核对已提交操作，不要自动重试。",
+                result = execute_tool(tc)
+            except TimeoutError:
+                check()
+                unconfirmed = True
+                result = json.dumps({"error": "工具执行超时，写入结果未确认。请核对已有记录。",
                                      "tool": name, "execution_unconfirmed": True}, ensure_ascii=False)
                 if on_tool_interrupted:
                     on_tool_interrupted(tc, result)
@@ -176,8 +168,10 @@ class NativeAgentClient:
                 }]),
                 ChatMessage(role="tool", content=result, name=name, tool_call_id=call_id),
             ])
-            if interrupted:
-                raise _ToolBudgetExhausted()
+            if unconfirmed:
+                if (health := current_turn_health()) is not None:
+                    health.record("operation_timeout", operation=name)
+                raise _ToolOperationUnconfirmed()
             return result
 
         instructions, prompt = _prompt(messages)
@@ -202,14 +196,18 @@ class NativeAgentClient:
                     try:
                         text, usage = self._codex(instructions, prompt, schemas, execute, delta, check, cwd,
                                                   conversation, resumed_prompt, messages, resumed_messages)
-                    except _ToolBudgetExhausted:
-                        summarizing = True
-                        incomplete_reason = "任务未全部完成：已达到工具预算，以下结论仅基于已取得的结果。"
+                    except _ToolBudgetExhausted as exc:
+                        if isinstance(exc, _ToolLoopStalled):
+                            incomplete_reason = "任务未全部完成：工具多次失败或反复返回相同结果，以下结论仅基于已取得的资料。"
+                        elif isinstance(exc, _ToolOperationUnconfirmed):
+                            incomplete_reason = "任务未全部完成：工具超时，已有操作结果需要核对。"
+                        else:
+                            incomplete_reason = "任务未全部完成：已达到本阶段可处理的工具请求范围。"
                         if conversation:
                             conversation.abandon()
                         check()
                         summary_messages.append(ChatMessage(role="user", content=(
-                            "本轮工具阶段预算已用尽。仅依据原任务、已有上下文和已返回的工具回执给出结论，"
+                            "本轮工具阶段已经结束。仅依据原任务、已有上下文和已返回的工具回执给出结论，"
                             "明确尚未完成的部分和数据缺口，不要声称任务全部完成。"
                             "不要重新查询、重试交易或执行任何其他操作。"
                         )))
@@ -241,7 +239,7 @@ class NativeAgentClient:
 
         binary = executable("codex", self.config.llm.cli_path)
         runtime = prepare_native_runtime(self.config.data_dir, conversation, check=check)
-        with CodexTransport(binary, cwd, check, runtime=runtime) as rpc:
+        with CodexTransport(binary, cwd, check, runtime=runtime, idle_timeout=self.config.llm.timeout) as rpc:
             rpc.call("initialize", {"clientInfo": {"name": "trade_compass", "title": "Trade Compass", "version": __version__},
                                     "capabilities": {"experimentalApi": True}})
             rpc.send({"method": "initialized"})
@@ -294,23 +292,45 @@ class NativeAgentClient:
                             "input": inputs})["turn"]["id"]
             final: list[str] = []
             usage_total = None
+            idle = self.config.llm.timeout
+            activity_deadline = time.monotonic() + idle
+            health = current_turn_health()
+            if health is not None:
+                health.activity()
             try:
                 while True:
-                    event = rpc.receive()
+                    event = rpc.receive(deadline=activity_deadline)
                     method, params = event.get("method", ""), event.get("params", {})
                     if "id" in event and method:
                         if method == "item/tool/call":
                             if execute is None:
                                 raise AgentUnavailableError("报告整理阶段不能执行工具，本轮已停止。")
+                            if health is not None:
+                                health.enter("tools")
                             result = execute(params["tool"], params.get("arguments"), params["callId"])
-                            rpc.send({"id": event["id"], "result": {
-                                "contentItems": [{"type": "inputText", "text": result}], "success": True}})
+                            if health is not None:
+                                health.enter("model")
+                            content = [{"type": "inputText", "text": result}]
+                            if health is not None:
+                                repeats = health.tool_result(params["tool"], params.get("arguments"), result)
+                                if repeats == 3:
+                                    content.append({"type": "inputText", "text": "同一调用已多次返回相同结果，请调整查询或依据现有资料作答。"})
+                                if repeats >= 20 or health.tool_loop_stalled():
+                                    health.record("tool_loop_stalled", operation=params["tool"], repetitions=repeats)
+                                    raise _ToolLoopStalled()
+                            rpc.send({"id": event["id"], "result": {"contentItems": content, "success": True}})
+                            activity_deadline = time.monotonic() + idle
                         else:
                             # Never authorize vendor shell, file, connector, or interactive requests.
                             rpc.send({"id": event["id"], "error": {"code": -32601,
                                       "message": "Only Trade Compass business tools are available"}})
-                    elif method == "item/agentMessage/delta":
-                        delta(params.get("delta", ""))
+                    elif method in {"item/agentMessage/delta", "item/reasoning/textDelta", "item/reasoning/summaryTextDelta"}:
+                        if params.get("delta") and params.get("turnId", turn) == turn:
+                            activity_deadline = time.monotonic() + idle
+                            if health is not None:
+                                health.activity()
+                            if method == "item/agentMessage/delta":
+                                delta(params["delta"])
                     elif method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
                         item = params["item"]
                         if item.get("phase") != "commentary":
@@ -329,7 +349,9 @@ class NativeAgentClient:
                         return "\n".join(final), _usage_difference(usage_total, usage_baseline)
                     elif method == "error" and not params.get("willRetry", False):
                         raise AgentUnavailableError("Codex 请求失败，请检查登录、网络和模型可用性。")
-            except BaseException:
+            except BaseException as exc:
+                if health is not None and isinstance(exc, TimeoutError):
+                    health.record("operation_timeout", operation="codex_transport")
                 try:
                     rpc.send({"id": "interrupt", "method": "turn/interrupt",
                               "params": {"threadId": thread, "turnId": turn}}, check_active=False)

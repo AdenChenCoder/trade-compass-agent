@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import asdict
 
 import pytest
 import yaml
@@ -20,33 +19,18 @@ def config_path(tmp_path, monkeypatch):
     invalidate_config_cache()
 
 
-def test_existing_configuration_gets_independent_native_budget_default(config_path):
-    config_path.write_text(yaml.safe_dump({"llm": {"provider": "codex"}, "agent": {"max_tool_rounds": 7}}))
+@pytest.mark.parametrize("legacy", [None, 1, 3600, "old-setting"])
+def test_legacy_agent_limits_are_inactive(config_path, legacy):
+    config_path.write_text(yaml.safe_dump({"llm": {"provider": "codex", "agent_timeout": legacy,
+                                                  "native_max_tool_calls": legacy},
+                                          "agent": {"max_tool_rounds": 30}}))
     config = load_app_config()
-    assert config.llm.native_max_tool_calls == LLMConfig().native_max_tool_calls == 30
-    assert config.agent.max_tool_rounds == 7
-
-
-@pytest.mark.parametrize("limit", [1, 30, 47])
-def test_native_tool_budget_survives_yaml_round_trip(config_path, limit):
-    expected = LLMConfig(provider="codex", model="", native_max_tool_calls=limit)
-    config_path.write_text(yaml.safe_dump({"llm": asdict(expected)}))
-    assert load_app_config().llm == expected
-
-
-@pytest.mark.parametrize("invalid", [0, -1, True, 1.5, "5", None])
-@pytest.mark.parametrize("source", ["dataclass", "yaml"])
-def test_native_tool_budget_requires_positive_integer(config_path, invalid, source):
-    with pytest.raises(ValueError, match="native_max_tool_calls must be an integer >= 1"):
-        if source == "dataclass":
-            LLMConfig(native_max_tool_calls=invalid)
-        else:
-            config_path.write_text(yaml.safe_dump({"llm": {"native_max_tool_calls": invalid}}))
-            load_app_config()
+    assert config.llm == LLMConfig(provider="codex")
+    assert config.agent.max_tool_rounds == 60
 
 
 @pytest.mark.parametrize("initial,other", [("codex", "lmstudio"), ("lmstudio", "codex")])
-def test_connection_api_preserves_native_budget_across_provider_switch(client, config_path, monkeypatch, initial, other):
+def test_connection_api_preserves_explicit_request_timeout_across_provider_switch(client, config_path, monkeypatch, initial, other):
     monkeypatch.setattr("trade_compass_agent.ops.tick_scheduler.reload_active_scheduler", lambda: None)
     original = {
         "llm": {"provider": initial, "model": "custom", "native_max_tool_calls": 9,
@@ -62,8 +46,6 @@ def test_connection_api_preserves_native_budget_across_provider_switch(client, c
         persisted = yaml.safe_load(config_path.read_text())
         assert persisted["llm"]["native_max_tool_calls"] == 9
         reloaded = load_app_config()
-        assert reloaded.llm.native_max_tool_calls == 9
-        assert reloaded.llm.agent_timeout == 120
         assert reloaded.llm.timeout == 20
         assert reloaded.agent.max_tool_rounds == 4
 

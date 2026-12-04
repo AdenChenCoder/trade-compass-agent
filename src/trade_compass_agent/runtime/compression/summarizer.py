@@ -330,6 +330,8 @@ def summarize_middle_turns(
         user_prompt = _bounded_summary_prompt(chunk, summary_text or None)
         try:
             raw_summary = llm_call(_SUMMARIZE_SYSTEM_PROMPT, user_prompt)
+        except TimeoutError:
+            raise
         except Exception as exc:
             logger.error("summarize: LLM call failed: %s", exc)
             return messages, "", 0, 0

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 _request_deadline: ContextVar[float | None] = ContextVar("llm_request_deadline", default=None)
 _request_cancelled: ContextVar[Callable[[], bool] | None] = ContextVar("llm_request_cancelled", default=None)
+_review_model_profile: ContextVar[bool] = ContextVar("llm_review_model_profile", default=False)
 _maintenance_mode: ContextVar[bool] = ContextVar("llm_maintenance_mode", default=False)
 _response_output_limit: ContextVar[int | None] = ContextVar("llm_response_output_limit", default=None)
 _response_schema: ContextVar[dict[str, Any] | None] = ContextVar("llm_response_schema", default=None)
@@ -68,10 +69,11 @@ def _lmstudio_loaded_context_window(base_url: str, model: str, api_key: str) -> 
 
 
 @contextmanager
-def llm_request_deadline(deadline: float, *, is_cancelled: Callable[[], bool] | None = None):
+def llm_request_deadline(deadline: float | None, *, is_cancelled: Callable[[], bool] | None = None):
     parent = _request_deadline.get()
     parent_cancelled = _request_cancelled.get()
-    token = _request_deadline.set(min(parent, deadline) if parent is not None else deadline)
+    effective = parent if deadline is None else deadline if parent is None else min(parent, deadline)
+    token = _request_deadline.set(effective)
     cancel_token = _request_cancelled.set(
         (lambda: bool((parent_cancelled and parent_cancelled()) or (is_cancelled and is_cancelled())))
         if parent_cancelled or is_cancelled else None
@@ -81,6 +83,20 @@ def llm_request_deadline(deadline: float, *, is_cancelled: Callable[[], bool] | 
     finally:
         _request_cancelled.reset(cancel_token)
         _request_deadline.reset(token)
+
+
+@contextmanager
+def llm_review_model_profile():
+    """Preserve report and maintenance request limits independently of wall-clock policy."""
+    token = _review_model_profile.set(True)
+    try:
+        yield
+    finally:
+        _review_model_profile.reset(token)
+
+
+def _has_review_model_profile() -> bool:
+    return _review_model_profile.get() or _request_deadline.get() is not None
 
 
 @contextmanager
@@ -305,12 +321,60 @@ _PROVIDER_KEY_ENVS: dict[str, str] = {
 }
 
 
+def _await_model_response(request, timeout: float, *, is_cancelled=None):
+    """Bound the wait before headers or a non-streaming response are available."""
+    parent_cancelled = _request_cancelled.get()
+    if parent_cancelled is None and is_cancelled is None:
+        return request()
+
+    from trade_compass_agent.data.network import run_with_timeout
+
+    abandoned = threading.Event()
+    lock = threading.Lock()
+    response = None
+
+    def cancelled() -> bool:
+        return (abandoned.is_set() or bool(parent_cancelled and parent_cancelled())
+                or bool(is_cancelled and is_cancelled()))
+
+    def close(value):
+        close_response = getattr(value, "close", None)
+        if callable(close_response):
+            try:
+                close_response()
+            except Exception:
+                logger.debug("Failed to close late model response", exc_info=True)
+
+    def start():
+        nonlocal response
+        with llm_request_deadline(None, is_cancelled=cancelled):
+            check_execution_active()
+            value = request()
+        with lock:
+            active = not cancelled()
+            if active:
+                response = value
+        if not active:
+            close(value)
+            raise LLMExecutionCancelled("Model response returned after cancellation")
+        return value
+
+    def abandon():
+        with lock:
+            abandoned.set()
+            value = response
+        close(value)
+
+    return run_with_timeout(start, timeout, "Model response", is_cancelled=cancelled, on_timeout=abandon)
+
+
 def _usage_http_client():
     """Count every transport attempt made by the OpenAI SDK, including retries."""
 
     import httpx
 
     def on_request(_request) -> None:
+        check_execution_active()
         mark_llm_transport_attempt()
 
     return httpx.Client(event_hooks={"request": [on_request]})
@@ -542,7 +606,7 @@ class OpenAIChatClient:
         if self._preserve_reasoning_context:
             window = self.context_window
             return 32768 if window is not None and window >= 65536 else 16384
-        return 8192 if _request_deadline.get() is not None else 0
+        return 8192 if _has_review_model_profile() else 0
 
     def _measure_input_context(self, kwargs: dict[str, Any]) -> ContextMeasurement:
         import json
@@ -620,15 +684,16 @@ class OpenAIChatClient:
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
         if self.name.startswith("lmstudio"):
-            if self._preserve_reasoning_context or _request_deadline.get() is not None:
+            if self._preserve_reasoning_context or _has_review_model_profile():
                 kwargs.setdefault("max_tokens", self.response_token_limit)
             kwargs.update(stream=True, stream_options={"include_usage": True})
             return self._stream_api(kwargs, operation="vision")
         return self._complete_api(kwargs, operation="vision")
 
     def _complete_api(self, kwargs: dict[str, Any], *, operation: str) -> ChatCompletion:
-        timeout = _remaining_request_time()
-        if timeout is not None:
+        remaining = _remaining_request_time()
+        timeout = self._timeout if remaining is None else min(self._timeout, remaining)
+        if remaining is not None:
             kwargs = {**kwargs, "timeout": timeout}
         audit = LLMCallAudit(
             db_path=getattr(self, "_usage_db_path", None),
@@ -640,15 +705,21 @@ class OpenAIChatClient:
         try:
             with audit:
                 audit.mark_invocation()
-                response = self._client.chat.completions.create(**kwargs)
+                response = _await_model_response(lambda: self._client.chat.completions.create(**kwargs), timeout)
                 _remaining_request_time()
         except LLMExecutionCancelled as exc:
             audit.finish(status="failed", error=exc)
             raise
         except Exception as exc:
             audit.finish(status="failed", error=exc)
+            _remaining_request_time()
             from trade_compass_agent.runtime.exceptions import AgentTurnError
 
+            if _is_model_timeout(exc):
+                _record_model_timeout(operation)
+                from trade_compass_agent.runtime.exceptions import ModelResponseTimeout
+
+                raise ModelResponseTimeout(_request_error_detail(exc)) from exc
             raise AgentTurnError(f"LLM request failed: {_request_error_detail(exc)}") from exc
         audit.finish(
             status="completed",
@@ -734,7 +805,7 @@ class OpenAIChatClient:
         if self.name.startswith("lmstudio"):
             if self._preserve_reasoning_context:
                 kwargs["max_tokens"] = self.response_token_limit
-            elif _request_deadline.get() is not None:
+            elif _has_review_model_profile():
                 kwargs["max_tokens"] = 8192
         if response_schema is not None:
             # Non-Qwen LM Studio models use their native chat template.
@@ -771,6 +842,9 @@ class OpenAIChatClient:
         stream_usage = None
         response_model = self.model
         provider_request_id = ""
+        from trade_compass_agent.runtime.turn_health import current_turn_health
+
+        health = current_turn_health()
         try:
             with audit:
                 while True:
@@ -778,6 +852,8 @@ class OpenAIChatClient:
                         from trade_compass_agent.runtime.exceptions import TurnInterruptedError
 
                         raise TurnInterruptedError("")
+                    if health is not None:
+                        health.activity()
                     content_parts: list[str] = []
                     reasoning_parts: list[str] = []
                     tool_calls_by_index: dict[int, dict[str, str]] = {}
@@ -788,12 +864,14 @@ class OpenAIChatClient:
                     def stop_watching() -> None:
                         pass
                     try:
-                        timeout = _remaining_request_time()
-                        request_kwargs = {**kwargs, "timeout": min(self._timeout, timeout)} if timeout is not None else kwargs
+                        remaining = _remaining_request_time()
+                        timeout = self._timeout if remaining is None else min(self._timeout, remaining)
+                        request_kwargs = {**kwargs, "timeout": timeout} if remaining is not None else kwargs
                         self._validate_context_budget(request_kwargs)
                         audit.mark_invocation()
                         endpoint = self._client.completions if raw else self._client.chat.completions
-                        stream = endpoint.create(**request_kwargs)
+                        stream = _await_model_response(lambda: endpoint.create(**request_kwargs), timeout,
+                                                       is_cancelled=is_cancelled)
                         stream_created = True
                         stop_watching = _watch_stream_cancellation(stream, is_cancelled)
                         for chunk in stream:
@@ -809,6 +887,11 @@ class OpenAIChatClient:
                                 raise TurnInterruptedError("".join(content_parts))
                             if not chunk.choices:
                                 continue
+                            if health is not None and getattr(chunk.choices[0], "delta", None):
+                                delta = chunk.choices[0].delta
+                                if (getattr(delta, "content", None) or getattr(delta, "reasoning_content", None)
+                                        or getattr(delta, "reasoning", None) or getattr(delta, "tool_calls", None)):
+                                    health.activity()
                             if self.name.startswith("lmstudio") and chunk.choices[0].finish_reason == "length":
                                 from trade_compass_agent.runtime.exceptions import AgentTurnError, LLMIncompleteResponseError
                                 final_delta = getattr(chunk.choices[0], "delta", None)
@@ -821,6 +904,8 @@ class OpenAIChatClient:
                                 raise AgentTurnError("模型已达到输出上限，未完成本轮结果")
                             if raw:
                                 part = chunk.choices[0].text or ""
+                                if part and health is not None:
+                                    health.activity()
                                 content_parts.append(part)
                                 if on_delta and part:
                                     on_delta(part)
@@ -858,6 +943,9 @@ class OpenAIChatClient:
                     except Exception as exc:
                         from trade_compass_agent.runtime.exceptions import AgentTurnError, LLMContextBudgetError, LLMIncompleteResponseError, TurnInterruptedError
 
+                        model_timeout = _is_model_timeout(exc)
+                        if model_timeout:
+                            _record_model_timeout(operation)
                         _remaining_request_time()
                         if is_cancelled and is_cancelled():
                             raise TurnInterruptedError("".join(content_parts)) from exc
@@ -886,6 +974,10 @@ class OpenAIChatClient:
                                 _remaining_request_time()
                                 time.sleep(0.05)
                             continue
+                        if model_timeout:
+                            from trade_compass_agent.runtime.exceptions import ModelResponseTimeout
+
+                            raise ModelResponseTimeout(_request_error_detail(exc)) from exc
                         raise AgentTurnError(f"LLM request failed: {_request_error_detail(exc)}") from exc
                     finally:
                         stop_watching()
@@ -927,6 +1019,20 @@ class OpenAIChatClient:
             provider=self.name,
             reasoning_content="".join(reasoning_parts),
         )
+
+
+def _is_model_timeout(exc: Exception) -> bool:
+    from httpx import TimeoutException
+    from openai import APITimeoutError
+
+    return isinstance(exc, (TimeoutError, TimeoutException, APITimeoutError))
+
+
+def _record_model_timeout(operation: str) -> None:
+    from trade_compass_agent.runtime.turn_health import current_turn_health
+
+    if (health := current_turn_health()) is not None:
+        health.record("operation_timeout", operation=operation)
 
 
 def _request_error_detail(exc: Exception) -> str:
@@ -1022,7 +1128,7 @@ def create_chat_client(config: AppConfig | None = None) -> ChatClient:
         return NativeAgentClient(app_config)
     if llm.provider not in {"", "disabled", "ollama", "lmstudio", *_PROVIDER_KEY_ENVS}:
         raise AgentUnavailableError(f"Unsupported model connection: {llm.provider}")
-    max_retries = 0 if _request_deadline.get() is not None else llm.max_retries
+    max_retries = 0 if _has_review_model_profile() else llm.max_retries
     api_key = resolve_api_key(llm.api_key_env)
 
     if not api_key and llm.provider in _PROVIDER_KEY_ENVS:

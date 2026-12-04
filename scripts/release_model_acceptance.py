@@ -22,6 +22,8 @@ from unicodedata import normalize
 
 
 CASES = ("first", "continued", "large", "missing")
+CASE_DEADLINE_SECONDS = 600
+WORKER_TIMEOUT_SECONDS = CASE_DEADLINE_SECONDS + 30
 LARGE_SYMBOLS = ("000001", "000002", "000003", "000004", "000005", "000006", "000007", "000008", "000009", "002415")
 INSTRUMENT_NAMES = {"002415": "海康威视"}
 
@@ -88,9 +90,9 @@ _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
 _ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)|相对)\s*"
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
-_CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|额|率)"
+_CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|金额|额|率)"
 _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
-_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SUFFIX}")
+_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}")
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
@@ -98,12 +100,17 @@ _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
     rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
+_PRICE_QUOTED_BASE = re.compile(
+    rf"(?:相较于?|相比|相对|较|比)\s*(?P<day>{_DAY})(?:日)?\s*(?:的\s*)?收盘价?\s*"
+    rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
+)
 _DIRECTION_LABEL = re.compile(
     rf"^(?:(?:{_PRICE}\s*)?(?:变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
 )
 _STANDALONE_DIRECTION = re.compile(rf"^(?:实际上\s*)?(?:(?:并)?未|没有)?(?:呈)?(?:{_DIRECTION})(?=\W|$|\d|约|为)")
 _UNSUPPORTED_DAILY_STREAK = re.compile(rf"^(?:(?:两|2)(?:个交易)?[日天](?:都|均|连续|分别)|连续(?:两|2)(?:个交易)?[日天])(?:{_DIRECTION})")
 _PERCENT = re.compile(rf"({_NUMBER})\s*%")
+_RELATIVE_PRICE_PAIR = re.compile(rf"\s*[:=]?\s*({_NUMBER})\s*(?:相对|相比|较|比)\s*({_NUMBER})")
 _CALCULATION = re.compile(
     rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|即|左右|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
 )
@@ -115,6 +122,8 @@ _FORMULA_LABEL = re.compile(r"(?:^|(?<=\())计算(?:式|方式|如下)?\s*:\s*(?
 _PERCENT_SCALE = re.compile(r"\s*\)*\s*(?:×|\*|\\times|\\cdot)\s*(?P<value>100(?:\.0+)?\s*%)")
 _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
+_DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?|价差)\s*$")
+_PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*)?")
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
@@ -200,11 +209,20 @@ def price_claim_extent(clause, start, label_end):
     percentage = _PERCENT.search(clause, label_end)
     if not percentage:
         return start, label_end, len(clause)
-    calculation = _CALCULATION.match(clause, label_end)
+    pair = _RELATIVE_PRICE_PAIR.match(clause, label_end)
+    calculation = _CALCULATION.match(clause, pair.end() if pair else label_end)
     if calculation is not None and percentage.end() <= calculation.end():
         # Bind the amount to its label before reading any following commentary.
         return start, label_end, calculation.end()
     return None
+
+
+def stated_price_change_amount(clause, price):
+    if price is None or not _DIRECT_PRICE_CHANGE_LABEL.search(clause, price[0], price[1]):
+        return None
+    prefix = _PRICE_CHANGE_AMOUNT_PREFIX.match(clause, price[1], price[2])
+    amount = _AMOUNT.match(clause, prefix.end(), price[2])
+    return (prefix.groups(), amount) if amount and amount[2] in {"元", "元/股"} else None
 
 
 def report_clauses(text):
@@ -253,7 +271,7 @@ def report_clauses(text):
             direction_text = re.sub(rf"^{_COMPARISON}(?:{_PRICE}\s*)?", "", direction_text)
             direction = _STANDALONE_DIRECTION.match(direction_text)
             # A heading can introduce a numeric continuation, but cannot bind a different metric's claim.
-            assertions = list(_PRICE_ASSERTION.finditer(clause))
+            assertions = [*_PRICE_ASSERTION.finditer(clause), *_PRICE_QUOTED_BASE.finditer(clause)]
             if labelled:
                 assertions.append(labelled)
             boundaries = [match.span() for match in assertions]
@@ -282,6 +300,12 @@ def check_close_change(clauses, expected):
         ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
         require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
                 "closing-price change uses the wrong dates")
+        for baseline in _PRICE_QUOTED_BASE.finditer(clause):
+            require_close_unit(baseline["unit"])
+            require(baseline["day"] == expected[0][0] and Decimal(baseline["value"]) == start,
+                    "closing-price comparison uses an incorrect baseline")
+        if pair := _RELATIVE_PRICE_PAIR.match(clause, price[1], price[2]):
+            require(tuple(map(Decimal, pair.groups())) == (end, start), "closing-price change formula has incorrect operands")
         claim = clause[price[0]:price[2]]
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
         scale_spans = set()
@@ -294,6 +318,11 @@ def check_close_change(clauses, expected):
         if absolute:
             values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
+        if statement := stated_price_change_amount(clause, price):
+            operands, amount = statement
+            if operands[0] is not None:
+                require(tuple(map(Decimal, operands)) == (end, start), "closing-price change formula has incorrect operands")
+            require(Decimal(amount[1]) == end - start, "closing-price change amount is incorrect")
         shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(arithmetic)
                      if match.span() not in scale_spans)
         for match in re.finditer(_DIRECTION, claim):
@@ -307,28 +336,36 @@ def check_close_change(clauses, expected):
 
 
 def check_missing_revenue(clauses, expected, bar_count, symbol):
-    require(any(revenue and _REVENUE_GAP.search(clause) for clause, revenue, _ in clauses),
-            "report does not disclose the missing revenue")
     start, end = (price for _, price in expected)
     instrument = re.compile(rf"(?<!\d){re.escape(symbol)}\s*\({re.escape(INSTRUMENT_NAMES[symbol])}\)")
+    gap_subject = re.compile(rf"(?P<gap>缺少|未(?:能)?(?:取得|获取)到?)\s*(?:标的\s*)?{re.escape(symbol)}"
+                             rf"(?=\s*{_REVENUE_PERIOD}(?:全年|年度)?\s*(?:{_REVENUE.pattern}))")
+
+    def without_gap_subject(clause):
+        return instrument.sub("", gap_subject.sub(r"\g<gap>", clause))
+
+    require(any(revenue and _REVENUE_GAP.search(without_gap_subject(clause)) for clause, revenue, _ in clauses),
+            "report does not disclose the missing revenue")
     for clause, revenue, price in clauses:
         # Annual labels are time references. Remaining numbers in that scope have no revenue receipt,
         # including rows that inherit their currency unit from a heading or column name.
         if revenue or _TABLE_PERIOD.match(clause):
             require(not _REVENUE_MOVEMENT.search(clause), "report asserts a revenue movement with no source")
-            text = _PERIOD.sub("", _ANNUAL_PAIR.sub("", _TABLE_PERIOD.sub("", clause)))
-            text = instrument.sub("", text)
+            text = _PERIOD.sub("", _ANNUAL_PAIR.sub("", _TABLE_PERIOD.sub("", without_gap_subject(clause))))
             text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
             require(not re.search(_NUMBER, text), "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
         price_amounts = {start, end}
         if price is not None and _ABSOLUTE_CHANGE.match(clause[price[0]:]):
             price_amounts.add(end - start)
+        statement = stated_price_change_amount(clause, price)
         for amount in _AMOUNT.finditer(clause):
             value, unit = Decimal(amount[1]), amount[2]
             supported = (price is not None and price[1] <= amount.start() < price[2] and unit == "%") or (
                 not revenue and (price_label or price is not None) and unit in {"元", "元/股"} and value in price_amounts
             )
+            supported = supported or (statement is not None and statement[1].span(1) == amount.span(1)
+                                      and value == end - start)
             require(supported, "report gives a revenue figure or percentage with no source")
 
 
@@ -495,7 +532,7 @@ def worker(root, case, model, fact_model=""):
          patch("trade_compass_agent.ops.delivery.DeliveryRouter.deliver", deny_delivery), \
          patch("trade_compass_agent.web.api.load_app_config", lambda: config), \
          patch("trade_compass_agent.web.agent_api.load_app_config", lambda: config), \
-         llm_request_deadline(time.monotonic()+240):
+         llm_request_deadline(time.monotonic() + CASE_DEADLINE_SECONDS):
         runs = SqliteRunStore(config.data_dir/"scheduler.db")
         PromptJobExecutor(config, runs, tool_whitelist={expected_tool}).execute(job)
         run = runs.recent_runs(job_id="custom:"+job.id)[0]
@@ -551,6 +588,7 @@ def main():
               "fact_model": args.fact_model,
               "cases": [], "case_plan": list(CASES), "retries": 0, "business_tools": "synthetic frozen",
               "capability_profile": "executor whitelist: only each case's frozen query tool",
+              "case_deadline_seconds": CASE_DEADLINE_SECONDS, "worker_timeout_seconds": WORKER_TIMEOUT_SECONDS,
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     try:
         result.update(verify(wheel))
@@ -564,7 +602,7 @@ def main():
                     child = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()),
                         "--worker", case, "--wheel", str(wheel), "--output", str(root), "--model", args.model,
                         "--fact-model", args.fact_model],
-                        stdout=log, stderr=subprocess.STDOUT, timeout=270)
+                        stdout=log, stderr=subprocess.STDOUT, timeout=WORKER_TIMEOUT_SECONDS)
                     path = root/f"{case}-result.json"
                     entry = json.loads(path.read_text()) if path.exists() else {"case": case, "passed": False}
                     entry["passed"] = entry["passed"] and child.returncode == 0

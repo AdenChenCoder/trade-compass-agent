@@ -63,7 +63,7 @@ def test_procedure_extraction_prefers_patch_before_create():
 
 
 def test_procedure_extraction_uses_dreaming_skill_actor(monkeypatch, tmp_path):
-    from trade_compass_agent.config import AppConfig, LLMConfig
+    from trade_compass_agent.config import AppConfig
 
     captured = {}
 
@@ -72,16 +72,14 @@ def test_procedure_extraction_uses_dreaming_skill_actor(monkeypatch, tmp_path):
             captured["job_id"] = job_id
             captured["memory_actor"] = memory_actor
 
-        def run(self, prompt, *, timeout):
-            captured["timeout"] = timeout
+        def run(self, prompt):
             return "ok"
 
     monkeypatch.setattr("trade_compass_agent.ops.agent_session.ScheduledAgentSession", FakeSession)
 
-    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
-                       llm=LLMConfig(agent_timeout=3600))
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     assert run_procedure_extraction(config=config, strong_patterns=[]) == "ok"
-    assert captured == {"job_id": "dreaming-procedural", "memory_actor": "dreaming", "timeout": 3600}
+    assert captured == {"job_id": "dreaming-procedural", "memory_actor": "dreaming"}
 
     def test_mark_promoted(self, tmp_path: Path):
         store = self._make_store(tmp_path)
@@ -366,7 +364,7 @@ class TestDreamDiary:
 
 
 def test_dreaming_background_sessions_are_scoped_to_workflow_run(monkeypatch, tmp_path):
-    from trade_compass_agent.config import AppConfig, LLMConfig
+    from trade_compass_agent.config import AppConfig
     from trade_compass_agent.memory.dream_diary import run_dream_diary
     calls = []
 
@@ -374,13 +372,11 @@ def test_dreaming_background_sessions_are_scoped_to_workflow_run(monkeypatch, tm
         def __init__(self, config, **kwargs):
             calls.append(kwargs)
 
-        def run(self, prompt, *, timeout):
-            assert timeout == 3600
+        def run(self, prompt):
             return "finished"
 
     monkeypatch.setattr("trade_compass_agent.ops.agent_session.ScheduledAgentSession", FakeSession)
-    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
-                       llm=LLMConfig(agent_timeout=3600))
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     run_procedure_extraction(config, [], run_id="daily-run")
     run_procedure_extraction(config, [], weekly=True, run_id="weekly-run")
     run_dream_diary(config, "evidence", run_id="daily-run")
