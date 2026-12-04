@@ -355,7 +355,7 @@ it("keeps activities visible during text streaming and binds them once to the sa
     ],
   };
   const working: TurnActivity = { ...started, revision: 2,
-    entries: [{ ...started.entries[0], status: "ok" }, started.entries[1]] };
+    entries: [{ ...started.entries[0], status: "ok", result_summary: "000001 日线最新收盘 12.5" }, started.entries[1]] };
   const completed: TurnActivity = { ...working, revision: 3, outcome: "partial",
     entries: [working.entries[0], { ...working.entries[1], status: "error" }] };
 
@@ -366,8 +366,16 @@ it("keeps activities visible during text streaming and binds them once to the sa
   await emit("activity", working);
   await emit("activity", started); // A replay may overlap with existing snapshots.
   const rows = () => [...element.querySelectorAll('[aria-label="本轮进展"] li')].map(node => node.textContent);
-  expect(rows()).toEqual(["查询历史行情 · 000001已完成", "查询历史行情 · 000002进行中"]);
-  expect(element.textContent).toContain("正在整理");
+  expect(rows()).toEqual(["查询历史行情 · 000001已完成000001 日线最新收盘 12.5", "查询历史行情 · 000002进行中"]);
+  expect(element.querySelector('details:not([open])')?.textContent).toContain("最新收盘");
+  expect([...element.querySelectorAll('.chat-bubble-assistant')].slice(-1)[0]?.textContent).toBe("正在整理");
+  await emit("answer_snapshot", { text: "正在整理，续接正文" });
+  expect([...element.querySelectorAll('.chat-bubble-assistant')].slice(-1)[0]?.textContent).toBe("正在整理，续接正文");
+  await emit("reply_saved", { turn_id: completed.turn_id, summary: "第二只股票的资料缺失。", activity: completed, sections: [] });
+  await emit("activity", { ...working, revision: 4, phase: "正在整理本轮记忆", phase_kind: "learning" });
+  expect(element.textContent).not.toContain("正在整理本轮记忆");
+  expect(element.textContent).not.toContain("正在撰写回复");
+  expect([...element.querySelectorAll('.chat-bubble-assistant')].slice(-1)[0]?.textContent).toBe("第二只股票的资料缺失。");
 
   extraMessages = [
     { role: "user", content: "核对两只股票" },
@@ -375,13 +383,25 @@ it("keeps activities visible during text streaming and binds them once to the sa
   ];
   await emit("activity", completed);
   await emit("done", { turn_id: completed.turn_id, summary: "第二只股票的资料缺失。", ok: true, sections: [] });
-  await act(async () => { respond(Response.json({
+  expect(element.querySelector('button[title="停止"]')).toBeNull();
+  const priorResponse = respond;
+  const priorStream = submittedStream;
+  await draft("直接发送下一轮");
+  await submit();
+  expect(submittedStream).not.toBe(priorStream);
+
+  await act(async () => { priorResponse(Response.json({
     session_id: "original", turn_id: completed.turn_id, summary: "第二只股票的资料缺失。",
     sections: [], degraded: true, activity: completed,
   })); });
+  expect(element.querySelector('button[title="停止"]')).not.toBeNull();
+  await act(async () => { respond(Response.json({
+    session_id: "original", turn_id: "next-market-turn", summary: "下一轮回复", sections: [],
+  })); });
   await sync();
   expect(element.querySelectorAll('[aria-label="本轮进展"]')).toHaveLength(1);
-  expect(rows()).toEqual(["查询历史行情 · 000001已完成", "查询历史行情 · 000002失败"]);
+  expect(rows()).toEqual(["查询历史行情 · 000001已完成000001 日线最新收盘 12.5", "查询历史行情 · 000002失败"]);
+  expect(element.textContent).not.toContain("正在整理本轮记忆");
   expect(element.textContent?.match(/第二只股票的资料缺失。/g)).toHaveLength(1);
 });
 

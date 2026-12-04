@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from trade_compass_agent.config import AppConfig, load_app_config, update_scheduler_config
@@ -1215,7 +1216,8 @@ async def run_workflow_api(workflow_id: str, request: Request):
         raise HTTPException(status_code=422, detail="inputs must be an object")
     config = load_app_config()
     try:
-        output = run_workflow_asset_by_id(
+        output = await run_in_threadpool(
+            run_workflow_asset_by_id,
             workflow_id,
             inputs,
             config=config,

@@ -46,7 +46,6 @@ import {
 import type {
   ChatMessage as ChatMessageType,
   TurnActivity,
-  TurnSection,
 } from "@/lib/types";
 import { filterVisibleSections } from "@/lib/sections";
 import {
@@ -79,30 +78,6 @@ function extractUrls(text: string): string[] {
   const matches = text.match(URL_RE);
   if (!matches) return [];
   return [...new Set(matches.map((url) => url.replace(/[.,;:!?)]+$/, "")))];
-}
-
-function parseSectionFromEvent(d: Record<string, unknown>): TurnSection | null {
-  const nested = d.section as TurnSection | undefined;
-  if (nested?.title && nested?.content) {
-    return nested;
-  }
-  if (typeof d.title === "string" && typeof d.content === "string") {
-    return {
-      title: d.title,
-      content: d.content,
-      specialist: typeof d.specialist === "string" ? d.specialist : undefined,
-      symbols: Array.isArray(d.symbols) ? (d.symbols as string[]) : undefined,
-      kind:
-        typeof d.kind === "string"
-          ? (d.kind as TurnSection["kind"])
-          : undefined,
-      forecast_data:
-        d.forecast_data && typeof d.forecast_data === "object"
-          ? (d.forecast_data as TurnSection["forecast_data"])
-          : undefined,
-    };
-  }
-  return null;
 }
 
 const MESSAGE_PAGE_SIZE = 50;
@@ -180,8 +155,6 @@ export function AgentPage() {
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [activity, setActivity] = useState<TurnActivity | null>(null);
   const activityRef = useRef<TurnActivity | null>(null);
-  const [pendingSections, setPendingSections] = useState<TurnSection[]>([]);
-  const pendingSectionsRef = useRef<TurnSection[]>([]);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [readingAttachments, setReadingAttachments] = useState(false);
   const attachmentReadRef = useRef(false);
@@ -216,7 +189,7 @@ export function AgentPage() {
   const previousScrollTopRef = useRef(0);
   const [streamingMessage, setStreamingMessage] = useState<ChatMessageType | null>(null);
   const { connect, disconnect, onStatusChange } = useAgentSSE();
-  const activeTurnId = activity?.turn_id ?? resumeStream?.turnId;
+  const activeTurnId = activity?.turn_id ?? resumeStream?.turnId ?? (streaming ? turnIdRef.current : null);
   const activeReplySaved = activeTurnId != null && messages.some(message => message.turnId === activeTurnId);
   const stopLabel = stopStatus === "requesting" ? "正在请求停止…" : stopStatus === "stopping" ? "正在停止…" : null;
   const composerStatus = stopLabel ?? (streaming && streamStatus === "reconnecting" ? "连接中断，正在重连…" : null);
@@ -454,11 +427,9 @@ export function AgentPage() {
     activityRef.current = null;
     stopRequestRef.current = null;
     setStopStatus(null);
-    pendingSectionsRef.current = [];
     streamingIdRef.current = null;
     streamingContentRef.current = "";
     setActivity(null);
-    setPendingSections([]);
     setStreamingMessage(null);
   }, []);
 
@@ -474,7 +445,7 @@ export function AgentPage() {
     const latest = receipt ?? activityRef.current;
     const completedActivity = latest && latest.outcome !== "running" ? latest : undefined;
     const content = summary || streamingContentRef.current;
-    const visible = filterVisibleSections(sections ?? pendingSectionsRef.current);
+    const visible = filterVisibleSections(sections);
     if (hasAssistantPayload(content, visible)) {
       markAssistantDelivered(turnOutcomeRef.current);
       if (ok) markTurnSucceeded(turnOutcomeRef.current);
@@ -511,6 +482,22 @@ export function AgentPage() {
     if (url === sseUrlRef.current) return;
     sseUrlRef.current = url;
 
+    const showAnswer = (data: Record<string, unknown>, replace: boolean) => {
+      const chunk = typeof data.text === "string" ? data.text : "";
+      if (!chunk || data.final === true) return;
+      streamingContentRef.current = replace ? chunk : streamingContentRef.current + chunk;
+      if (!hasVisibleAnswerText(streamingContentRef.current)) return;
+      streamingIdRef.current ??= nextId();
+      setStreamingMessage({
+        id: streamingIdRef.current,
+        role: "assistant",
+        turnId: turnIdRef.current ?? undefined,
+        content: streamingContentRef.current,
+        timestamp: Date.now(),
+        streaming: true,
+      });
+      scrollToBottom();
+    };
     connect(url, {
       turn_started: (data) => {
         if (typeof data.turn_id === "string") turnIdRef.current = data.turn_id;
@@ -525,28 +512,30 @@ export function AgentPage() {
         setActivity(snapshot);
         scrollToBottom();
       },
-      delta: (d) => {
-        const chunk = typeof d.text === "string" ? d.text : "";
-        if (!chunk) return;
-        streamingContentRef.current += chunk;
-        if (!hasVisibleAnswerText(streamingContentRef.current)) return;
-        if (!streamingIdRef.current) streamingIdRef.current = nextId();
-        markAssistantDelivered(turnOutcomeRef.current);
-        setStreamingMessage({
-          id: streamingIdRef.current,
+      delta: data => showAnswer(data, false),
+      answer_snapshot: data => showAnswer(data, true),
+      reply_saved: (data) => {
+        const { summary, sections } = parseDonePayload(data);
+        const turnId = typeof data.turn_id === "string" ? data.turn_id : turnIdRef.current;
+        if (!turnId || !hasAssistantPayload(summary, sections)) return;
+        turnIdRef.current = turnId;
+        const savedActivity = data.activity as TurnActivity | undefined;
+        const visible = filterVisibleSections(sections);
+        const saved: ChatMessageType = {
+          id: streamingIdRef.current ?? nextId(),
+          turnId,
           role: "assistant",
-          content: streamingContentRef.current,
+          content: summary,
+          sections: visible.length ? visible : undefined,
+          activity: savedActivity ?? undefined,
           timestamp: Date.now(),
-          streaming: true,
-        });
-        scrollToBottom();
-      },
-      section: (d) => {
-        const section = parseSectionFromEvent(d);
-        if (section && filterVisibleSections([section]).length > 0) {
-          pendingSectionsRef.current = [...pendingSectionsRef.current, section];
-          setPendingSections(pendingSectionsRef.current);
-        }
+        };
+        markAssistantDelivered(turnOutcomeRef.current);
+        streamingContentRef.current = summary;
+        setStreamingMessage(null);
+        setRemoteBusy(true);
+        setMessages(previous => previous.some(message => message.turnId === turnId)
+          ? previous : [...stripErrorsAfterLastUser(previous), saved]);
         scrollToBottom();
       },
       done: (data) => settleTurn(data),
@@ -1017,19 +1006,8 @@ export function AgentPage() {
 
           {streaming && !activeReplySaved ? (
             <div className="space-y-3">
-              <ActivityTimeline activity={activity} running answering={streamingMessage !== null} />
+              <ActivityTimeline activity={activity} running />
               {streamingMessage ? <ChatMessage message={streamingMessage} /> : null}
-              {filterVisibleSections(pendingSections).map((section, i) => (
-                <div key={`pending-${i}`} className="opacity-80">
-                  <ChatMessage message={{
-                    id: `section-${i}`,
-                    role: "assistant",
-                    content: "",
-                    sections: [section],
-                    timestamp: Date.now(),
-                  }} />
-                </div>
-              ))}
             </div>
           ) : null}
 

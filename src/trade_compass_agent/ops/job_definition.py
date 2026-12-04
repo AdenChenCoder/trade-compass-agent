@@ -191,7 +191,7 @@ def _builtin_jobs(s, overrides: dict[str, tuple[str, ...]] | None = None) -> lis
         JobDefinition(
             id="postmarket",
             name="盘后归档",
-            description="审计摘要 + 记忆压缩 + 反思 + 交易日记 + Dreaming",
+            description="审计摘要 + 反思 + 知识维护 + 交易日记 + Dreaming",
             schedule=f"trading_day {s.postmarket_time}",
             workflow_id="postmarket_archive",
             agent_session="scheduler-postmarket-{date}",

@@ -185,6 +185,7 @@ html[data-theme] .account-card[data-selected="true"] { background: oklch(var(--s
   .welcome-brand { margin-bottom: 20px; }
   .agent-composer { padding: 10px 14px max(14px, env(safe-area-inset-bottom)); }
   .chat-bubble { max-width: 95%; padding: 14px; }
+  .chat-bubble-assistant:has(figure[aria-label]) { max-width: 100%; }
   .research-editor { padding: 18px; }
 }
 @media (max-width: 1023px) {

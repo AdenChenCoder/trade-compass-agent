@@ -284,7 +284,7 @@ def generate_review_correction(config: AppConfig, run_id: str, *, work_dir: Path
     replay, upstream = _replay_context(config, row, output)
     base = Path(tempfile.mkdtemp(prefix="compass-review-replay-", dir=work_dir))
     isolated = replace(config, data_dir=base / "data", memory_dir=base / "memory", data_provider="sample",
-                       agent=replace(config.agent, learning_enabled=False, llm_session_titles=False),
+                       agent=replace(config.agent, llm_session_titles=False),
                        scheduler=replace(config.scheduler, enabled=False, timezone=replay.period.evidence["timezone"]),
                        mobile=replace(config.mobile, enabled=False))
     from trade_compass_agent.runtime.tools.builtin_operations import agent_eod_reflection, agent_strategy_review

@@ -297,7 +297,7 @@ def test_background_summary_also_uses_non_thinking_mode(monkeypatch, tmp_path):
     assert calls[0].url.path == "/v1/completions"
 
 
-def test_legacy_learning_provider_preserves_thinking(monkeypatch, tmp_path):
+def test_legacy_provider_preserves_thinking(monkeypatch, tmp_path):
     requests = []
 
     def handler(request):
@@ -310,7 +310,7 @@ def test_legacy_learning_provider_preserves_thinking(monkeypatch, tmp_path):
     monkeypatch.setattr("trade_compass_agent.llm.providers._usage_http_client",
                         lambda: httpx.Client(transport=httpx.MockTransport(handler)))
     provider = create_llm_provider(provider="lmstudio", model="qwen3.5-35b-a3b", enabled=True, data_dir=tmp_path)
-    assert provider.complete(LLMRequest(prompt="summarize", purpose="memory_compaction")).text == "summary"
+    assert provider.complete(LLMRequest(prompt="summarize", purpose="summary")).text == "summary"
     assert requests[0].url.path == "/v1/chat/completions" and len(requests) == 1
 
 
@@ -601,15 +601,12 @@ def test_unreviewed_answer_does_not_create_a_trade_or_a_verified_claim(tmp_path,
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_kwargs: None)
     events = []
     monkeypatch.setattr(loop.AgentLoop, "_emit", lambda _self, event, data: events.append((event, data)))
-    learned = []
-    monkeypatch.setattr(loop, "curate_turn_insight", lambda **kwargs: learned.append(kwargs))
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     AutonomousTradingStore(config.data_dir).set_enabled(True)
     scheduled = ScheduledAgentSession(config, job_id="autonomous_trading")
     scheduled.run("检查并执行交易", timeout=5)
     assert not scheduled.degraded and scheduled.verification["status"] == "not_reviewed"
     assert not (config.data_dir / "paper_trades.jsonl").exists()
-    assert all(row["response"].verification["status"] == "not_reviewed" for row in learned)
     session = next((config.data_dir / "agent_sessions").glob("*.jsonl"))
     assert claim in session.read_text()
     assert any(event == "delta" and claim in data.get("text", "") for event, data in events)

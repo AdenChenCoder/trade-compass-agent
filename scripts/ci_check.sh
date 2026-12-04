@@ -16,8 +16,6 @@ fi
   scripts/release_acceptance.py \
   scripts/release_model_acceptance.py \
   scripts/report_narrative_acceptance.py \
-  scripts/report_learning_acceptance.py \
-  tests/test_report_learning.py \
   tests/test_release_acceptance_gate.py \
   tests/conftest.py \
   tests/test_unit_model_isolation.py \
@@ -70,7 +68,7 @@ fi
   tests/test_report_transport.py \
   tests/test_report_scheduler_contract.py \
   tests/test_report_delivery_policy.py \
-  tests/test_history_learning_policy.py \
+  tests/test_memory_write_policy.py \
   tests/test_report_incident_annotations.py \
   tests/report_contract_helpers.py \
   src/trade_compass_agent/runtime/report_contract.py \
@@ -83,7 +81,7 @@ fi
   src/trade_compass_agent/runtime/report_reading.py \
   src/trade_compass_agent/runtime/report_transport.py \
   tests/test_tool_evidence_boundaries.py \
-  tests/test_learning_archive.py \
+  tests/test_postmarket_archive.py \
   tests/test_review_nudge_persistence.py \
   tests/test_native_vision_boundary.py \
   tests/test_native_image_input.py \

@@ -5,8 +5,9 @@ export interface TurnSection {
   content: string;
   specialist?: string;
   symbols?: string[];
-  kind?: "summary" | "narrative" | "tool" | "json" | "raw";
+  kind?: "summary" | "chart" | "narrative" | "tool" | "json" | "raw";
   forecast_data?: ForecastPayload;
+  chart_data?: { timeframe: string; bars: Bar[] };
 }
 
 export interface TurnResponse {
@@ -61,6 +62,7 @@ export interface ActivityEntry {
   label: string;
   status: "running" | "ok" | "error" | "partial" | "stopped" | "unknown";
   duration_ms?: number;
+  result_summary?: string;
 }
 
 export interface TurnActivity {
@@ -68,6 +70,7 @@ export interface TurnActivity {
   revision: number;
   entries: ActivityEntry[];
   phase: string | null;
+  phase_kind?: string | null;
   data_insufficient?: boolean;
   outcome: "running" | "done" | "partial" | "failed" | "stopped";
 }

@@ -131,6 +131,7 @@ class TurnSectionPayload(BaseModel):
     symbols: list[str] = Field(default_factory=list)
     kind: str | None = None
     forecast_data: dict | None = None
+    chart_data: dict | None = None
 
 
 class TurnResponsePayload(BaseModel):
@@ -204,6 +205,7 @@ class SessionSectionPayload(BaseModel):
     symbols: list[str] = Field(default_factory=list)
     kind: str | None = None
     forecast_data: dict | None = None
+    chart_data: dict | None = None
 
 
 class ToolCallPayload(BaseModel):
@@ -321,16 +323,15 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
     started_at = datetime.now(timezone.utc).isoformat()
     activity = TurnActivity(turn_id)
     event_lock = threading.Lock()
-    stream_finished = False
+    terminal_events: list[TurnEvent] = []
 
     def finish_activity(outcome: str, data_insufficient: bool = False) -> dict | None:
         with event_lock:
             return activity.finish(outcome, data_insufficient)
 
     def capture(evt: TurnEvent, *, record_trace: bool = True) -> None:
-        nonlocal stream_finished
         with event_lock:
-            if stream_finished:
+            if terminal_events:
                 return
             events.append(evt)
             if record_trace and trace_writer is not None:
@@ -342,20 +343,32 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
                 snapshot = activity.finish(outcome, verification.get("data") == "insufficient")
             else:
                 snapshot = activity.snapshot() if activity.record(evt) else None
+            outgoing = []
             if snapshot:
-                _publish_stream(session_id, TurnEvent(
-                    event="activity", data={**snapshot, "stream_key": stream_key}))
+                outgoing.append(TurnEvent(event="activity", data={**snapshot, "stream_key": stream_key}))
             data = {**evt.data, "turn_id": turn_id, "stream_key": stream_key}
             # The session stream owns replay IDs. Loop trace IDs are local to a turn.
-            _publish_stream(session_id, TurnEvent(event=evt.event, data=data))
-            stream_finished = outcome is not None
+            outgoing.append(TurnEvent(event=evt.event, data=data))
+            if outcome:
+                terminal_events.extend(outgoing)
+            else:
+                for event in outgoing:
+                    _publish_stream(session_id, event)
+
+    def publish_terminal() -> None:
+        for event in terminal_events:
+            _publish_stream(session_id, event)
 
     try:
         _buffer_for_session(session_id).clear()
         config = load_app_config()
         trace_writer = TurnTraceWriter(config.data_dir / "runs" / turn_id)
         agent_loop = _loop_for_session(session_id, capture)
-        agent_loop.activity_snapshot = finish_activity
+        def saved_activity(outcome: str, data_insufficient: bool = False) -> dict | None:
+            with event_lock:
+                return activity.snapshot(outcome, data_insufficient)
+
+        agent_loop.activity_snapshot = saved_activity
         attachments = [a.model_dump(exclude_none=True) for a in (body.attachments or [])]
         result = agent_loop.run_turn(
             body.message,
@@ -379,7 +392,9 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
             event="error", data={"message": f"Agent turn failed: {exc}", "ok": False}), record_trace=False)
         raise HTTPException(status_code=502, detail=f"Agent turn failed: {exc}") from exc
     finally:
-        registry.unregister(turn_id)
+        # The loop has released its session write guard before the terminal
+        # stream event enables sending the next turn.
+        registry.unregister(turn_id, publish_terminal=publish_terminal)
 
     write_run_card(
         config.data_dir / "runs",
@@ -412,6 +427,7 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
                 symbols=list(s.symbols),
                 kind=s.kind,
                 forecast_data=s.forecast_data,
+                chart_data=s.chart_data,
             )
             for s in result.sections
         ],
@@ -456,7 +472,9 @@ def _record_audit_turn(
         if s.specialist:
             specialists.append(s.specialist)
     for evt in events:
-        if evt.event == "specialist_done":
+        if evt.event == "tool_end":
+            symbols.extend(evt.data.get("symbols", ()))
+        elif evt.event == "specialist_done":
             name = evt.data.get("specialist")
             if name and name not in specialists:
                 specialists.append(name)
@@ -597,6 +615,7 @@ def _session_message_payload(message, *, include_activity=False) -> SessionMessa
                 symbols=list(section.get("symbols") or []),
                 kind=section.get("kind"),
                 forecast_data=section.get("forecast_data"),
+                chart_data=section.get("chart_data"),
             )
             for section in message.sections
             if isinstance(section, dict)

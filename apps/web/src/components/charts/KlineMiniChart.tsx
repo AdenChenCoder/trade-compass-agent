@@ -34,6 +34,7 @@ interface KlineMiniChartProps {
   showMA?: boolean;
   showBollinger?: boolean;
   forecast?: ForecastOverlay;
+  savedBars?: Bar[];
 }
 
 function formatDate(iso: string): string {
@@ -84,6 +85,7 @@ export function KlineMiniChart({
   showMA = true,
   showBollinger = false,
   forecast,
+  savedBars,
 }: KlineMiniChartProps) {
   const appearance = useAppearance();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -114,13 +116,13 @@ export function KlineMiniChart({
   const barsQuery = useQuery({
     queryKey: ["bars", symbol, timeframe, limit],
     queryFn: ({ signal }) => fetchBars(symbol, timeframe, limit, signal),
-    enabled: shouldLoad && Boolean(symbol.trim()),
+    enabled: shouldLoad && savedBars === undefined && Boolean(symbol.trim()),
     retry: false,
     staleTime: 5 * 60_000,
     gcTime: 30 * 60_000,
   });
 
-  const bars = barsQuery.data?.bars;
+  const bars = savedBars ?? barsQuery.data?.bars;
   const hasBars = Boolean(bars?.length);
   useEffect(() => {
     if (!hasBars) return;
@@ -381,7 +383,7 @@ export function KlineMiniChart({
     );
   }
 
-  if (barsQuery.isLoading) {
+  if (!savedBars && barsQuery.isLoading) {
     return (
       <div
         ref={visibilityRef}
@@ -394,7 +396,7 @@ export function KlineMiniChart({
     );
   }
 
-  if (barsQuery.isError && !bars?.length) {
+  if (!savedBars && barsQuery.isError && !bars?.length) {
     return <QueryNotice title="行情加载失败" error={barsQuery.error} retry={() => void barsQuery.refetch()} />;
   }
 
@@ -425,9 +427,9 @@ export function KlineMiniChart({
               : ""}
           </span>
         ) : null}
-        {barsQuery.data?.provider_name ? ` · ${barsQuery.data.provider_name}` : ""}
+        {!savedBars && barsQuery.data?.provider_name ? ` · ${barsQuery.data.provider_name}` : ""}
       </div>
-      {barsQuery.isError ? <QueryNotice title="行情更新失败，正在显示上次读取的数据" error={barsQuery.error} retry={() => void barsQuery.refetch()} /> : null}
+      {!savedBars && barsQuery.isError ? <QueryNotice title="行情更新失败，正在显示上次读取的数据" error={barsQuery.error} retry={() => void barsQuery.refetch()} /> : null}
       <div ref={containerRef} className="kline-canvas" style={{ width: "100%", height }} />
     </div>
   );

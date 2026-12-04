@@ -451,12 +451,6 @@ def run_setup_wizard(
         default=bool(privacy_raw.get("allow_external_llm_memory", False)),
     )
     raw["privacy"] = privacy_raw
-    if provider != "disabled":
-        agent_raw["learning_enabled"] = ui.confirm(
-            "启用对话后学习（需同时允许外部 LLM 记忆）",
-            default=bool(agent_raw.get("learning_enabled", False)),
-        )
-    raw["agent"] = agent_raw
 
     ui.write("\n配置摘要（密钥已隐藏）")
     display_model = model or ("默认模型" if provider in {"codex"} else "disabled")

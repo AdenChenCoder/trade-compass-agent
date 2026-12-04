@@ -20,7 +20,7 @@ def test_publication_status_survives_workflow_persistence_and_api_reopen(tmp_pat
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="disabled"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
     original_execute = ToolRegistry.execute
-    calls, model_calls, learned = [], [], []
+    calls, model_calls = [], []
     def execute(self, name, arguments):
         if name.startswith("builtin."):
             return original_execute(self, name, arguments)
@@ -51,7 +51,6 @@ def test_publication_status_survives_workflow_persistence_and_api_reopen(tmp_pat
         return ChatCompletion(content=None, tool_calls=[ToolCall("read", "get_bars", '{"symbol":"002415"}')])
     monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(stream_complete=stream))
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
-    monkeypatch.setattr(loop, "curate_turn_insight", lambda **kw: learned.append(kw))
     monkeypatch.setattr(ToolRegistry, "execute", execute)
     manifest = load_workflow_asset(BUILTIN_WORKFLOW_DIR / "close_check" / "workflow.yaml")
     step = replace(manifest.steps[-1], depends_on=(), with_inputs={"as_of": "{inputs.as_of}", "run_id": "{inputs.run_id}"})
@@ -67,8 +66,6 @@ def test_publication_status_survives_workflow_persistence_and_api_reopen(tmp_pat
     assert verified["status"] == ("incomplete" if mode == "source_failed" else "not_reviewed")
     assert bool(result.get("degraded")) is (mode == "source_failed")
     assert "Agent 执行失败" not in data["analysis"]
-    if mode == "source_failed":
-        assert not learned
     assert model_calls == []
     assert data["analysis"].startswith("002415当前价格35.17，一旦跌破MA5就重新评估。")
     session_id = data["session_id"]

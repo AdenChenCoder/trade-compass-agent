@@ -15,7 +15,7 @@ from trade_compass_agent.runtime.tools import dispatch
 @pytest.mark.parametrize("backend", ["api", "native"])
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("failure", ["exception", "structured", "empty"])
-def test_failed_specialist_reaches_http_without_learning(client, tmp_path, monkeypatch, backend, count, failure):
+def test_failed_specialist_reaches_http_without_background_review(client, tmp_path, monkeypatch, backend, count, failure):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     if backend == "native":
         config = replace(config, llm=replace(config.llm, provider="codex"))
@@ -35,8 +35,7 @@ def test_failed_specialist_reaches_http_without_learning(client, tmp_path, monke
 
     monkeypatch.setattr(dispatch, "run_specialist", specialist)
     monkeypatch.setattr(dispatch, "build_situation_summary", lambda _: "隔离研究上下文")
-    learned, reviews, events = [], [], []
-    monkeypatch.setattr(loop_module, "curate_turn_insight", lambda **kw: learned.append(kw))
+    reviews, events = [], []
     monkeypatch.setattr(loop_module.AgentLoop, "_maybe_background_review", lambda *a, **kw: reviews.append(kw))
 
     class ApiClient:
@@ -65,7 +64,7 @@ def test_failed_specialist_reaches_http_without_learning(client, tmp_path, monke
     body = response.json()
     assert body["degraded"] is True
     assert body["warnings"] and "专家" in body["summary"]
-    assert not learned and not reviews
+    assert not reviews
     assert events[-1].event == "done" and events[-1].data["degraded"] is True
     visible = client.get("/api/agent/sessions/failed-child/messages").json()
     assert visible["messages"][-1]["content"] == body["summary"]

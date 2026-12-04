@@ -18,6 +18,7 @@ class TurnSection:
     symbols: list[str] = field(default_factory=list)
     kind: str | None = None
     forecast_data: dict | None = None
+    chart_data: dict | None = None
 
 
 @dataclass(frozen=True)

@@ -191,13 +191,13 @@ def test_single_call_budget_and_unknown_failure_are_distinct(budget_config, monk
     assert len([c for c in protocol(budget_config) if c.get("method") == "turn/start"]) == previous + 1
 
 
-def test_incomplete_specialist_result_is_not_learned_as_complete(budget_config, monkeypatch):
+def test_incomplete_specialist_result_skips_background_review(budget_config, monkeypatch):
     monkeypatch.setenv("FAKE_TOOL", "dispatch_specialists")
     loop = AgentLoop.from_config(budget_config)
     monkeypatch.setattr(loop._tools, "_execute", lambda *args: json.dumps({"results": [{"output": json.dumps({
         "report_markdown": "部分结果", "incomplete_reason": "专家任务未全部完成：工具预算已用尽。"})}]}))
-    monkeypatch.setattr("trade_compass_agent.runtime.loop.curate_turn_insight",
-                        lambda **kw: pytest.fail("Partial research must not enter automatic learning"))
+    monkeypatch.setattr(loop, "_maybe_background_review",
+                        lambda *args, **kwargs: pytest.fail("Partial research must not enter background review"))
     response = loop.run_turn("研究走势")
     assert response.degraded
     assert any("专家任务未全部完成" in warning for warning in response.warnings)

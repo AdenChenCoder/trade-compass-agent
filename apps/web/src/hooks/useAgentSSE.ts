@@ -20,6 +20,8 @@ const AGENT_SSE_EVENTS = [
   "skill_loaded",
   "status",
   "delta",
+  "answer_snapshot",
+  "reply_saved",
   "done",
   "interrupted",
   "error",

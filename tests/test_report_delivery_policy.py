@@ -1,15 +1,15 @@
 """Delivery is independent of admission to reusable knowledge."""
 import json
-from dataclasses import replace
 
 import pytest
 
-from trade_compass_agent.config import AppConfig
-from trade_compass_agent.runtime.learning import curate_turn_insight
+from trade_compass_agent.config import AgentConfig, AppConfig
+from trade_compass_agent.llm.providers import ChatCompletion
+from trade_compass_agent.ops.agent_session import ScheduledAgentSession
+from trade_compass_agent.runtime import loop
 from trade_compass_agent.runtime.report_contract import combine_verifications, incomplete
 from trade_compass_agent.runtime.report_publication import persist_publication, publish_task_report
 from trade_compass_agent.runtime.tools.memory import tool_search_memory
-from trade_compass_agent.runtime.types import TurnResponse
 
 
 @pytest.mark.parametrize('text', [
@@ -45,30 +45,35 @@ def test_delivery_preserves_real_uncertain_execution(tmp_path):
     assert incomplete(combined) and combined['review_status'] == 'not_requested'
 
 
-@pytest.mark.parametrize('supported', [False, True])
-def test_unreviewed_answer_requires_new_strict_review_before_searchable_memory(tmp_path, supported):
-    from test_report_learning import RECEIPTS, reply
 
-    config = AppConfig(data_dir=tmp_path/'data', memory_dir=tmp_path/'memory')
-    config = replace(config, agent=replace(config.agent, learning_enabled=True), allow_external_llm_memory=True)
-    result = publish_task_report(task='比较收盘价', draft='随意写出的结论不构成事实依据。',
-        tool_results=RECEIPTS, run_scope='ordinary', run_id='owned-run')
-    reference = {**result.verification, **persist_publication(config.data_dir, result)}
-    response = TurnResponse(session_id='source', summary=result.text, verification=reference)
-    calls = []
+@pytest.mark.parametrize(("job", "actor"), [
+    ("agent-report", "scheduler"),
+    ("background-review", "background_review"),
+    ("dreaming-diary", "scheduler"),
+])
+def test_scheduled_agent_saves_reply_without_follow_up_learning(tmp_path, monkeypatch, job, actor):
+    config = AppConfig(
+        data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+        agent=AgentConfig(learning_enabled=True, llm_session_titles=False),
+        allow_external_llm_memory=True,
+    )
+    original = "已比较两个观察日。"
+    model_inputs = []
 
-    def review(system, user):
-        payload = json.loads(user)
-        calls.append(payload)
-        if not supported:
-            return 'invalid review response'
-        return reply(system, user)
+    class Client:
+        def stream_complete(self, messages, **kwargs):
+            model_inputs.append(messages[-1].content)
+            return ChatCompletion(content=original)
 
-    path = curate_turn_insight(config=config, user_message='比较收盘价', response=response,
-        report_run_id='owned-run', report_call=review)
-    assert calls
-    assert bool(path) is supported
-    memories = json.loads(tool_search_memory(config.memory_dir, '002415'))['results']
-    assert bool(memories) is supported
-    assert all(result.text not in row.get('content', '') for row in memories)
-    assert result.verification['status'] == 'not_reviewed'
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: Client())
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    scheduled = ScheduledAgentSession(config, job_id=job, memory_actor=actor, tool_whitelist=set())
+    text = scheduled.run("比较两个观察日", timeout=5)
+
+    assert text == original
+    assert len(model_inputs) == 1
+    reopened = loop.AgentLoop.from_config(config).session_store.load(scheduled.session_id)
+    assert reopened.messages[-1].content == original
+    assert reopened.messages[-1].verification["artifact_id"] == scheduled.verification["artifact_id"]
+    assert not (config.data_dir / "learning_reviews").exists()
+    assert json.loads(tool_search_memory(config.memory_dir, original))["results"] == []

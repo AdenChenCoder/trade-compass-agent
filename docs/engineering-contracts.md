@@ -689,27 +689,17 @@ Regression entry points:
 
 ## Memory and learning lifecycle
 
-- Automatic learning first reopens a run-owned saved historical report and its
-  original records, checking identity/digest without rewriting it. It proposes
-  one useful lesson, then reviews only that candidate's quality against the
-  historical source: faithfulness, usefulness, scope, conditions and uncertainty.
-  Historical dates remain historical; no current-day requirement is invented.
-  A historical report with no market receipts can still contain a useful lesson.
-  Only accepted learning candidates enter the searchable insights archive.
-  Failed/unavailable learning leaves the delivered answer and source history
-  intact. Diagnostics belong under the data root, not the memory archive.
-- The historical-learning reviewer is separate from direct write tools.
-  The new all-memory factual review is removed; existing memory/knowledge/skill
-  validation is retained at its original scope. User preferences can again use
-  the pre-existing interactive write path without a market-evidence catalogue.
-- Memory compaction selects complete source records rather than rewriting their
-  factual content. Keep source paths and qualifications, exclude earlier compactions
-  from new selections, and deduplicate identical extracts. Original records remain
-  accessible. Unavailable/invalid selection may retain a bounded extract of recent
-  records, never model-supplied replacement prose. It is historical recall, not
-  fresh market/execution evidence. Indexed and fallback lookup preserve complete
-  content within the consumer budget and explicitly mark oversized results;
-  bootstrap context must not silently cut the qualifications off selected records.
+- Publishing and saving a turn completes its reply without automatically
+  extracting new lessons from the report. Background review and Dreaming handle
+  their own candidates and evidence. Existing insights remain searchable, and
+  interactive memory and Skill writes keep their own validation and user controls.
+- The postmarket workflow resolves reflections before curating knowledge and
+  saves the trading journal before Dreaming gathers session summaries. It does
+  not generate periodic extracts from the memory tree. Original memory and
+  existing extracts remain readable as historical records, including their source
+  paths and qualifications. Indexed and fallback lookup preserve complete content
+  within the consumer budget and explicitly mark oversized results. Bootstrap
+  context must not silently cut the qualifications off selected records.
 - Explicit dates constrain recall without deleting history. Exact phrase matches
   must reach the matching record before loose search matches. Repeated recalled
   content must not crowd out independent evidence; verify returned content after
@@ -727,15 +717,14 @@ Regression entry points:
 - Persist each source task before serializing review execution. Busy workers must
   not discard inputs. New batches stay bounded while valid older checkpoints
   remain reusable. Review nudges belong to each conversation and survive new Web
-  runtimes and restart. Published learning archives are indexed; stopping learning
-  preserves the main answer without duplicating it.
+  runtimes and restart. Existing insights and extracts remain indexed.
 
 Regression entry points:
 [recall](../tests/test_memory_recall.py),
 [review progress](../tests/test_memory_review_progress.py),
 [concurrent review](../tests/test_background_review.py),
 [learning evidence](../tests/test_learning_evidence_boundaries.py),
-[archives](../tests/test_learning_archive.py),
+[archives](../tests/test_postmarket_archive.py),
 [persistent nudges](../tests/test_review_nudge_persistence.py).
 
 ## Execution budgets and sessions
@@ -821,7 +810,14 @@ Regression entry points:
   Scope stream replay and cancellation to that turn. Keep text from tool-enabled
   responses private until it is identified as the answer. Tool-round text remains
   available to model context and is excluded from the display projection for new
-  records. Reopening a session shows the same delivered reply and terminal progress.
+  records. Where the adapter declares an answer-only request, send its actual
+  text chunks. Publish the saved reply and terminal progress after persistence.
+  Tool summaries stay with their receipts. Each chart-bearing tool result in the
+  current turn supplies its own final attachment, with the symbol and timeframe
+  from that result. Data-only bar queries stay in the tool activity. Forecast
+  attachments use the history and predicted bars from the same tool result.
+  Record tool evidence in audit independently of which charts are displayed.
+  Reopening shows the same delivered reply and terminal progress.
 - Development instructions do not belong in workbench replies. User-facing states
   preserve drafts, authorization and current work across updates; unresolved
   startup state must not masquerade as confirmed empty or signed-out state.

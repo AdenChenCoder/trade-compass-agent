@@ -96,8 +96,11 @@ export function ChatMessage({
   const visibleSections =
     message.role === "assistant" ? filterVisibleSections(message.sections) : [];
   const renderedSections = visibleSections.filter(sectionRendersContent);
+  const hasFinalChart = renderedSections.some(section => section.kind === "chart");
 
-  const forecastChart = useForecastChart(message.content, message.role);
+  const forecastChart = useForecastChart(
+    !message.turnId && !isStreaming ? message.content : "", message.role,
+  );
 
   if (
     message.role === "assistant" &&
@@ -117,7 +120,8 @@ export function ChatMessage({
     >
       <div
         className={cn(
-          "chat-bubble max-w-[90%] text-sm leading-relaxed",
+          "chat-bubble text-sm leading-relaxed",
+          hasFinalChart ? "w-full min-w-0" : "max-w-[90%]",
           isUser && "chat-bubble-user bg-primary text-primary-foreground",
           !isUser && !isError && "chat-bubble-assistant border bg-card",
           isError && "border border-destructive/40 bg-destructive/10 text-destructive",

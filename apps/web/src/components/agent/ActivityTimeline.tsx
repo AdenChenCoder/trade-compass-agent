@@ -15,36 +15,56 @@ const statusLabels: Record<ActivityEntry["status"], string> = {
 function ActivityItem({ entry }: { entry: ActivityEntry }) {
   const needsAttention = entry.status === "error" || entry.status === "unknown" || entry.status === "partial";
   const Icon = entry.status === "running" ? Loader2 : needsAttention || entry.status === "stopped" ? CircleAlert : Check;
-  return (
-    <li className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 py-1">
+  const itemClass = "grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 py-1";
+  const row = (
+    <>
       <Icon
         aria-hidden="true"
         className={cn("mt-0.5 h-3.5 w-3.5", entry.status === "running" ? "text-primary motion-safe:animate-spin" : "text-muted-foreground")}
       />
-      <span className="min-w-0 [overflow-wrap:anywhere]">{entry.label}</span>
+      <span className="flex min-w-0 items-start gap-1 [overflow-wrap:anywhere]">
+        {entry.label}
+        {entry.result_summary ? <ChevronRight aria-hidden="true" className="mt-1 h-3 w-3 shrink-0 text-muted-foreground group-open/result:rotate-90" /> : null}
+      </span>
       <span className={cn("whitespace-nowrap text-xs leading-5 text-muted-foreground", (needsAttention || entry.status === "running") && "font-medium text-foreground")}>
         {statusLabels[entry.status]}
         {entry.duration_ms != null && entry.duration_ms >= 1000 ? (
           <span className="ml-2 hidden tabular-nums sm:inline">{(entry.duration_ms / 1000).toFixed(1)} 秒</span>
         ) : null}
       </span>
+    </>
+  );
+  return entry.result_summary ? (
+    <li>
+      <details className="group/result">
+        <summary className={cn(itemClass, "cursor-pointer list-none rounded px-1 -mx-1 hover:bg-muted/50 focus-visible:outline focus-visible:outline-ring [&::-webkit-details-marker]:hidden")}>
+          {row}
+        </summary>
+        <p className="ml-5 py-1 text-xs leading-5 text-muted-foreground [overflow-wrap:anywhere]">{entry.result_summary}</p>
+      </details>
     </li>
+  ) : <li className={itemClass}>{row}</li>;
+}
+
+export function ActivityPhase({ label }: { label: string }) {
+  return (
+    <div role="status" className="flex items-center gap-2 py-1 text-sm text-muted-foreground">
+      <Loader2 aria-hidden="true" className="h-3.5 w-3.5 motion-safe:animate-spin" />
+      {label}…
+    </div>
   );
 }
 
 export function ActivityTimeline({
   activity,
   running = false,
-  answering = false,
 }: {
   activity?: TurnActivity | null;
   running?: boolean;
-  answering?: boolean;
 }) {
   const entries = activity?.entries ?? [];
   const active = entries.filter(entry => entry.status === "running");
-  const pendingLabel = running && (answering ? "正在回复"
-    : (activity?.phase ?? (active.length === 0 ? "正在处理" : null)));
+  const pendingLabel = running && (activity?.phase ?? (active.length === 0 ? "正在处理" : null));
   const outcomeLabel = activity?.outcome === "partial"
     ? (activity.data_insufficient ? "数据不足" : "本轮仅完成部分内容")
     : null;
@@ -59,8 +79,8 @@ export function ActivityTimeline({
 
   return (
     <div className="my-2 w-full max-w-lg pl-1 text-sm" role="group" aria-label="本轮进展">
-      {running ? <span role="status" className="sr-only">
-        {pendingLabel || (active.length === 1 ? `${active[0].label}，进行中` : `${active.length} 项正在进行`)}
+      {running && !pendingLabel && active.length ? <span role="status" className="sr-only">
+        {active.length === 1 ? `${active[0].label}，进行中` : `${active.length} 项正在进行`}
       </span> : null}
       {groups.map(group => {
         const foldedCount = group[0].status === "ok" ? (running ? Math.max(0, group.length - 2) : group.length) : 0;
@@ -79,12 +99,7 @@ export function ActivityTimeline({
           </div>
         );
       })}
-      {pendingLabel ? (
-        <div aria-hidden="true" className="flex items-center gap-2 py-1 text-muted-foreground">
-          <Loader2 aria-hidden="true" className="h-3.5 w-3.5 motion-safe:animate-spin" />
-          {pendingLabel}…
-        </div>
-      ) : null}
+      {pendingLabel ? <ActivityPhase label={pendingLabel} /> : null}
       {outcomeLabel ? <p className="py-1 text-xs font-medium">{outcomeLabel}</p> : null}
     </div>
   );

@@ -81,7 +81,6 @@ memory:
 agent:
   require_llm: true
   max_tool_rounds: 60
-  learning_enabled: false
   multimodal: true
   llm_session_titles: false
 context_compression:

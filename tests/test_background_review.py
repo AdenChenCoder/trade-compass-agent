@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from trade_compass_agent.config import AgentConfig, AppConfig, LLMConfig
+from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.ops.run_store import SqliteRunStore
 from trade_compass_agent.runtime.background_review import (
     is_committed_mutation, spawn_background_review, _run_review_agent_loop, _review_context,
@@ -61,18 +61,6 @@ def test_privacy_opt_out_does_not_start_or_resume_background_review(tmp_path, mo
                         lambda *a, **k: calls.append("resume"))
     AgentLoop.from_config(config)._maybe_background_review([ChatMessage(role="user", content="检查")])
     assert calls == []
-
-
-def test_privacy_opt_out_skips_llm_memory_compaction(tmp_path, monkeypatch):
-    from trade_compass_agent.memory.tree.storage import MemoryTreeStore
-    from trade_compass_agent.runtime.learning import compact_memory_summary
-
-    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "vault",
-                       agent=AgentConfig(learning_enabled=True), allow_external_llm_memory=False)
-    MemoryTreeStore(config.memory_dir).write("insights", "待整理的交易观察")
-    monkeypatch.setattr("trade_compass_agent.runtime.learning.create_llm_provider",
-                        lambda **kwargs: pytest.fail("privacy opt-out called external LLM"))
-    assert compact_memory_summary(config) is None
 
 
 @pytest.mark.parametrize("hold_second", [False, True])
