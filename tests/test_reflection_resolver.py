@@ -12,6 +12,7 @@ from dataclasses import replace
 import pytest
 
 from trade_compass_agent.config import AppConfig
+from trade_compass_agent.domain import AccountKind, PaperTrade
 from trade_compass_agent.ops.reflection import JobReflection, PendingReflection
 from trade_compass_agent.ops.reflection_resolver import (
     extract_alerts,
@@ -19,6 +20,7 @@ from trade_compass_agent.ops.reflection_resolver import (
     resolve_all_job_reflections,
     resolve_pending_with_market,
 )
+from trade_compass_agent.portfolio import JsonPaperPortfolio
 
 
 @pytest.fixture
@@ -82,8 +84,8 @@ class TestResolvePendingWithMarket:
             predictions={
                 "mark_to_market": {
                     "positions": [
-                        {"symbol": "600183", "pnl_pct": 10.0},
-                        {"symbol": "601138", "pnl_pct": -5.0},
+                        {"symbol": "600183", "pnl_pct": 10.0, "entry_trade_ids": ["hold"]},
+                        {"symbol": "601138", "pnl_pct": -5.0, "entry_trade_ids": ["sold"]},
                     ],
                 },
                 "exit_check": {"alerts": ["600183 盈利10.0%，考虑止盈"]},
@@ -92,14 +94,14 @@ class TestResolvePendingWithMarket:
         )
 
         monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 6, 10))
-        pos_600183 = MagicMock(symbol="600183", avg_cost=100.0, last_price=125.0)
-
-        monkeypatch.setattr(
-            "trade_compass_agent.portfolio.JsonPaperPortfolio",
-            lambda *a, **k: MagicMock(
-                positions_with_market_prices=lambda provider: [pos_600183],
-            ),
-        )
+        ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+        for symbol, trade_id, side, stamp in (("600183", "hold", "buy", 1), ("601138", "sold", "buy", 1),
+                                              ("601138", "exit", "sell", 2)):
+            ledger.record(PaperTrade(symbol=symbol, account=AccountKind.SHORT_STOCK, quantity=100, price=100,
+                                     timestamp=datetime(2026, 6, stamp, 10), reason="fixture", side=side,
+                                     trade_id=trade_id))
+        monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices",
+                            lambda self, provider: [replace(p, last_price=125, price_is_fresh=True) for p in self.positions()])
         monkeypatch.setattr(
             "trade_compass_agent.runtime.market_stack.MarketStack.from_config",
             lambda cfg: MagicMock(provider=MagicMock()),
@@ -131,20 +133,19 @@ class TestResolveAllJobReflections:
             run_date=date(2026, 6, 1),
         )
 
-        pos = MagicMock(symbol="600183", avg_cost=100.0, last_price=110.0)
-        pos2 = MagicMock(symbol="002491", avg_cost=100.0, last_price=115.0)
-        monkeypatch.setattr(
-            "trade_compass_agent.portfolio.JsonPaperPortfolio",
-            lambda *a, **k: MagicMock(
-                positions_with_market_prices=lambda provider: [pos, pos2],
-            ),
-        )
+        ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+        for symbol in ("600183", "002491"):
+            ledger.record(PaperTrade(symbol=symbol, account=AccountKind.SHORT_STOCK, quantity=100, price=100,
+                                     timestamp=datetime(2026, 5, 29, 10), reason="fixture", side="buy", trade_id=symbol))
+        monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices",
+                            lambda self, provider: [replace(p, last_price=110, price_is_fresh=True) for p in self.positions()])
         monkeypatch.setattr(
             "trade_compass_agent.runtime.market_stack.MarketStack.from_config",
             lambda cfg: MagicMock(provider=MagicMock()),
         )
 
-        results = resolve_all_job_reflections(config.memory_dir, config)
+        monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 6, 2))
+        results = resolve_all_job_reflections(config.memory_dir, config, as_of=date(2026, 6, 2))
         assert "close" in results
         assert "eod_review" in results
         assert reflection.pending_count("close") == 0
@@ -280,6 +281,41 @@ def test_reflection_can_recover_same_cutoff_quote_after_midnight(config, monkeyp
     assert resolved.actuals["positions"][0]["observed_on"] == cutoff.isoformat()
     assert reflection.pending_count("close") == 0
     assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == [resolved]
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_missing_ledger_remains_pending_until_the_same_cutoff_can_be_verified(config, monkeypatch, historical):
+    from types import SimpleNamespace
+
+    from trade_compass_agent.ops.journal_actions import format_reflection_observations
+    from trade_compass_agent.runtime.market_stack import MarketStack
+
+    cutoff = date(2026, 11, 24)
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today",
+                        lambda _: date(2026, 11, 25) if historical else cutoff)
+    monkeypatch.setattr(MarketStack, "from_config", lambda _: SimpleNamespace(provider=None))
+    reflection = JobReflection(config.memory_dir)
+    reflection.store_pending("close", "missing-ledger", run_date=date(2026, 11, 21), predictions={
+        "mark_to_market": {"positions": [
+            {"symbol": "000001", "account": "short_stock", "pnl_pct": 0, "entry_trade_ids": ["original"]},
+        ]},
+    })
+
+    def resolve(pending):
+        return resolve_pending_with_market(pending, config, as_of=cutoff)
+
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
+    assert reflection.pending_reasons("close") == {"ledger_unavailable": 1}
+    assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for day, side, trade_id in ((20, "buy", "original"), (23, "sell", "exit")):
+        ledger.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side=side, quantity=100,
+                                 price=10, timestamp=datetime(2026, 11, day, 10), reason="fixture", trade_id=trade_id))
+    reflection = JobReflection(config.memory_dir)
+    (result,) = reflection.resolve_pending("close", resolve, as_of=cutoff)
+    assert "2026-11-24 核验时原仓已平仓" in format_reflection_observations(result.actuals["positions"])
+    assert reflection.pending_count("close") == 0
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
 
 
 def test_restart_repairs_committed_reflection_search_without_replaying_feedback(config, monkeypatch):

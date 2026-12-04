@@ -359,11 +359,13 @@ def test_promotion_excludes_recall_echoes_and_runs_quality_gate_after_refinement
 
 def test_workflow_step_snapshots_resolve_deferred_reflection_and_historical_migration_preview(tmp_path: Path, monkeypatch):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
-    pos = SimpleNamespace(symbol="002042", account=AccountKind.SHORT_STOCK, price_is_fresh=True, avg_cost=3.99, last_price=4.32)
-    monkeypatch.setattr(
-        "trade_compass_agent.portfolio.JsonPaperPortfolio",
-        lambda *a, **k: SimpleNamespace(positions_with_market_prices=lambda provider: [pos]),
-    )
+    from dataclasses import replace
+
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    ledger.record(PaperTrade(symbol="002042", account=AccountKind.SHORT_STOCK, side="buy", quantity=100,
+                             price=3.99, timestamp=datetime(2026, 11, 25, 10), reason="fixture", trade_id="entry"))
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices",
+                        lambda self, provider: [replace(p, last_price=4.32, price_is_fresh=True) for p in self.positions()])
     monkeypatch.setattr(
         "trade_compass_agent.runtime.market_stack.MarketStack.from_config",
         lambda cfg: SimpleNamespace(provider=SimpleNamespace()),
@@ -1046,11 +1048,10 @@ def test_postmarket_keeps_deferred_quote_and_original_closure(tmp_path, monkeypa
     trade("000001", "original-a", 10)
     trade("000002", "original-b", 10)
     positions = [
-        {"symbol": p.symbol, "account": p.account.value, "price_is_fresh": True, "pnl_pct": 5}
+        {"symbol": p.symbol, "account": p.account.value, "price_is_fresh": True, "pnl_pct": 5,
+         "entry_trade_ids": list(p.entry_trade_ids)}
         for p in portfolio.positions()
     ]
-    if reopen_when == "before-first":
-        positions[0]["entry_trade_ids"] = ["original-a"]
     reflection = JobReflection(config.memory_dir)
     reflection.store_pending("close", "original", predictions={"mark_to_market": {"positions": positions}},
                              summary="收盘检查", run_date=day.date())
@@ -1105,7 +1106,13 @@ def test_postmarket_keeps_deferred_quote_and_original_closure(tmp_path, monkeypa
 
 @pytest.mark.parametrize("price_recovers", [False, True])
 def test_reflection_retries_partial_quotes_after_restart(tmp_path, monkeypatch, price_recovers):
+    from dataclasses import replace
+
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for symbol in ("000001", "000002"):
+        ledger.record(PaperTrade(symbol=symbol, account=AccountKind.SHORT_STOCK, side="buy", quantity=100,
+                                 price=10, timestamp=datetime(2026, 11, 19, 10), reason="fixture", trade_id=symbol))
     reflection = JobReflection(config.memory_dir)
     reflection.store_pending("close", "r1", predictions={"mark_to_market": {"positions": [
         {"symbol": symbol, "account": "short_stock", "pnl_pct": 0, "price_is_fresh": True}
@@ -1113,10 +1120,9 @@ def test_reflection_retries_partial_quotes_after_restart(tmp_path, monkeypatch, 
     ]}}, summary="收盘检查", run_date=date(2026, 11, 20))
     fresh = False
 
-    def positions(*args):
-        return [SimpleNamespace(symbol=symbol, account=AccountKind.SHORT_STOCK, avg_cost=10,
-                                last_price=10.1, price_is_fresh=(symbol == "000001" or fresh))
-                for symbol in ("000001", "000002")]
+    def positions(self, provider):
+        return [replace(p, last_price=10.1, price_is_fresh=(p.symbol == "000001" or fresh))
+                for p in self.positions()]
 
     monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", positions)
     clock = [date(2026, 11, 23)]

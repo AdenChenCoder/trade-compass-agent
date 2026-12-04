@@ -189,7 +189,7 @@ _NUMBER_REVIEW = (
     "同一句若另有未列出的成交、日期、价格、股数、账户或成交编号，仍需提取。其他三项检查照常涵盖整篇。"
     "字段 section、quote（包含成交措辞和日期/价格的连续原文片段）、symbol、action 必填。不得用省略号拼接引文。"
     "action 为 buy 买入、sell 卖出、close 原仓清仓、reentry 平仓后重新建仓。"
-    "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。不要提取成交编号。"
+    "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。中文股数转换为整数，未写股数时省略 quantity。不要提取成交编号。"
     "一句有两笔成交就分别摘录两次。原仓平仓与新仓成交的价格与日期分别绑定到相应原文。"
     "当前估值、持仓股数、持仓成本、意向和反思核验日不是成交事实。核验时已平仓是状态，不是当天成交。"
     + _ACCOUNT_INSTRUCTION +
@@ -341,10 +341,10 @@ def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
                 continue
             call_id = row.get("tool_call_id")
             args = calls.pop(call_id, None) if isinstance(call_id, str) else None
-            when = _local_timestamp(row, zone)
-            if args is None or when is None or when.date() != day:
+            if args is None:
                 continue
             receipt = _payload(row.get("content"))
+            when = _local_timestamp({"timestamp": row.get("tool_result_at")}, zone) or _local_timestamp(row, zone)
             symbol = receipt.get("symbol") or args.get("symbol")
             side = receipt.get("side") or args.get("side")
             account = receipt.get("account") or args.get("account") or "short_stock"
@@ -354,9 +354,12 @@ def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
                 continue
             trade_id = receipt.get("trade_id")
             if receipt.get("status") == "executed" and isinstance(trade_id, str) and trade_id and receipt.get("symbol") == symbol:
+                execution_time = _local_timestamp(receipt, zone)
+                if execution_time is not None and not execution_time.tzinfo and receipt.get("price_source") == "market_quote":
+                    execution_time = execution_time.replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(zone)
+                when = execution_time or when
                 if trade_id in executed_ids:
                     continue
-                executed_ids.add(trade_id)
                 outcome = "executed"
             elif receipt.get("trade_rejected") is True and receipt.get("error"):
                 outcome = "rejected"
@@ -364,6 +367,10 @@ def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
                 outcome = "execution_unknown"
             else:
                 continue
+            if when is None or when.date() != day:
+                continue
+            if outcome == "executed":
+                executed_ids.add(trade_id)
             orders.append({"session_id": path.stem, "tool_call_id": call_id, "time": when.isoformat(),
                            "symbol": symbol, "side": side, "account": account, "outcome": outcome,
                            **({"trade_id": trade_id} if outcome == "executed" else {})})
@@ -736,6 +743,8 @@ def _trade_fact_findings(
         claimed_day = _trade_claim_date(row["date"], day) if row.get("date") else None
         action = row["action"]
         fields = {"price": row["price"]} if "price" in row else {}
+        if "quantity" in row:
+            fields["quantity"] = row["quantity"]
         visible_quantities = {int(value) for value in _TRADE_QUANTITY.findall(row["quote"])}
         if visible_quantities:
             quantity = row.get("quantity")

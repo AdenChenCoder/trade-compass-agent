@@ -129,6 +129,36 @@ def seed_journal_sell_receipt(data_dir, day):
         ))
 
 
+def test_journal_uses_exchange_receipt_and_aware_result_day_across_host_midnight(tmp_path):
+    from trade_compass_agent.ops.journal_actions import journal_actions
+    from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
+
+    store = SessionStore(tmp_path / "agent_sessions")
+    session = store.get_or_create("ordinary-session")
+    host_wall_time = datetime(2026, 11, 23, 17, 30)
+    for call_id, receipt, result_at in (
+        ("fill", {"status": "executed", "symbol": "600001", "trade_id": "fill-a",
+                  "price_source": "market_quote", "timestamp": "2026-11-24T09:30:00"}, None),
+        ("delayed-read", {"status": "executed", "symbol": "600001", "trade_id": "prior-fill",
+                          "timestamp": "2026-11-23T09:30:00+08:00"}, "2026-11-24T01:30:00+00:00"),
+        ("reject", {"trade_rejected": True, "error": "账户额度不足"}, "2026-11-24T01:30:00+00:00"),
+        ("unknown", {"execution_unconfirmed": True}, "2026-11-24T01:30:00+00:00"),
+    ):
+        store.append(session, SessionMessageRecord("assistant", "", host_wall_time, tool_calls=[
+            {"id": call_id, "function": {"name": "place_paper_trade",
+                                          "arguments": {"symbol": "600001", "side": "buy"}}},
+        ]))
+        store.append(session, SessionMessageRecord("tool", json.dumps(receipt), host_wall_time, name="place_paper_trade",
+                                                   tool_call_id=call_id, tool_result_at=result_at))
+    assert any(row.tool_result_at for row in store.load(session.session_id).messages)
+    today = journal_actions(tmp_path, date(2026, 11, 24), "Asia/Shanghai")["orders"]
+    assert [(row["tool_call_id"], row["outcome"]) for row in today] == [
+        ("fill", "executed"), ("reject", "rejected"), ("unknown", "execution_unknown"),
+    ]
+    prior = journal_actions(tmp_path, date(2026, 11, 23), "Asia/Shanghai")["orders"]
+    assert [row["trade_id"] for row in prior] == ["prior-fill"]
+
+
 @pytest.mark.parametrize("with_records", [False, True])
 @pytest.mark.parametrize("unsupported_overview", [None, "今日零对话、零成交，账户维持原持仓，无任何操作。",
                                                    "各账户全天均未采取任何交易或风控行动。",
@@ -924,7 +954,7 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
         receipt = tool_analyze_portfolio(MarketStack.from_config(config))
     claims = [
         {"section": "review", "quote": old, "symbol": "000002" if mode == "wrong_identity_extraction" else "000001", "action": "close",
-         "date": close_day, "price": sell_price, "quantity": 0,
+         "date": close_day, "price": sell_price,
          "account": "etf_rotation" if mode == "wrong_account" else "short_stock"},
         {"section": "review", "quote": new, "symbol": "000001", "action": "reentry",
          "date": "2026-11-23", "price": 20},
@@ -1010,3 +1040,28 @@ def test_ledger_only_journal_rejects_placeholder_pnl_even_without_model_extracti
         )
         assert (statement in body) is expected
         assert [finding.code for finding in findings] == ([] if expected else ["journal_position_pnl_unsupported"])
+
+
+@pytest.mark.parametrize(("stated", "quantity", "publish"), [("一百", 100, True), ("两百", 200, False),
+                                                            ("100", 100, True), ("200", 200, False)])
+def test_journal_verifies_extracted_quantities_regardless_of_notation(stated, quantity, publish):
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    claim = f"000001卖出{stated}股。"
+    receipt = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0,
+               "journal_trade_facts": [{"symbol": "000001", "account": "short_stock", "side": "sell",
+                                        "role": "sell", "date": "2026-11-21", "trade_id": "actual", "quantity": 100}]}
+
+    def review(_system, message, _schema):
+        return journal_review_response(payload=json.loads(message), numbers={"trade_facts": [
+            {"section": "review", "quote": claim, "symbol": "000001", "action": "sell", "quantity": quantity}
+        ]})
+
+    body, findings, _ = render_journal_body(
+        f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n核对原始回执。",
+        [("analyze_portfolio", json.dumps(receipt))], day, timezone="Asia/Shanghai",
+        actions={}, reflections={}, review_call=review,
+    )
+    assert (claim in body) is publish
+    assert [finding.code for finding in findings] == ([] if publish else ["journal_trade_fact_unsupported"])

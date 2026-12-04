@@ -29,6 +29,7 @@ class SessionMessageRecord:
     image_paths: list[str] = field(default_factory=list)
     verification: dict | None = None
     reasoning_content: str = field(default="", repr=False)
+    tool_result_at: str | None = None
 
     def to_chat_message(self) -> ChatMessage:
         return ChatMessage(
@@ -120,6 +121,8 @@ class SessionStore:
             record["tool_call_id"] = message.tool_call_id
         if message.name:
             record["name"] = message.name
+        if message.tool_result_at:
+            record["tool_result_at"] = message.tool_result_at
         if message.tool_calls:
             record["tool_calls"] = message.tool_calls
         if message.sections:
@@ -195,6 +198,7 @@ class SessionStore:
                     sections=sections if isinstance(sections, list) else None,
                     tool_call_id=raw.get("tool_call_id"),
                     name=raw.get("name"),
+                    tool_result_at=raw.get("tool_result_at"),
                     tool_calls=raw.get("tool_calls") or [],
                     autonomous_trading_enabled=raw.get("autonomous_trading_enabled") is True,
                     image_paths=raw.get("image_paths") or [],
@@ -315,6 +319,7 @@ class SessionStore:
                     sections=sections if isinstance(sections, list) else None,
                     tool_call_id=raw.get("tool_call_id"),
                     name=raw.get("name"),
+                    tool_result_at=raw.get("tool_result_at"),
                     tool_calls=raw.get("tool_calls") or [],
                     autonomous_trading_enabled=raw.get("autonomous_trading_enabled") is True,
                     image_paths=raw.get("image_paths") or [],

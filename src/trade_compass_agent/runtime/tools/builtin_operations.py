@@ -1355,6 +1355,8 @@ async def resolve_reflections(ctx: StepContext) -> StepOutput:
     message = f"已完成 {total} 条反思，待处理 {pending} 条"
     if waiting:
         message += f"，其中 {waiting} 条等待有效行情"
+    if ledger_wait := pending_by_reason.get("ledger_unavailable", 0):
+        message += f"，{ledger_wait} 条等待成交账本"
     return StepOutput(message=message, data={
         "resolved_count": total,
         "by_job": {job_id: len(resolved) for job_id, resolved in results.items()},

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from trade_compass_agent.concurrency import atomic_write
+
 _SCOPE_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
@@ -31,7 +33,7 @@ class MemoryTreeStore:
         filename = f"{now.strftime('%Y%m%dT%H%M%S%f')}.md"
         path = bucket / filename
         body = f"---\nscope: {normalized_scope}\ncreated_at: {now.isoformat()}\n---\n\n{content.strip()}\n"
-        path.write_text(body, encoding="utf-8")
+        atomic_write(path, body)
         return MemoryChunk(scope=normalized_scope, content=content.strip(), path=path, created_at=now)
 
     def recent_chunks(self, *, limit: int = 8, max_chars: int = 2000,

@@ -118,6 +118,17 @@ def test_security_code_search_finds_unspaced_learning_after_reopen(tmp_path, mon
     assert longer["path"] not in {hit["path"] for hit in hits}
 
 
+def test_exact_security_code_search_preserves_new_archive_when_only_old_record_is_indexed(tmp_path):
+    old = json.loads(tool_write_memory(tmp_path, "insights", "旧记录持仓002415日线。"))
+    # A file can commit before its separate SQLite projection is written.
+    new = MemoryTreeStore(tmp_path).write("insights", "新记录002415日线，盘后重新核实。")
+    for limit in (1, 2):
+        hits = json.loads(tool_search_memory(tmp_path, "002415", limit=limit))["results"]
+        assert hits[0]["path"] == str(new.path) and hits[0]["content"] == new.content
+        if limit == 2:
+            assert hits[1]["path"] == old["path"]
+
+
 def test_chinese_keyword_retrieval_keeps_explicit_date_constraint(tmp_path):
     old = json.loads(tool_write_memory(tmp_path, "notes", "2026-10-20 研究资料不足时，应标注未知。"))
     current = json.loads(tool_write_memory(tmp_path, "notes", "2026-10-21 研究资料不足时，应标注未知。"))

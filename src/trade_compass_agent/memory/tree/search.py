@@ -196,6 +196,10 @@ class MemorySearchIndex:
 def search_memory_chunks(memory_dir: Path, query: str, *, limit: int = 8) -> list[MemorySearchHit]:
     index = MemorySearchIndex(memory_dir / "tree" / "chunks.db")
     hits = [h for h in index.search(query, limit=limit * 2) if h.scope != "knowledge"]
+    if _security_code_pattern(query.strip()) and limit > 0:
+        durable = _fallback_scan(memory_dir, query, limit=limit)
+        durable_paths = {row.path for row in durable}
+        hits = [*durable, *(row for row in hits if row.path not in durable_paths)]
     if hits:
         return hits[:limit]
     return _fallback_scan(memory_dir, query, limit=limit)
@@ -257,12 +261,19 @@ def _fallback_scan(memory_dir: Path, query: str, *, limit: int) -> list[MemorySe
     code = _security_code_pattern(needle)
     results: list[MemorySearchHit] = []
     for path in sorted(tree_root.rglob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True):
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
         if not (code.search(text) if code else needle in text.lower()):
             continue
         scope = path.parent.name
         # Apply the consumer's explicit size limit after lookup, consistently
         # with indexed hits. A hidden preview must not discard a tail caveat.
+        if code:
+            from trade_compass_agent.memory.tree.storage import _strip_frontmatter
+
+            text = _strip_frontmatter(text)
         results.append(MemorySearchHit(scope=scope, content=text, path=str(path), rank=0.0))
         if len(results) >= limit:
             break

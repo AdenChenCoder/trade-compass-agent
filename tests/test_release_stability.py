@@ -95,25 +95,32 @@ def test_job_timeout_is_observable_before_uncooperative_work_returns(tmp_path, m
     from trade_compass_agent.ops.run_store import SqliteRunStore
     from trade_compass_agent.runtime.workflows import engine
 
-    release, cancelled = threading.Event(), threading.Event()
+    release, cancelled, returned = threading.Event(), threading.Event(), threading.Event()
     def workflow(*args, cancel_event, **kwargs):
         assert cancel_event.wait(2)
         cancelled.set()
-        release.wait(2)
-        return {"analysis": "late"}
+        try:
+            assert release.wait(10)
+            return {"analysis": "late"}
+        finally:
+            returned.set()
     monkeypatch.setattr(engine, "run_workflow_asset_by_id", workflow)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     store = SqliteRunStore(config.data_dir / "scheduler.db")
     job = JobDefinition(id="deadline", name="deadline", description="", schedule="",
                         workflow_id="test", trading_day_only=False, timeout_seconds=.02)
-    start = time.monotonic()
+    async def execute():
+        return await asyncio.wait_for(JobExecutor(config, store).execute(job, trigger="api"), timeout=5)
+
     try:
-        result = asyncio.run(JobExecutor(config, store).execute(job, trigger="api"))
-        assert time.monotonic() - start < .7
-        assert cancelled.is_set()
+        result = asyncio.run(execute())
+        assert cancelled.wait(2)
+        assert not returned.is_set()
         assert result.status == store.get_run(result.id).status == "timed_out"
     finally:
         release.set()
+        if cancelled.is_set():
+            assert returned.wait(2)
 
 
 def test_old_memory_review_cannot_acknowledge_a_changed_version(tmp_path):

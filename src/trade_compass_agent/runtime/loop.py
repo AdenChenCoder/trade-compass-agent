@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
@@ -885,6 +885,7 @@ class AgentLoop:
                 nonlocal tool_batch_timed_out
                 self.session_store.append(session, SessionMessageRecord(
                     role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name,
+                    tool_result_at=datetime.now(timezone.utc).isoformat() if tc.name == "place_paper_trade" else None,
                 ))
                 tool_calls_log.append((tc.name, result))
                 messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
@@ -934,7 +935,8 @@ class AgentLoop:
             tool_calls_log.append((tc.name, result))
             messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
             self.session_store.append(session, SessionMessageRecord(
-                role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name))
+                role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name,
+                tool_result_at=datetime.now(timezone.utc).isoformat() if tc.name == "place_paper_trade" else None))
             record_tool_effects(tc.name, tc.arguments, result)
 
         def native_tool(tc) -> str:

@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from trade_compass_agent.memory.skill_store import SkillStore
 from trade_compass_agent.runtime.tools.registry import ToolRegistry
 from trade_compass_agent.runtime.tools.self_improve import SKILL_MANAGE_SCHEMA, tool_skill_manage
@@ -197,13 +199,15 @@ def test_dreaming_skill_create_keeps_dreaming_origin(tmp_path: Path) -> None:
     assert "origin: dreaming" in store.read_full("dreaming-skill", record_view=False)
 
 
-def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path):
+@pytest.mark.parametrize("projection_missing", [False, True])
+def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path, monkeypatch, projection_missing):
     from datetime import date, datetime, timedelta
     import json
 
     from trade_compass_agent.config import AppConfig
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.memory.decision_store import DecisionStore
+    from trade_compass_agent.memory.dream_diary import run_procedure_extraction
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.runtime.market_stack import MarketStack
     from trade_compass_agent.runtime.tools.registry import ToolRegistry
@@ -216,16 +220,36 @@ def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path):
     for index in range(6):
         start = anchor + timedelta(days=index * 2)
         entry_id = f"entry-{index}"
-        decision = decisions.store_decision("000001", "buy", 100, 10, "short_stock", entry_trade_id=entry_id)
-        refs.append(decision.id)
+        decision_id = f"ledger-decision-{index}" if projection_missing else decisions.store_decision(
+            "000001", "buy", 100, 10, "short_stock", entry_trade_id=entry_id,
+        ).id
+        refs.append(decision_id)
         for side, trade_id, when in (("buy", entry_id, start), ("sell", f"exit-{index}", start + timedelta(days=1))):
             portfolio.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side=side,
                                         quantity=100, price=10, timestamp=when,
                                         reason="隔离模拟成交", trade_id=trade_id,
-                                        decision_id=decision.id if side == "buy" else None))
+                                        decision_id=decision_id if side == "buy" else None))
     registry = ToolRegistry(MarketStack.from_config(config), skill_store=SkillStore(config.memory_dir / "skills"),
                             skill_actor="dreaming")
     registry.dreaming_procedure_date = date(2026, 11, 22)
+    if projection_missing:
+        assert not decisions.search(limit=None)
+        original = portfolio.path.read_bytes()
+
+        class CheckingSession:
+            def __init__(self, config, *, tool_whitelist, **kwargs):
+                assert "search_decisions" in tool_whitelist
+
+            def run(self, prompt, *, timeout):
+                assert "5 笔核对通过的独立结算" in prompt
+                rows = json.loads(registry.execute("search_decisions", {"symbol": "000001"}))
+                assert {row["id"] for row in rows} == set(refs)
+                return "核对完成"
+
+        monkeypatch.setattr("trade_compass_agent.ops.agent_session.ScheduledAgentSession", CheckingSession)
+        for _ in range(2):
+            assert run_procedure_extraction(config, [], run_date=date(2026, 11, 22)) == "核对完成"
+        assert portfolio.path.read_bytes() == original
     args = {"action": "create", "name": "dream-review", "content": _skill("dream-review"),
             "reason": "有独立结算证据的流程", "confidence": 0.7}
     for evidence, confidence in (
