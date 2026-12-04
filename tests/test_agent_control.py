@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from trade_compass_agent.llm.providers import ChatCompletion
 from trade_compass_agent.runtime.exceptions import TurnInterruptedError
+from trade_compass_agent.runtime.turn_control import get_turn_registry
 
 
 def _slow_cancellable_client() -> type:
@@ -90,6 +91,20 @@ def test_control_without_active_turn_returns_404(client: TestClient) -> None:
         json={"session_id": session_id, "action": "interrupt"},
     )
     assert response.status_code == 404
+
+
+def test_control_with_stream_key_cannot_stop_another_turn(client):
+    sid = client.post("/api/agent/sessions").json()["session_id"]
+    registry = get_turn_registry()
+    cancelled = registry.register("working", sid, stream_key="working-request-key")
+    try:
+        request = {"session_id": sid, "action": "interrupt"}
+        wrong = client.post("/api/agent/control", json={**request, "stream_key": "previous-request-key"})
+        assert wrong.status_code == 404 and not cancelled()
+        right = client.post("/api/agent/control", json={**request, "stream_key": "working-request-key"})
+        assert right.status_code == 200 and cancelled()
+    finally:
+        registry.unregister("working")
 
 
 def test_model_deadline_reaches_http_and_stream_terminal_state(client, monkeypatch):

@@ -17,6 +17,7 @@ export interface TurnResponse {
   interrupted?: boolean;
   warnings?: string[];
   degraded?: boolean;
+  activity?: TurnActivity | null;
 }
 
 export interface AgentSkill {
@@ -51,19 +52,24 @@ export interface ChatMessage {
   toolCalls?: { name: string }[];
   timestamp: number;
   streaming?: boolean;
+  turnId?: string;
+  activity?: TurnActivity;
 }
 
-export type ActivityKind = "tool" | "skill" | "mcp" | "specialist" | "thinking" | "status";
-
-export interface ToolTraceEntry {
+export interface ActivityEntry {
   id: string;
-  tool: string;
-  kind?: ActivityKind;
-  label?: string;
-  status: "running" | "ok" | "error";
-  preview?: string;
-  durationMs?: number;
-  timestamp: number;
+  label: string;
+  status: "running" | "ok" | "error" | "partial" | "stopped" | "unknown";
+  duration_ms?: number;
+}
+
+export interface TurnActivity {
+  turn_id: string;
+  revision: number;
+  entries: ActivityEntry[];
+  phase: string | null;
+  data_insufficient?: boolean;
+  outcome: "running" | "done" | "partial" | "failed" | "stopped";
 }
 
 // --- Portfolio / Audit (workbench) ------------------------------------------
@@ -195,6 +201,7 @@ export interface RuleEntry {
 
 export interface RulesResponse {
   content: string;
+  document?: string;
   entries: RuleEntry[];
   chars_used: number;
   limit: number;
@@ -306,6 +313,7 @@ export interface JobRun {
   job_id: string;
   status: "queued" | "running" | "completed" | "degraded" | "failed" | "skipped" | "timed_out" | "interrupted";
   started_at: string;
+  execution_started_at?: string | null;
   finished_at?: string | null;
   ok: boolean;
   message: string;

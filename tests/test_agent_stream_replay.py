@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
 
-from trade_compass_agent.llm.providers import ChatCompletion
+from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
+from trade_compass_agent.runtime.tools.registry import ToolRegistry
+from trade_compass_agent.runtime.turn_control import get_turn_registry
+from trade_compass_agent.runtime.types import TurnEvent
 from trade_compass_agent.web import agent_api
 
 
@@ -75,3 +81,142 @@ def test_agent_stream_replays_after_last_event_id(
     replay_names = [name for _, name in replay_events]
     assert "done" in replay_names
     assert replay_names.index("done") >= 0
+
+
+def test_turn_activity_tracks_concurrent_same_name_tools_and_survives_refresh(client, monkeypatch):
+    slow_started = Event()
+    release_slow = Event()
+    fast_published = Event()
+    snapshots = []
+    live_events = []
+    tool_round_text = "临时正文展示边界测试"
+
+    class TwoTools(_mock_chat_client()):
+        def stream_complete(self, messages, *, tools=None, on_delta=None, is_cancelled=None):
+            if not any(message.role == "tool" for message in messages):
+                if on_delta:
+                    on_delta(tool_round_text)
+                return ChatCompletion(content=tool_round_text, tool_calls=[
+                    ToolCall("slow", "get_bars", '{"symbol":"000001","token":"private-probe-value"}'),
+                    ToolCall("fast", "get_bars", '{"symbol":"000002"}'),
+                ])
+            assert any(message.role == "assistant" and message.content == tool_round_text for message in messages)
+            return super().stream_complete(messages, tools=tools, on_delta=on_delta, is_cancelled=is_cancelled)
+
+    def frozen_bars(self, name, arguments):
+        assert name == "get_bars"
+        if json.loads(arguments)["symbol"] == "000001":
+            slow_started.set()
+            assert release_slow.wait(10)
+            return '{"error":"private-probe-value","symbol":"000001"}'
+        assert slow_started.wait(10)
+        return '{"symbol":"000002","bars":[]}'
+
+    publish = agent_api._publish_stream
+
+    def observe(sid, event):
+        live_events.append(event)
+        publish(sid, event)
+        if event.event == "activity":
+            snapshots.append(event.data)
+            if any(item["status"] == "ok" for item in event.data["entries"]):
+                fast_published.set()
+
+    monkeypatch.setattr(ToolRegistry, "execute", frozen_bars)
+    monkeypatch.setattr(agent_api, "_publish_stream", observe)
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda config: TwoTools())
+    sid = client.post("/api/agent/sessions").json()["session_id"]
+    stream_key = "agent-activity-acceptance"
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        future = workers.submit(client.post, "/api/agent/turn", json={
+            "session_id": sid, "stream_key": stream_key, "message": "查询两只股票",
+        })
+        try:
+            assert fast_published.wait(5), "the fast tool must finish visibly while its sibling is still running"
+            active = snapshots[-1]
+            assert {entry["label"].split(" · ")[-1]: entry["status"] for entry in active["entries"]} == {
+                "000001": "running", "000002": "ok",
+            }
+            assert len({entry["id"] for entry in active["entries"]}) == 2
+        finally:
+            release_slow.set()
+        response = future.result(timeout=10)
+
+    assert response.status_code == 200
+    result = response.json()
+    completed = result["activity"]
+    assert completed["outcome"] == "partial" and completed["data_insufficient"] is True
+    assert result["verification"]["review_status"] == "not_requested"
+    assert "测试回复" in result["summary"]
+    assert "K线（000001）暂不可用" in result["summary"]
+    assert tool_round_text not in "".join(event.data["text"] for event in live_events if event.event == "delta")
+    assert [entry["id"] for entry in completed["entries"]] == [entry["id"] for entry in active["entries"]]
+    assert {entry["label"].split(" · ")[-1]: entry["status"] for entry in completed["entries"]} == {
+        "000001": "error", "000002": "ok",
+    }
+    replay = client.get("/api/agent/stream", params={"session_id": sid, "stream_key": stream_key})
+    assert replay.status_code == 200
+    replayed = [json.loads(line[6:]) for line in replay.text.splitlines() if line.startswith("data: ")]
+    assert [entry for entry in replayed if "revision" in entry][-1]["entries"] == completed["entries"]
+
+    # The history reader has no live buffer after a process restart.
+    agent_api._stream_buffers.pop(sid)
+    page = client.get(f"/api/agent/sessions/{sid}/messages").json()
+    assert page["page"]["total_messages"] == 2
+    assert tool_round_text not in json.dumps(page["messages"], ensure_ascii=False)
+    detail = client.get(f"/api/agent/sessions/{sid}").json()
+    assert detail["messages"] == page["messages"]
+    reply = page["messages"][-1]
+    assert reply["activity"] == completed
+    assert reply["content"] == result["summary"]
+    store = agent_api._session_store()
+    session = store.load(sid)
+    assert any(message.context_only and message.content == tool_round_text for message in store.load_context(session))
+    assert reply["turn_id"] == completed["turn_id"]
+    assert "private-probe-value" not in json.dumps(reply["activity"])
+
+
+def test_resume_waits_for_the_reserved_turn_instead_of_replaying_the_previous_terminal_event(client, monkeypatch):
+    sid = client.post("/api/agent/sessions").json()["session_id"]
+    agent_api._publish_stream(sid, TurnEvent(event="done", data={"turn_id": "older", "summary": "上一轮"}))
+    registry = get_turn_registry()
+    registry.register("reserved", sid)
+    subscribed = Event()
+    resolve = agent_api._resolve_last_event_id
+
+    def observe(request):
+        subscribed.set()
+        return resolve(request)
+
+    monkeypatch.setattr(agent_api, "_resolve_last_event_id", observe)
+    try:
+        detail = client.get(f"/api/agent/sessions/{sid}/messages").json()
+        assert detail["active_turn_id"] == "reserved"
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            response = workers.submit(client.get, "/api/agent/stream", params={
+                "session_id": sid, "turn_id": detail["active_turn_id"],
+            })
+            # Publish even if the observation fails so the test reader can close.
+            did_subscribe = subscribed.wait(5)
+            agent_api._publish_stream(sid, TurnEvent(event="done", data={"turn_id": "reserved", "summary": "当前轮"}))
+            assert did_subscribe
+            replay = response.result(timeout=5)
+        assert replay.status_code == 200
+        payloads = [json.loads(line[6:]) for line in replay.text.splitlines() if line.startswith("data: ")]
+        assert payloads == [{"turn_id": "reserved", "summary": "当前轮"}]
+    finally:
+        registry.unregister("reserved")
+
+
+def test_trace_setup_failure_releases_the_reserved_session(client, monkeypatch):
+    sid = client.post("/api/agent/sessions").json()["session_id"]
+
+    def fail_trace(*args, **kwargs):
+        raise OSError("test trace unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_api, "TurnTraceWriter", fail_trace)
+        assert client.post("/api/agent/turn", json={"session_id": sid, "message": "首次请求"}).status_code == 502
+    assert client.get(f"/api/agent/sessions/{sid}/messages").json()["active_turn_id"] is None
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda config: _mock_chat_client()())
+    assert client.post("/api/agent/turn", json={"session_id": sid, "message": "重新发送"}).status_code == 200

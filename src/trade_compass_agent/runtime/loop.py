@@ -300,6 +300,7 @@ class AgentLoop:
     stack: MarketStack
     session_store: SessionStore
     on_event: Callable[[TurnEvent], None] | None = None
+    activity_snapshot: Callable[[str, bool], dict | None] | None = field(default=None, kw_only=True)
     memory_actor: str = "agent"
     skill_actor: str = "agent"
     report_date: str | None = None
@@ -644,7 +645,7 @@ class AgentLoop:
                         "context: ~%s tokens (%.0f%% of %s budget) — triggering Phase 2 summarization",
                         f"{_est_tokens:,}", _usage * 100, f"{_budget.context_budget:,}",
                     )
-                    self._emit("status", {"text": "🗜️ 上下文过长，生成摘要中…"})
+                    self._emit("status", {"text": "🗜️ 上下文过长，生成摘要中…", "phase": "context"})
                     try:
                         def _summarize_llm(sys_prompt: str, user_prompt: str) -> str:
                             msgs = [
@@ -759,11 +760,32 @@ class AgentLoop:
                 sections.append(section)
                 self._emit("section", _section_to_dict(section))
 
+        show_turn_activity = self.activity_snapshot is not None
+        stream_partial_answer = not buffer_report
+        streamed_answer = False
+
+        def answer_delta(chunk: str) -> None:
+            nonlocal streamed_answer
+            if chunk and stream_partial_answer:
+                streamed_answer = True
+                self._emit("delta", {"text": chunk})
+
         def native_delta(chunk: str) -> None:
             nonlocal final_text
-            final_text += chunk
-            if not buffer_report:
-                self._emit("delta", {"text": chunk})
+            if not show_turn_activity:
+                final_text += chunk
+                answer_delta(chunk)
+
+        def activity_receipt(outcome: str, data_insufficient: bool = False) -> dict | None:
+            if self.activity_snapshot is not None:
+                return self.activity_snapshot(outcome, data_insufficient)
+            return None
+
+        def emit_tool_start(tc, activity_id: str) -> None:
+            self._emit("tool_start", {**build_tool_start_payload(tc.name, tc.arguments), "activity_id": activity_id})
+
+        def emit_tool_end(tc, started: float, result: str, activity_id: str) -> None:
+            self._emit("tool_end", {**build_tool_end_payload(tc.name, started, result), "activity_id": activity_id})
 
         native_tool_started = {}
 
@@ -877,7 +899,8 @@ class AgentLoop:
         memory_report = validate_durable_memory if self.memory_actor == "scheduler" else None
 
         def native_tool_result(tc, result):
-            self._emit("tool_end", build_tool_end_payload(tc.name, native_tool_started.pop(tc.id), result))
+            activity_id, started = native_tool_started.pop(tc.id)
+            emit_tool_end(tc, started, result, activity_id)
             tool_calls_log.append((tc.name, result))
             messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
             self.session_store.append(session, SessionMessageRecord(
@@ -893,9 +916,11 @@ class AgentLoop:
             }])
             messages.append(assistant)
             self.session_store.append(session, SessionMessageRecord(
-                role="assistant", content="", timestamp=datetime.now(), tool_calls=assistant.tool_calls))
-            self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
-            native_tool_started[tc.id] = time.monotonic()
+                role="assistant", content="", timestamp=datetime.now(), tool_calls=assistant.tool_calls,
+                context_only=show_turn_activity))
+            activity_id = uuid4().hex
+            native_tool_started[tc.id] = activity_id, time.monotonic()
+            emit_tool_start(tc, activity_id)
             try:
                 result = _execute_tool_calls([tc], self._tools, is_cancelled, tool_calls_log, self.report_date, memory_report)[tc.id]
             except (TimeoutError, LLMExecutionCancelled):
@@ -944,9 +969,10 @@ class AgentLoop:
                     else:
                         self.session_store.maybe_set_title_from_first_message(session, message)
             if native:
+                stream_partial_answer = not buffer_report and not show_turn_activity
                 if health is not None:
                     health.enter("model")
-                self._emit("status", {"text": "思考中…"})
+                self._emit("status", {"text": "思考中…", "phase": "model"})
                 completion = client.run_agent(
                     messages, tools=tool_schemas, execute_tool=native_tool,
                     on_delta=native_delta, is_cancelled=is_cancelled,
@@ -964,13 +990,20 @@ class AgentLoop:
                     _check_cancelled()
                 if health is not None:
                     health.enter("model")
-                self._emit("status", {"text": "思考中…"})
+                phase = "evidence" if tool_calls_log else "model"
+                self._emit("status", {"text": "思考中…", "phase": phase})
+                # A provider can send text before it identifies a tool call.
+                # The completed response decides whether that text is an answer.
+                stream_partial_answer = not buffer_report and not (
+                    show_turn_activity and tool_schemas
+                )
+                streamed_answer = False
 
                 def _on_delta(chunk: str) -> None:
                     nonlocal final_text
-                    final_text += chunk
-                    if not buffer_report:
-                        self._emit("delta", {"text": chunk})
+                    if stream_partial_answer or not show_turn_activity:
+                        final_text += chunk
+                    answer_delta(chunk)
 
                 try:
                     with llm_tool_choice("none" if is_last_round else None):
@@ -1027,18 +1060,21 @@ class AgentLoop:
                             timestamp=datetime.now(),
                             tool_calls=assistant_tool_calls,
                             reasoning_content=getattr(completion, "reasoning_content", "") or "",
+                            context_only=show_turn_activity,
                         ),
                     )
                     final_text = ""
                     if health is not None:
                         health.enter("tools")
+                    activity_ids = {tc.id: uuid4().hex for tc in effective_tool_calls}
+
                     def tool_started(tc):
-                        self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
+                        emit_tool_start(tc, activity_ids[tc.id])
 
                     def tool_finished(tc, started, result):
                         if health is not None:
                             health.tool_result(tc.name, tc.arguments, result)
-                        self._emit("tool_end", build_tool_end_payload(tc.name, started, result))
+                        emit_tool_end(tc, started, result, activity_ids[tc.id])
 
                     results_by_id = _execute_tool_calls(
                         effective_tool_calls,
@@ -1075,6 +1111,9 @@ class AgentLoop:
 
                 if is_last_round and effective_tool_calls:
                     incomplete_reason = "达到分析轮次上限，最后一轮请求的工具未执行。"
+                    if show_turn_activity:
+                        final_text = ""
+                        break
                 raw_final = (completion.content or "").strip()
                 final_text, _leftover = _parse_dsml_tool_calls(raw_final)
                 final_reasoning = getattr(completion, "reasoning_content", "") or ""
@@ -1089,7 +1128,9 @@ class AgentLoop:
                     api_rounds_used += 1
                 if health is not None:
                     health.enter("summary")
-                self._emit("status", {"text": "整理已有工具结果…"})
+                self._emit("status", {"text": "整理已有工具结果…", "phase": "summary"})
+                stream_partial_answer = not buffer_report and not (show_turn_activity and (native or tool_schemas))
+                streamed_answer = False
                 force_prompt = ChatMessage(
                     role="user",
                     content=(
@@ -1103,8 +1144,7 @@ class AgentLoop:
                 def _on_forced_delta(chunk: str) -> None:
                     nonlocal forced_text
                     forced_text += chunk
-                    if not buffer_report:
-                        self._emit("delta", {"text": chunk})
+                    answer_delta(chunk)
 
                 try:
                     if is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", "")):
@@ -1304,9 +1344,6 @@ class AgentLoop:
             publication.artifact["published_text"] = final_text
             verification.update(persist_publication(
                 self.config.data_dir, publication, check_active=publication_active))
-            if buffer_report:
-                self._emit("delta", {"text": final_text})
-
             section_payload = [_section_to_dict(s) for s in sections]
             _check_cancelled()
             check_execution_active()
@@ -1319,8 +1356,13 @@ class AgentLoop:
                     sections=section_payload or None,
                     verification=verification or None,
                     reasoning_content=final_reasoning,
+                    turn_id=turn_id,
+                    activity=activity_receipt("partial" if quality.degraded else "done",
+                                              verification.get("data") == "insufficient"),
                 ),
             )
+            if buffer_report or (show_turn_activity and not streamed_answer):
+                self._emit("delta", {"text": final_text})
             response = TurnResponse(
                 session_id=session.session_id,
                 summary=final_text,
@@ -1382,12 +1424,14 @@ class AgentLoop:
                 summary = "任务等待超时，已有记录已保留。"
                 if published_response is None:
                     self.session_store.append(session, SessionMessageRecord(
-                        role="assistant", content=summary, timestamp=datetime.now()))
+                        role="assistant", content=summary, timestamp=datetime.now(),
+                        turn_id=turn_id, activity=activity_receipt("failed")))
                 raise AgentTurnError(summary, status_code=504) from exc
             if isinstance(exc, LLMExecutionCancelled) and not (is_cancelled and is_cancelled()):
                 if published_response is None:
                     self.session_store.append(session, SessionMessageRecord(
-                        role="assistant", content="任务已超时或停止，已有记录已保留。", timestamp=datetime.now()))
+                        role="assistant", content="任务已超时或停止，已有记录已保留。", timestamp=datetime.now(),
+                        turn_id=turn_id, activity=activity_receipt("failed")))
                 raise
             section_payload = [_section_to_dict(s) for s in sections]
             if published_response is not None:
@@ -1396,7 +1440,8 @@ class AgentLoop:
                 response = replace(published_response, interrupted=True)
                 self._update_session_summary(session, tool_calls_log, final_text)
             else:
-                summary = _interrupt_summary(getattr(exc, "partial", "") or final_text)
+                partial = getattr(exc, "partial", "") if stream_partial_answer or not show_turn_activity else ""
+                summary = _interrupt_summary(partial or final_text)
                 self.session_store.append(
                     session,
                     SessionMessageRecord(
@@ -1404,6 +1449,8 @@ class AgentLoop:
                         content=summary,
                         timestamp=datetime.now(),
                         sections=section_payload or None,
+                        turn_id=turn_id,
+                        activity=activity_receipt("stopped"),
                     ),
                 )
                 response = TurnResponse(
@@ -1432,6 +1479,8 @@ class AgentLoop:
                     role="assistant",
                     content=error_summary,
                     timestamp=datetime.now(),
+                    turn_id=turn_id,
+                    activity=activity_receipt("failed"),
                 ),
             )
             raise
