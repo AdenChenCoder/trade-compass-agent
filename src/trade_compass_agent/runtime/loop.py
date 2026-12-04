@@ -207,6 +207,10 @@ def _execute_tool_calls(
                 description=f"tool:{tc.name}", is_cancelled=is_cancelled,
             )
         except TimeoutError as exc:
+            # The wait wrapper also stops waiting on cooperative cancellation.
+            # Without a result, there is no timeout receipt to publish.
+            if is_cancelled and is_cancelled():
+                raise TurnInterruptedError() from exc
             result = json.dumps({"error": str(exc), "timed_out": True}, ensure_ascii=False)
         return tc.id, finish(tc, started, result)
 
@@ -275,6 +279,8 @@ def _execute_tool_calls(
                     _BATCH_TOOL_TIMEOUT_SECONDS, f"tool:{tc.name}", is_cancelled=is_cancelled,
                 )
             except TimeoutError as exc:
+                if is_cancelled and is_cancelled():
+                    raise TurnInterruptedError() from exc
                 results[tc.id] = json.dumps({"error": str(exc), "timed_out": True}, ensure_ascii=False)
         else:
             results[tc.id] = tools.execute(tc.name, execution_arguments)

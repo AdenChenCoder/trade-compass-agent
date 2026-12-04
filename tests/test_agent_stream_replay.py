@@ -176,6 +176,58 @@ def test_turn_activity_tracks_concurrent_same_name_tools_and_survives_refresh(cl
     assert "private-probe-value" not in json.dumps(reply["activity"])
 
 
+def test_interrupting_a_tool_wait_keeps_the_result_unconfirmed(client, monkeypatch):
+    started = Event()
+    release = Event()
+    exited = Event()
+
+    class OneTool:
+        def stream_complete(self, messages, **kwargs):
+            return ChatCompletion(content=None, tool_calls=[
+                ToolCall("bars", "get_bars", '{"symbol":"000001"}'),
+            ])
+
+    def wait_for_result(self, name, arguments):
+        assert name == "get_bars"
+        started.set()
+        try:
+            assert release.wait(10)
+            return '{"error":"late result"}'
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(ToolRegistry, "execute", wait_for_result)
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda config: OneTool())
+    sid = client.post("/api/agent/sessions").json()["session_id"]
+    stream_key = "agent-activity-stop"
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        future = workers.submit(client.post, "/api/agent/turn", json={
+            "session_id": sid, "stream_key": stream_key, "message": "查询历史行情",
+        })
+        try:
+            assert started.wait(5)
+            stop = client.post("/api/agent/control", json={
+                "action": "interrupt", "session_id": sid, "stream_key": stream_key,
+            })
+            assert stop.status_code == 200
+            response = future.result(timeout=5)
+        finally:
+            release.set()
+            if started.is_set():
+                assert exited.wait(5)
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["interrupted"] is True
+    assert result["activity"]["outcome"] == "stopped"
+    assert [entry["status"] for entry in result["activity"]["entries"]] == ["unknown"]
+    page = client.get(f"/api/agent/sessions/{sid}/messages").json()
+    assert page["messages"][-1]["activity"] == result["activity"]
+    replay = client.get("/api/agent/stream", params={"session_id": sid, "turn_id": result["turn_id"]})
+    assert "event: interrupted" in replay.text
+    assert "timed out" not in replay.text and "late result" not in replay.text
+
+
 def test_resume_waits_for_the_reserved_turn_instead_of_replaying_the_previous_terminal_event(client, monkeypatch):
     sid = client.post("/api/agent/sessions").json()["session_id"]
     agent_api._publish_stream(sid, TurnEvent(event="done", data={"turn_id": "older", "summary": "上一轮"}))
