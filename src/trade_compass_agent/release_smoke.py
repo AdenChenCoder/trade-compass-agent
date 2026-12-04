@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+from fastapi.testclient import TestClient
 
 from trade_compass_agent import __version__
 from trade_compass_agent.command_catalog import command_catalog
@@ -17,6 +18,7 @@ from trade_compass_agent.runtime.skills import (
     load_skill_reference,
 )
 from trade_compass_agent.web.dist import resolve_web_dist
+from trade_compass_agent.web.app import create_app
 from trade_compass_agent.mobile.helper import verify_bundled_helper
 
 
@@ -43,6 +45,14 @@ def collect_release_smoke() -> dict[str, object]:
     if missing:
         raise RuntimeError("installed package assets missing: " + ", ".join(missing))
     verify_bundled_helper()
+
+    client = TestClient(create_app())
+    for workflow_id in ("catalyst_calendar_cn", "premarket_briefing", "risk_advisor"):
+        response = client.get(f"/api/workflows/{workflow_id}/validation").raise_for_status()
+        validation = response.json()
+        if not validation["ok"]:
+            failed = ", ".join(check["name"] for check in validation["checks"] if not check["ok"])
+            raise RuntimeError(f"installed workflow {workflow_id} did not validate: {failed}")
 
     skills = discover_external_skills(
         project_root=Path("/__trade_compass_no_source_checkout__"),

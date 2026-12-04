@@ -70,6 +70,23 @@ class WorkflowManifest:
     evaluation_hooks: tuple[str, ...] = ()
     path: Path | None = None
 
+    def resolve_output_schema(self) -> Path:
+        """Locate the declared schema in the workflow, installation, or checkout."""
+        raw_path = self.output_schema
+        if self.path is None:
+            return PROJECT_ROOT / raw_path
+        candidate = self.path.parent / raw_path
+        if candidate.is_file():
+            return candidate
+        package_prefix = "src/trade_compass_agent/"
+        if raw_path.startswith(package_prefix):
+            packaged = PACKAGE_ROOT / raw_path.removeprefix(package_prefix)
+            if packaged.is_file():
+                return packaged
+        if raw_path.startswith("schemas/"):
+            return resolve_schema_path(raw_path)
+        return PROJECT_ROOT / raw_path
+
 
 @dataclass(frozen=True)
 class WorkflowStepResult:
@@ -517,7 +534,7 @@ def run_workflow_asset_by_id(
 
 
 def validate_workflow_asset_output(manifest: WorkflowManifest, output: dict[str, Any]) -> None:
-    schema_path = _workflow_relative_path(manifest, manifest.output_schema)
+    schema_path = manifest.resolve_output_schema()
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     validate_schema(output, schema)
 
@@ -1002,22 +1019,6 @@ def _collect_source_refs(value: Any, *, limit: int = 200) -> list[str]:
 
     visit(value)
     return refs[:limit]
-
-
-def _workflow_relative_path(manifest: WorkflowManifest, raw_path: str) -> Path:
-    if manifest.path is None:
-        return PROJECT_ROOT / raw_path
-    candidate = manifest.path.parent / raw_path
-    if candidate.is_file():
-        return candidate
-    package_prefix = "src/trade_compass_agent/"
-    if raw_path.startswith(package_prefix):
-        packaged = PACKAGE_ROOT / raw_path.removeprefix(package_prefix)
-        if packaged.is_file():
-            return packaged
-    if raw_path.startswith("schemas/"):
-        return resolve_schema_path(raw_path)
-    return PROJECT_ROOT / raw_path
 
 
 def _workflow_asset_directory(manifest: WorkflowManifest) -> Path:
