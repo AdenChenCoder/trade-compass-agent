@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from dataclasses import dataclass, field
@@ -119,7 +120,7 @@ class NotificationConfig:
 @dataclass(frozen=True)
 class AgentConfig:
     require_llm: bool = True
-    max_tool_rounds: int = 30
+    max_tool_rounds: int = 60
     learning_enabled: bool = False
     multimodal: bool = True
     llm_session_titles: bool = False
@@ -144,16 +145,14 @@ class LLMConfig:
     timeout: float = 900.0
     max_retries: int = 2
     cli_path: str = ""  # optional native Codex executable
-    agent_timeout: float = 3600.0
-    native_max_tool_calls: int = 30
     vision_model: str = ""  # fallback model for vision tasks (e.g. gpt-4o-mini)
     vision_provider: str = ""  # provider for vision_model (defaults to main provider)
     vision_api_key_env: str = ""  # API key env for vision provider (defaults to main)
     local_report_review_model: str = ""  # optional independent LM Studio factual reviewer
 
     def __post_init__(self) -> None:
-        if type(self.native_max_tool_calls) is not int or self.native_max_tool_calls < 1:
-            raise ValueError("llm.native_max_tool_calls must be an integer >= 1")
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("llm.timeout must be a positive, finite number of seconds")
         if not isinstance(self.local_report_review_model, str):
             raise ValueError("llm.local_report_review_model must be a string")
 
@@ -307,6 +306,11 @@ _config_cache: AppConfig | None = None
 _config_cache_key: tuple | None = None
 
 
+def _agent_tool_round_limit(raw: dict) -> int:
+    configured = int(raw.get("max_tool_rounds", AgentConfig.max_tool_rounds))
+    return AgentConfig.max_tool_rounds if configured == 30 else configured
+
+
 def load_app_config(path: Path | None = None) -> AppConfig:
     """Load and cache AppConfig. Cache is invalidated on file mtime change."""
     global _config_cache, _config_cache_key
@@ -407,7 +411,7 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         ),
         agent=AgentConfig(
             require_llm=bool(agent_raw.get("require_llm", True)),
-            max_tool_rounds=int(agent_raw.get("max_tool_rounds", 30)),
+            max_tool_rounds=_agent_tool_round_limit(agent_raw),
             learning_enabled=bool(agent_raw.get("learning_enabled", False)),
             multimodal=bool(agent_raw.get("multimodal", True)),
             llm_session_titles=bool(agent_raw.get("llm_session_titles", False)),
@@ -419,8 +423,6 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             timeout=float(llm_raw.get("timeout", 900.0)),
             max_retries=int(llm_raw.get("max_retries", 2)),
             cli_path=str(llm_raw.get("cli_path", "")),
-            agent_timeout=float(llm_raw.get("agent_timeout", 3600.0)),
-            native_max_tool_calls=llm_raw.get("native_max_tool_calls", 30),
             vision_model=str(llm_raw.get("vision_model", "")),
             vision_provider=str(llm_raw.get("vision_provider", "")),
             vision_api_key_env=str(llm_raw.get("vision_api_key_env", "")),

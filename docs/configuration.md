@@ -120,28 +120,14 @@ llm:
   provider: codex
   model: "gpt-6.1-sol"  # empty uses the agent's configured default model
   cli_path: ""  # resolve codex from the service's PATH, or set an absolute path
-  agent_timeout: 600
-  native_max_tool_calls: 30
-  timeout: 90  # text-only support tasks
+  timeout: 900  # seconds waiting for model activity
 ```
 
-`llm.native_max_tool_calls` is a positive integer limiting business-tool calls
-within each native agent run; its default is 30. It is independent of
-`agent.max_tool_rounds`, which controls the application-managed API/local-model
-loop. A tool-call count is not a model-round count: several tools can belong to
-one model round. Codex keeps its native conversation across successful turns.
-
-`llm.agent_timeout` is the total time budget, including a final conclusion.
-An earlier parent-task deadline takes precedence. The tool phase reserves the
-smaller of `llm.timeout` and 25% of the effective total budget for a text-only
-conclusion. This reserve does not extend the deadline. When the call limit or
-tool-phase time limit is reached, further business tools are disabled; the
-conclusion uses the existing receipts and passes the application's report checks.
-It must retain failures and unfinished work instead of treating a budget stop as
-completed research. Previously committed mutations are not replayed to finish
-the report. Long tasks, including their conclusion and checks, are not guaranteed
-to finish within the remaining budget. Switching connections preserves these
-budget settings.
+`agent.max_tool_rounds` controls the application-managed API or local-model
+loop. Its default is 60, including the final response. A round can request
+several tools. Native Codex keeps its conversation across successful turns
+and has no application-wide tool-call ceiling. See the
+[Agent execution policy](agent-execution-policy.md) for waiting and recovery.
 
 Codex uses the official app-server stdio protocol and its experimental dynamic
 tool interface. Codex CLI 0.165.0 with `gpt-6.1-sol` is the validated runtime for this adapter;
@@ -261,19 +247,9 @@ budget (about 76.8K tokens with these defaults). Full session history remains
 available. Changing compression settings takes effect on the next Agent turn.
 
 LM Studio requests stream progress and do not automatically replay timed-out
-generations, even when `llm.max_retries` is nonzero. The streamed request read
-timeout defaults to 900 seconds without incoming data; this is separate from
-the task's total time budget. Scheduled Agent steps and custom prompt jobs have a 30-minute
-budget; the main research workflows have a shared 60-minute budget. Postmarket
-archive and weekly review each have a 180-minute budget for full historical
-knowledge review and Dreaming. The intraday autonomous trading workflow has a 30-minute outer budget,
-including a 29-minute Agent step, and retains its existing overlap and trade
-execution guards. Nested work always respects the earlier parent deadline.
-These longer task budgets apply regardless of the selected model. Explicit
-caller deadlines still take precedence. `llm.agent_timeout` defaults to 3600
-seconds. Direct memory model calls,
-Dreaming's procedure extraction and daily/weekly diary sessions also use this budget, while
-remaining bounded by the earlier workflow deadline.
+generations. The streamed request read timeout defaults to 900 seconds without
+incoming model data. Agent turns use the
+[execution policy](agent-execution-policy.md) across both interactive and scheduled paths.
 
 Completed batches of deferred knowledge reviews are reused while candidate
 versions, active knowledge, user rules, evidence and review policy remain the

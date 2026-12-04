@@ -31,7 +31,7 @@ def test_reviews_have_run_scoped_context_and_keep_legacy_history(
     legacy.write_text("legacy history must remain accessible\n")
     seen = []
 
-    def run(self, prompt, *, timeout):
+    def run(self, prompt):
         seen.append(self.session_id)
         return "fresh review"
 

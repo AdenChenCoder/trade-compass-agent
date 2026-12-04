@@ -100,7 +100,7 @@ def native_config(tmp_path):
     binary.chmod(0o700)
     return AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
                      data_provider="sample", llm=LLMConfig(provider="codex", model="",
-                     cli_path=str(binary), api_key_env="", timeout=5, agent_timeout=5))
+                     cli_path=str(binary), api_key_env="", timeout=5))
 
 
 def test_native_text_and_learning_do_not_require_api_key(native_config):
@@ -250,7 +250,7 @@ def test_stop_during_native_compaction_is_prompt_and_keeps_request(native_config
     monkeypatch.setenv("FAKE_PROTOCOL", str(protocol))
     monkeypatch.setenv("FAKE_STALL", "1")
     config = replace(native_config,
-        llm=replace(native_config.llm, timeout=2, agent_timeout=6),
+        llm=replace(native_config.llm, timeout=2),
         context_compression=CompressionConfig(
             context_budget=5000, protect_recent_count=2, protect_recent_tokens=0))
     events = []
@@ -294,10 +294,19 @@ def test_compaction_deadline_has_terminal_http_and_preserves_history(native_conf
     from trade_compass_agent.web import agent_api
 
     protocol = native_config.data_dir.parent / "deadline-summary.jsonl"
+    from trade_compass_agent.llm.codex_transport import CodexTransport
+    import time
+
+    original_receive = CodexTransport.receive
+
+    def stall_after_start(self, *, deadline=None):
+        return original_receive(self, deadline=time.monotonic() + .15)
+
+    monkeypatch.setattr(CodexTransport, "receive", stall_after_start)
     monkeypatch.setenv("FAKE_PROTOCOL", str(protocol))
     monkeypatch.setenv("FAKE_STALL", "1")
     config = replace(native_config,
-        llm=replace(native_config.llm, timeout=5, agent_timeout=1),
+        llm=replace(native_config.llm, timeout=5),
         context_compression=CompressionConfig(
             context_budget=5000, protect_recent_count=2, protect_recent_tokens=0))
     monkeypatch.setattr(agent_api, "load_app_config", lambda: config)

@@ -240,7 +240,7 @@ def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path, monkeypatch, 
             def __init__(self, config, *, tool_whitelist, **kwargs):
                 assert "search_decisions" in tool_whitelist
 
-            def run(self, prompt, *, timeout):
+            def run(self, prompt):
                 assert "5 笔核对通过的独立结算" in prompt
                 rows = json.loads(registry.execute("search_decisions", {"symbol": "000001"}))
                 assert {row["id"] for row in rows} == set(refs)

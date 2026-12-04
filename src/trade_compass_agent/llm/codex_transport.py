@@ -27,8 +27,9 @@ class CodexRPCError(AgentUnavailableError):
 
 
 class CodexTransport:
-    def __init__(self, binary, cwd, check, *, runtime=None):
+    def __init__(self, binary, cwd, check, *, runtime=None, idle_timeout=900.0):
         self.check = check
+        self.idle_timeout = idle_timeout
         self.events = queue.Queue()
         self.sequence = 0
         self.backlog = deque()
@@ -81,7 +82,7 @@ class CodexTransport:
 
     def send(self, value, *, check_active=True):
         payload = memoryview((json.dumps(value, ensure_ascii=False) + "\n").encode("utf-8"))
-        cleanup_deadline = time.monotonic() + .2
+        deadline = time.monotonic() + (self.idle_timeout if check_active else .2)
         try:
             fd = self.process.stdin.fileno()
             with selectors.DefaultSelector() as selector:
@@ -89,7 +90,7 @@ class CodexTransport:
                 while payload:
                     if check_active:
                         self.check()
-                    elif time.monotonic() >= cleanup_deadline:
+                    if time.monotonic() >= deadline:
                         raise AgentUnavailableError("Codex 未响应中断请求，本轮进程将关闭。")
                     if not selector.select(timeout=.1):
                         continue
@@ -103,15 +104,21 @@ class CodexTransport:
         except (BrokenPipeError, OSError):
             raise AgentUnavailableError("Codex 已断开，请检查登录和 CLI 版本后重试。") from None
 
-    def receive(self):
+    def receive(self, *, deadline=None):
         if self.backlog:
             self.check()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Codex 在等待模型或进程响应时超时。")
             return self.backlog.popleft()
-        return self._receive()
+        return self._receive(deadline)
 
-    def _receive(self):
+    def _receive(self, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self.idle_timeout
         while True:
             self.check()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Codex 在等待模型或进程响应时超时。")
             try:
                 event = self.events.get(timeout=.1)
             except queue.Empty:
@@ -124,8 +131,9 @@ class CodexTransport:
         self.sequence += 1
         request_id = self.sequence
         self.send({"id": request_id, "method": method, "params": params})
+        deadline = time.monotonic() + self.idle_timeout
         while True:
-            event = self._receive()
+            event = self._receive(deadline)
             if event.get("id") == request_id and "method" not in event:
                 if "error" in event:
                     raise CodexRPCError(method, event["error"])

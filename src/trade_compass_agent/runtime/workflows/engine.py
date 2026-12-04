@@ -5,6 +5,7 @@ import hashlib
 import uuid
 import time
 import threading
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,7 +30,7 @@ from trade_compass_agent.runtime.tools.policy import default_tool_policy
 from trade_compass_agent.runtime.tools.readers import run_reader_tool
 from trade_compass_agent.runtime.tools.registry import ToolRegistry
 from trade_compass_agent.runtime.types import TurnEvent
-from trade_compass_agent.llm.providers import LLMExecutionCancelled, llm_request_deadline
+from trade_compass_agent.llm.providers import LLMExecutionCancelled, check_execution_active, llm_request_deadline
 
 BUILTIN_WORKFLOW_DIR = PACKAGE_ROOT / "workflows"
 
@@ -63,11 +64,28 @@ class WorkflowManifest:
     output_schema: str
     risk_policy: dict[str, Any]
     persistence: dict[str, Any] = field(default_factory=dict)
-    timeout_seconds: int = 300
+    timeout_seconds: int | None = None
     retry_policy: dict[str, Any] = field(default_factory=dict)
     degradation_policy: dict[str, Any] = field(default_factory=dict)
     evaluation_hooks: tuple[str, ...] = ()
     path: Path | None = None
+
+    def resolve_output_schema(self) -> Path:
+        """Locate the declared schema in the workflow, installation, or checkout."""
+        raw_path = self.output_schema
+        if self.path is None:
+            return PROJECT_ROOT / raw_path
+        candidate = self.path.parent / raw_path
+        if candidate.is_file():
+            return candidate
+        package_prefix = "src/trade_compass_agent/"
+        if raw_path.startswith(package_prefix):
+            packaged = PACKAGE_ROOT / raw_path.removeprefix(package_prefix)
+            if packaged.is_file():
+                return packaged
+        if raw_path.startswith("schemas/"):
+            return resolve_schema_path(raw_path)
+        return PROJECT_ROOT / raw_path
 
 
 @dataclass(frozen=True)
@@ -135,7 +153,6 @@ REQUIRED_V2_WORKFLOW_FIELDS = (
     "output_schema",
     "persistence",
     "risk_policy",
-    "timeout_seconds",
     "retry_policy",
     "degradation_policy",
     "evaluation_hooks",
@@ -180,7 +197,7 @@ def load_workflow_asset(path: Path) -> WorkflowManifest:
         output_schema=str(raw["output_schema"]),
         risk_policy=dict(raw.get("risk_policy") or {}),
         persistence=dict(raw.get("persistence") or {}),
-        timeout_seconds=int(raw.get("timeout_seconds") or 300),
+        timeout_seconds=_optional_positive_int(raw.get("timeout_seconds"), path, "timeout_seconds"),
         retry_policy=dict(raw.get("retry_policy") or {}),
         degradation_policy=dict(raw.get("degradation_policy") or {}),
         evaluation_hooks=tuple(str(item) for item in raw.get("evaluation_hooks") or ()),
@@ -227,8 +244,19 @@ def run_workflow_asset(
     artifact_paths: list[str] = []
     status = "completed"
     error = ""
+    deadline = time.monotonic() + manifest.timeout_seconds if manifest.timeout_seconds is not None else None
+
+    def publication_cancelled() -> bool:
+        # A failed step closes its trace, while an allowed degraded report may still publish.
+        return ((cancel_event is not None and cancel_event.is_set())
+                or (deadline is not None and time.monotonic() >= deadline))
+
+    def check_publication_active() -> None:
+        with llm_request_deadline(deadline, is_cancelled=publication_cancelled):
+            check_execution_active()
+
     try:
-        with llm_request_deadline(time.monotonic() + manifest.timeout_seconds, is_cancelled=context.is_cancelled):
+        with llm_request_deadline(deadline, is_cancelled=context.is_cancelled):
             _execute_steps_with_retry(
                 manifest,
                 inputs,
@@ -244,6 +272,7 @@ def run_workflow_asset(
                 depth=_depth,
                 visited=(*_visited, manifest.id),
             )
+            check_execution_active()
         if cancel_event is not None and cancel_event.is_set():
             raise TimeoutError(f"{manifest.id}: scheduler deadline reached")
         output = _with_metadata(manifest, inputs, _compose_workflow_output(manifest, inputs, outputs, warnings), context)
@@ -251,9 +280,10 @@ def run_workflow_asset(
             status = "degraded"
             error = str(output.get("error") or "workflow degraded")
         validate_workflow_asset_output(manifest, output)
+        check_publication_active()
         context.record("builtin.schema_validated", {"workflow_id": manifest.id})
         if persist:
-            artifact = persist_workflow_asset_output(manifest, output, data_dir=root)
+            artifact = persist_workflow_asset_output(manifest, output, data_dir=root, check_active=check_publication_active)
             if artifact is not None:
                 artifact_paths.append(str(artifact))
                 context.record("builtin.artifact_written", {"path": str(artifact)})
@@ -269,11 +299,16 @@ def run_workflow_asset(
             raise
         output = _degraded_output(manifest, inputs, context, error, warnings)
         validate_workflow_asset_output(manifest, output)
-        if persist:
-            artifact = persist_workflow_asset_output(manifest, output, data_dir=root)
-            if artifact is not None:
-                artifact_paths.append(str(artifact))
-                context.record("builtin.degraded_artifact_written", {"path": str(artifact)})
+        try:
+            check_publication_active()
+            if persist:
+                artifact = persist_workflow_asset_output(manifest, output, data_dir=root, check_active=check_publication_active)
+                if artifact is not None:
+                    artifact_paths.append(str(artifact))
+                    context.record("builtin.degraded_artifact_written", {"path": str(artifact)})
+        except (TimeoutError, LLMExecutionCancelled) as stopped:
+            status, error = "timed_out", str(stopped)
+            raise TimeoutError(error) from stopped
         return output
     finally:
         _persist_run_record(
@@ -370,14 +405,15 @@ def _execute_steps_with_timeout(
     depth: int,
     visited: tuple[str, ...],
 ) -> None:
-    deadline = time.monotonic() + manifest.timeout_seconds
-
     def execute_steps() -> None:
-        with llm_request_deadline(deadline, is_cancelled=context.is_cancelled):
-            _execute_steps_once(
-                manifest, inputs, outputs, warnings, artifact_paths, stack, config, context,
-                data_dir=data_dir, persist=persist, trigger=trigger, depth=depth, visited=visited,
-            )
+        _execute_steps_once(
+            manifest, inputs, outputs, warnings, artifact_paths, stack, config, context,
+            data_dir=data_dir, persist=persist, trigger=trigger, depth=depth, visited=visited,
+        )
+
+    if manifest.timeout_seconds is None:
+        execute_steps()
+        return
 
     from trade_compass_agent.data.network import drain_timeout_workers, run_with_timeout
     message = f"{manifest.id}: workflow timed out after {manifest.timeout_seconds}s"
@@ -438,6 +474,7 @@ def _execute_steps_once(
             )
         if context.is_cancelled():
             return
+        check_execution_active()
         outputs[step.id] = result
         warnings.extend(result.warnings)
         if step.persist_artifact and persist:
@@ -497,7 +534,7 @@ def run_workflow_asset_by_id(
 
 
 def validate_workflow_asset_output(manifest: WorkflowManifest, output: dict[str, Any]) -> None:
-    schema_path = _workflow_relative_path(manifest, manifest.output_schema)
+    schema_path = manifest.resolve_output_schema()
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     validate_schema(output, schema)
 
@@ -507,6 +544,7 @@ def persist_workflow_asset_output(
     output: dict[str, Any],
     *,
     data_dir: Path,
+    check_active: Callable[[], None] = check_execution_active,
 ) -> Path | None:
     persistence = manifest.persistence or {}
     if persistence.get("kind") != "jsonl":
@@ -523,8 +561,11 @@ def persist_workflow_asset_output(
     )
     path = data_dir / rendered.removeprefix("data/")
     path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(output, ensure_ascii=False, sort_keys=True) + "\n"
+    check_active()
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(output, ensure_ascii=False, sort_keys=True) + "\n")
+        check_active()
+        handle.write(line)
     return path
 
 
@@ -676,8 +717,11 @@ def persist_workflow_step_artifact(
     }
     path = data_dir / "workflows" / manifest.id / "steps" / step.id / f"{as_of}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    check_execution_active()
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        check_execution_active()
+        handle.write(line)
     return path
 
 
@@ -975,22 +1019,6 @@ def _collect_source_refs(value: Any, *, limit: int = 200) -> list[str]:
 
     visit(value)
     return refs[:limit]
-
-
-def _workflow_relative_path(manifest: WorkflowManifest, raw_path: str) -> Path:
-    if manifest.path is None:
-        return PROJECT_ROOT / raw_path
-    candidate = manifest.path.parent / raw_path
-    if candidate.is_file():
-        return candidate
-    package_prefix = "src/trade_compass_agent/"
-    if raw_path.startswith(package_prefix):
-        packaged = PACKAGE_ROOT / raw_path.removeprefix(package_prefix)
-        if packaged.is_file():
-            return packaged
-    if raw_path.startswith("schemas/"):
-        return resolve_schema_path(raw_path)
-    return PROJECT_ROOT / raw_path
 
 
 def _workflow_asset_directory(manifest: WorkflowManifest) -> Path:

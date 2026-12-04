@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import time
 from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -28,9 +27,9 @@ logger = logging.getLogger(__name__)
 
 def _memory_llm_call(config, system_prompt: str, user_content: str) -> str:
     """Keep reasoning enabled for memory judgments and evidence validation."""
-    from trade_compass_agent.llm.providers import ChatMessage, create_chat_client, llm_request_deadline
+    from trade_compass_agent.llm.providers import ChatMessage, create_chat_client, llm_review_model_profile
 
-    with llm_request_deadline(time.monotonic() + config.llm.agent_timeout):
+    with llm_review_model_profile():
         return create_chat_client(config).complete([
             ChatMessage(role="system", content=system_prompt),
             ChatMessage(role="user", content=user_content),

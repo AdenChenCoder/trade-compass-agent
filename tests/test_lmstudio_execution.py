@@ -458,7 +458,7 @@ def test_qwen_thinking_sampling_does_not_change_other_providers_or_models(monkey
 
 
 @pytest.mark.parametrize("weekly", [False, True])
-def test_dream_diary_respects_configured_agent_budget(monkeypatch, tmp_path, weekly):
+def test_dream_diary_starts_the_scheduled_agent_without_an_elapsed_deadline(monkeypatch, tmp_path, weekly):
     from trade_compass_agent.memory.dream_diary import run_dream_diary
 
     captured = {}
@@ -467,15 +467,13 @@ def test_dream_diary_respects_configured_agent_budget(monkeypatch, tmp_path, wee
         def __init__(self, config, *, job_id, **kwargs):
             captured["job_id"] = job_id
 
-        def run(self, prompt, *, timeout):
-            captured["timeout"] = timeout
+        def run(self, prompt):
             return "日记"
 
     monkeypatch.setattr("trade_compass_agent.ops.agent_session.ScheduledAgentSession", Session)
-    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
-                       llm=LLMConfig(agent_timeout=3600))
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     assert run_dream_diary(config, "observations", weekly=weekly) == "日记"
-    assert captured == {"job_id": "dreaming-weekly-diary" if weekly else "dreaming-diary", "timeout": 3600}
+    assert captured == {"job_id": "dreaming-weekly-diary" if weekly else "dreaming-diary"}
 
 
 @pytest.mark.parametrize("weekly", [False, True])
@@ -650,14 +648,16 @@ def test_empty_final_response_keeps_available_usage_in_failure_audit(monkeypatch
             "failed", 4, 1)
 
 
-def test_builtin_schedules_allow_slow_models_with_matching_workflow_budgets(tmp_path):
+def test_builtin_schedules_and_workflows_allow_slow_models_without_elapsed_deadlines(tmp_path):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
     registry = JobRegistry()
     registry.from_config(config)
     for job in registry.all():
         manifest = engine.load_workflow_asset(engine.BUILTIN_WORKFLOW_DIR / job.workflow_id / "workflow.yaml")
-        expected = {"autonomous_trading": 1800, "postmarket": 14400, "weekly": 10800}.get(job.id, 3600)
-        assert job.timeout_seconds == manifest.timeout_seconds == expected
+        assert job.timeout_seconds is None
+        assert manifest.timeout_seconds is None
+        assert all(step.timeout_seconds is None for step in manifest.steps
+                   if step.uses.startswith("tool:builtin.agent_"))
 
 
 @pytest.mark.parametrize("text,receipts,rejected", [

@@ -2,6 +2,18 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [0.5.23] - 2026-12-04
+
+- Remove the overall Agent task timeout so long-running work can finish. Model
+  requests retain individual wait limits, and API Agent turns support up to
+  60 model rounds.
+- Preserve completed work when a task stops and prevent cancelled runs from
+  publishing late results or committing paper trades. On restart, reconcile
+  unconfirmed trades by their original IDs without sending them again.
+- Preserve individual intraday stock assessments as they are submitted. When
+  required assessments are missing, the original Agent can submit the rest and
+  the run shows any unresolved items alongside verified fills.
+
 ## [0.5.22] - 2026-12-03
 
 - Limit end-of-day review attribution to the report day and weekly performance

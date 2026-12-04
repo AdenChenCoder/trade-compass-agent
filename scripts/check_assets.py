@@ -236,7 +236,6 @@ def _check_workflow_assets(
             "output_schema",
             "persistence",
             "risk_policy",
-            "timeout_seconds",
             "retry_policy",
             "degradation_policy",
             "evaluation_hooks",

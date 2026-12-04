@@ -140,14 +140,14 @@ def test_daily_archive_sources_use_scheduler_calendar(tmp_path, monkeypatch, tim
 
 
 @pytest.mark.parametrize("summary", [False, True])
-def test_direct_memory_calls_bind_agent_budget_and_preserve_parent_cancel(tmp_path, monkeypatch, summary):
+def test_direct_memory_calls_preserve_parent_control_without_adding_a_task_deadline(tmp_path, monkeypatch, summary):
     import time
     from types import SimpleNamespace
     from trade_compass_agent.llm import providers
     from trade_compass_agent.runtime.tools import builtin_operations
 
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
-                       llm=LLMConfig(provider="disabled", agent_timeout=17))
+                       llm=LLMConfig(provider="disabled", timeout=17))
     seen = []
 
     class Client:
@@ -159,10 +159,8 @@ def test_direct_memory_calls_bind_agent_budget_and_preserve_parent_cancel(tmp_pa
 
     monkeypatch.setattr(providers, "create_chat_client", lambda config: Client())
     call = builtin_operations._summary_llm_call if summary else builtin_operations._memory_llm_call
-    before = time.monotonic()
     assert call(config, "system", "evidence") == "[]"
-    after = time.monotonic()
-    assert seen[0][0] is not None and before + 17 <= seen[0][0] <= after + 17
+    assert seen[0][0] is None
     assert seen[0][1:] == (False, summary)
     parent_deadline = time.monotonic() + 5
     with providers.llm_request_deadline(parent_deadline, is_cancelled=lambda: True):

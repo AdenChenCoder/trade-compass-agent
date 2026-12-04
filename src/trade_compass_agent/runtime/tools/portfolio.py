@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from trade_compass_agent.domain import AccountKind, PaperTrade
 from trade_compass_agent.evaluation.signal_store import latest_signals_by_symbol
+from trade_compass_agent.llm.providers import check_execution_active
 from trade_compass_agent.portfolio import JsonPaperPortfolio
 from trade_compass_agent.portfolio.accounts import AccountStore
 from trade_compass_agent.portfolio.lot_sizing import (
@@ -24,6 +25,7 @@ from trade_compass_agent.portfolio.lot_sizing import (
     suggest_rebalance_for_pnl,
 )
 from trade_compass_agent.portfolio.market_rules import infer_market_rules
+from trade_compass_agent.portfolio.simulator import PaperPortfolio
 from trade_compass_agent.portfolio.trading_policy import (
     AutonomousTradingStore,
     TradeRejected,
@@ -92,23 +94,28 @@ def revoke_and_reconcile_paper_trade(
     trade_id: str | None,
     *,
     memory_dir: Path | None = None,
+    sync_projections: bool = True,
+    blocking: bool = True,
 ) -> str | None:
-    """Atomically revoke an interrupted order's commit permit and check the ledger."""
+    """Revoke an interrupted order's permit and look up its original ledger ID."""
     if not trade_id:
         return None
     from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
     ledger_path = data_dir / "paper_trades.jsonl"
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    _mark_trade_revoked(trade_id)
     try:
-        with portfolio_transaction(ledger_path):
-            _mark_trade_revoked(trade_id)
+        with portfolio_transaction(ledger_path, blocking=blocking):
             portfolio = JsonPaperPortfolio(ledger_path, costs=costs)
-            matched = next((t for t in portfolio.trades if t.trade_id == trade_id), None)
-            if matched is None:
+            index = next((i for i, trade in enumerate(portfolio.trades) if trade.trade_id == trade_id), None)
+            if index is None:
                 return None
+            matched = portfolio.trades[index]
+            at_execution = PaperPortfolio(portfolio.costs)
+            at_execution.trades = portfolio.trades[:index + 1]
             acct_str = matched.account.value if hasattr(matched.account, "value") else str(matched.account)
-            held = next((p for p in portfolio.positions() if p.symbol == matched.symbol and p.account == acct_str), None)
+            held = next((p for p in at_execution.positions() if p.symbol == matched.symbol and p.account == acct_str), None)
             if matched.side == "sell":
                 position_after = {"quantity": held.quantity if held else 0, "closed": held is None}
             else:
@@ -118,7 +125,7 @@ def revoke_and_reconcile_paper_trade(
                 }
             settlement = {}
             if matched.side == "sell":
-                closed = [row for row in portfolio.realized_trades() if row.exit_trade_id == trade_id]
+                closed = [row for row in at_execution.realized_trades() if row.exit_trade_id == trade_id]
                 settlement = {
                     "realized_pnl": round(sum(row.pnl for row in closed), 2),
                     "realized_pnl_basis": "fifo_after_entry_and_exit_fees",
@@ -146,6 +153,8 @@ def revoke_and_reconcile_paper_trade(
                 },
                 ensure_ascii=False,
             )
+        if not sync_projections:
+            return receipt
         try:
             _update_signal_tracker(data_dir, portfolio)
         except Exception:
@@ -156,6 +165,8 @@ def revoke_and_reconcile_paper_trade(
             except Exception:
                 pass
         return receipt
+    except BlockingIOError:
+        return None
     except Exception as exc:
         logger.warning("Could not reconcile interrupted paper trade %s: %s", trade_id, exc)
         return None
@@ -620,19 +631,25 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
         user_authorization({"symbol": symbol, "side": side, "quantity": quantity,
                             "price": price, "price_source": price_source, "account": acct.value})
     fee = portfolio.estimate_fee(trade)
-    def validate_execution(current_portfolio):
+    execution_guard = kwargs.get("_execution_guard")
+
+    def check_order_active():
+        check_execution_active()
         if _is_trade_revoked(trade_id):
             raise TradeRejected("工具执行已超时中止，本次订单未提交", "execution_timed_out_before_commit")
-        execution_guard = kwargs.get("_execution_guard")
         if execution_guard is not None:
             execution_guard()
-        from trade_compass_agent.llm.providers import check_execution_active
-        check_execution_active()
+        if price_source == "market_quote":
+            _validate_quote_time(price_as_of, _market_now())
+
+    def validate_execution(current_portfolio):
+        if any(previous.trade_id == trade_id for previous in current_portfolio.trades):
+            raise TradeRejected("原成交编号已存在，请核对已保存回执。", "trade_already_recorded", trade_id=trade_id)
+        check_order_active()
         require_single_account(stack.config.data_dir, acct)
         if autonomous and not AutonomousTradingStore(stack.config.data_dir).read():
             raise TradeRejected("自主交易已关闭，本次交易未成交", "autonomous_trading_disabled")
         if price_source == "market_quote":
-            _validate_quote_time(price_as_of, _market_now())
             if side == "buy":
                 if quantity < rules.min_lot or (
                     rules.board not in ("科创板", "北交所") and quantity % rules.min_lot
@@ -650,15 +667,9 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
                     raise TradeRejected("零股卖出须一次性卖出该标的剩余持仓", "invalid_lot_size")
         if before_trade_commit := kwargs.get("_before_trade_commit"):
             before_trade_commit(trade)
-            # Never extend authorization past a cancellation during the local write.
-            if execution_guard is not None:
-                execution_guard()
-            check_execution_active()
-            if price_source == "market_quote":
-                _validate_quote_time(price_as_of, _market_now())
 
     try:
-        portfolio.record(trade, before_record=validate_execution)
+        portfolio.record(trade, before_record=validate_execution, check_active=check_order_active)
     except TradeRejected as exc:
         return json.dumps(exc.payload, ensure_ascii=False)
     except ValueError as exc:
@@ -852,7 +863,6 @@ def tool_batch_paper_trades(stack: MarketStack, **kwargs: Any) -> str:
             continue
 
         def validate_import(_portfolio):
-            from trade_compass_agent.llm.providers import check_execution_active
             check_execution_active()
             require_single_account(stack.config.data_dir, acct)
 
@@ -860,6 +870,7 @@ def tool_batch_paper_trades(stack: MarketStack, **kwargs: Any) -> str:
             portfolio.record(
                 trade,
                 before_record=validate_import,
+                check_active=check_execution_active,
             )
         except ValueError as exc:
             results.append({"symbol": symbol, "status": "rejected", "error": str(exc)})

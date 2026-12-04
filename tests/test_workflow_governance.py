@@ -3,8 +3,12 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
+
+import pytest
 
 from trade_compass_agent.config import PROJECT_ROOT
 from trade_compass_agent.runtime.facts import FactStore
@@ -130,7 +134,7 @@ def test_workflow_manifests_load_and_run_without_persistence(tmp_path, monkeypat
         "weekend_review",
     } <= set(workflows)
     morning_steps = {step.id: step for step in workflows["morning_plan"].steps}
-    assert morning_steps["agent_plan"].timeout_seconds == 1800
+    assert morning_steps["agent_plan"].timeout_seconds is None
 
     catalyst = run_workflow_asset_by_id(
         "catalyst_calendar_cn",
@@ -495,7 +499,8 @@ def test_workflow_asset_v2_rejects_cross_workflow_cycles(tmp_path: Path):
         raise AssertionError("expected cross-workflow cycle to be rejected")
 
 
-def test_workflow_asset_v2_persists_explicit_step_artifacts(tmp_path: Path):
+@pytest.mark.parametrize("cancel_at_validation", [False, True])
+def test_workflow_asset_v2_persists_explicit_step_artifacts(tmp_path: Path, monkeypatch, cancel_at_validation):
     folder = tmp_path / "workflow" / "reader_probe"
     folder.mkdir(parents=True)
     (folder / "workflow.yaml").write_text(
@@ -537,18 +542,24 @@ def test_workflow_asset_v2_persists_explicit_step_artifacts(tmp_path: Path):
         encoding="utf-8",
     )
 
-    output = run_workflow_asset(
-        load_workflow_asset(folder / "workflow.yaml"),
-        {"as_of": "2026-06-26", "content": "600519 公司公告称业绩增长。"},
-        config=AppConfig(data_dir=tmp_path / "data", data_provider="sample"),
-        data_dir=tmp_path / "data",
-        run_id="reader-step-artifact",
-    )
+    root = tmp_path / "data"
+    config = AppConfig(data_dir=root, memory_dir=tmp_path / "memory", data_provider="sample")
+    manifest = load_workflow_asset(folder / "workflow.yaml")
+    inputs = {"as_of": "2026-06-26", "content": "600519 公司公告称业绩增长。"}
+    step_path = root / "workflows" / "reader_probe" / "steps" / "read" / "2026-06-26.jsonl"
+    run_path = root / "workflow_runs" / "reader-step-artifact" / "run.json"
+    cancel = threading.Event()
+    if cancel_at_validation:
+        _cancel_after_output_validation(monkeypatch, cancel)
+        with pytest.raises(TimeoutError):
+            run_workflow_asset(manifest, inputs, config=config, run_id="reader-step-artifact", cancel_event=cancel)
+        assert not (root / "workflows" / "reader_probe" / "2026-06-26.jsonl").exists()
+        run_record = json.loads(run_path.read_text())
+        assert run_record["status"] == "timed_out" and run_record["artifact_paths"] == [str(step_path)]
+        return
 
-    step_path = tmp_path / "data" / "workflows" / "reader_probe" / "steps" / "read" / "2026-06-26.jsonl"
-    run_record = json.loads(
-        (tmp_path / "data" / "workflow_runs" / "reader-step-artifact" / "run.json").read_text(encoding="utf-8")
-    )
+    output = run_workflow_asset(manifest, inputs, config=config, run_id="reader-step-artifact", cancel_event=cancel)
+    run_record = json.loads(run_path.read_text())
     step_artifact = json.loads(step_path.read_text(encoding="utf-8").splitlines()[0])
 
     assert output["workflow_id"] == "reader_probe"
@@ -558,7 +569,20 @@ def test_workflow_asset_v2_persists_explicit_step_artifacts(tmp_path: Path):
     assert step_artifact["source_refs"] == ["unit-test:reader"]
 
 
-def test_workflow_asset_v2_degrades_runtime_failures_when_policy_allows(tmp_path: Path):
+def _cancel_after_output_validation(monkeypatch, cancel):
+    from trade_compass_agent.runtime.workflows import engine
+
+    validate = engine.validate_workflow_asset_output
+
+    def validate_then_cancel(*args):
+        validate(*args)
+        cancel.set()
+
+    monkeypatch.setattr(engine, "validate_workflow_asset_output", validate_then_cancel)
+
+
+@pytest.mark.parametrize("cancel_at_validation", [False, True])
+def test_workflow_asset_v2_degrades_runtime_failures_when_policy_allows(tmp_path: Path, monkeypatch, cancel_at_validation):
     folder = tmp_path / "workflow" / "degrade_probe"
     folder.mkdir(parents=True)
     (folder / "workflow.yaml").write_text(
@@ -596,20 +620,27 @@ def test_workflow_asset_v2_degrades_runtime_failures_when_policy_allows(tmp_path
         encoding="utf-8",
     )
 
-    output = run_workflow_asset(
-        load_workflow_asset(folder / "workflow.yaml"),
-        {"as_of": "2026-06-26"},
-        config=AppConfig(data_dir=tmp_path / "data", data_provider="sample"),
-        data_dir=tmp_path / "data",
-        run_id="degraded-v2",
-    )
+    manifest = load_workflow_asset(folder / "workflow.yaml")
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    artifact_path = config.data_dir / "workflows" / "degrade_probe" / "2026-06-26.jsonl"
+    run_path = config.data_dir / "workflow_runs" / "degraded-v2" / "run.json"
+    cancel = threading.Event()
+    if cancel_at_validation:
+        _cancel_after_output_validation(monkeypatch, cancel)
+        with pytest.raises(TimeoutError):
+            run_workflow_asset(manifest, {"as_of": "2026-06-26"}, config=config, run_id="degraded-v2", cancel_event=cancel)
+        assert not artifact_path.exists()
+        run_record = json.loads(run_path.read_text())
+        assert run_record["status"] == "timed_out" and run_record["artifact_paths"] == []
+        return
+
+    output = run_workflow_asset(manifest, {"as_of": "2026-06-26"}, config=config, run_id="degraded-v2", cancel_event=cancel)
 
     assert output["workflow_id"] == "degrade_probe"
     assert output["degraded"] is True
     assert output["warnings"] and output["warnings"][0].startswith("workflow degraded:")
-    artifact_path = tmp_path / "data" / "workflows" / "degrade_probe" / "2026-06-26.jsonl"
     assert artifact_path.is_file()
-    run_record = json.loads((tmp_path / "data" / "workflow_runs" / "degraded-v2" / "run.json").read_text())
+    run_record = json.loads(run_path.read_text())
     assert run_record["status"] == "failed"
     assert run_record["artifact_paths"] == [str(artifact_path)]
 
@@ -1266,6 +1297,38 @@ def test_workflow_api_visibility(client, monkeypatch):
     assert rows[-1]["workflow_id"] == "idea_generation_cn"
     assert "steps" not in rows[-1]
     assert rows[-1]["ideas"][0]["symbol"] == "600519"
+
+
+@pytest.mark.parametrize(
+    ("schema_text", "expected_checks"),
+    [
+        pytest.param(None, {"output_schema": False}, id="missing"),
+        pytest.param("{", {"output_schema": True, "output_schema_schema": False}, id="broken-json"),
+        pytest.param('{"type":87}', {"output_schema": True, "output_schema_schema": False}, id="invalid-schema"),
+    ],
+)
+def test_workflow_validation_reports_schema_failure(client, monkeypatch, tmp_path, schema_text, expected_checks):
+    from trade_compass_agent.web import api
+
+    schema_path = tmp_path / "output.schema.json"
+    if schema_text is not None:
+        schema_path.write_text(schema_text, encoding="utf-8")
+    manifest = replace(
+        load_workflow_assets()["catalyst_calendar_cn"],
+        path=tmp_path / "workflow.yaml",
+        output_schema=schema_path.name,
+    )
+    monkeypatch.setattr(api, "_workflow_catalog", lambda: {manifest.id: manifest})
+
+    response = client.get(f"/api/workflows/{manifest.id}/validation")
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert {
+        check["name"]: check["ok"]
+        for check in response.json()["checks"]
+        if check["name"].startswith("output_schema")
+    } == expected_checks
 
 
 def test_agent_tool_schemas_use_llm_safe_function_names():

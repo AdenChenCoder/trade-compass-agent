@@ -111,7 +111,7 @@ def run_procedure_extraction(
         config, job_id=job_id, memory_actor="dreaming", step_id=run_id or None, run_id=run_id, run_date=run_date,
         tool_whitelist=tools,
     )
-    return session.run(prompt, timeout=int(config.llm.agent_timeout))
+    return session.run(prompt)
 
 
 def procedure_write_issue(config: AppConfig, as_of: date, action: str, evidence: object, confidence: object) -> str:
@@ -305,7 +305,7 @@ def run_dream_diary(
         config, job_id=job_id, step_id=run_id or None, run_id=run_id, run_date=run_date,
         tool_whitelist={"session_search", "search_memory"},
     )
-    return session.run(prompt, timeout=int(config.llm.agent_timeout))
+    return session.run(prompt)
 
 
 def append_dream_diary(memory_dir: Path, entry: str, *, run_date: date | None = None) -> Path:

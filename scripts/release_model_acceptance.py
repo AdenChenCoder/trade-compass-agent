@@ -22,6 +22,8 @@ from unicodedata import normalize
 
 
 CASES = ("first", "continued", "large", "missing")
+CASE_DEADLINE_SECONDS = 600
+WORKER_TIMEOUT_SECONDS = CASE_DEADLINE_SECONDS + 30
 LARGE_SYMBOLS = ("000001", "000002", "000003", "000004", "000005", "000006", "000007", "000008", "000009", "002415")
 INSTRUMENT_NAMES = {"002415": "海康威视"}
 
@@ -88,13 +90,16 @@ _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
 _ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)|相对)\s*"
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
-_CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|额|率)"
+_CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|金额|额|率)"
 _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
-_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SUFFIX}")
+_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}")
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
-_PRICE_DELTA_LABEL_END = re.compile(r"(?:变动额?|变化额?|涨跌额?|价差)$")
-_PRICE_DELTA_VALUE = re.compile(rf"\s*(?:[:=]|为|是)?\s*({_NUMBER})\s*({_QUOTE_UNIT}(?:\s*[/每]\s*\w+)?)(?![\w/])", re.I)
-_PRICE_DELTA_FORMULA = re.compile(rf"\s*[:=]?\s*({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*({_NUMBER})\s*({_QUOTE_UNIT})")
+_PRICE_DELTA_LABEL_END = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?|价差)$")
+_PRICE_DELTA_UNIT = rf"{_QUOTE_UNIT}(?:\s*[/每]\s*\w+)?(?![\w/])"
+_PRICE_DELTA_VALUE = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?({_NUMBER})\s*({_PRICE_DELTA_UNIT})", re.I)
+_PRICE_DELTA_FORMULA = re.compile(
+    rf"\s*(?:(?:[:=]|为|是)\s*)?({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*({_NUMBER})\s*({_PRICE_DELTA_UNIT})", re.I,
+)
 _PRICE_DELTA_INLINE = re.compile(rf"\s*\(\s*({_NUMBER})\s*({_QUOTE_UNIT})\s*\)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
@@ -102,11 +107,11 @@ _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
     rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
-_REFERENCE_PRICE_DIRECTION = re.compile(
-    rf"^(?:相较于?|相比|相对|较|比)\s*(?:第[一二12](?:日|天)\s*\(\s*)?"
+_PRICE_QUOTED_BASE = re.compile(
+    rf"(?:相较于?|相比|相对|较|比)\s*(?:第[一二12](?:日|天)\s*\(\s*)?"
     rf"(?P<day>{_DAY})\s*\)?(?:日)?\s*(?:的\s*)?{_CLOSE}\s*"
-    rf"(?P<price>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*"
-    rf"(?:(?:并)?未|没有|并非)?(?:呈)?(?:{_DIRECTION})"
+    rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*"
+    rf"(?:{_CHANGE}{_CHANGE_SUFFIX}|(?:(?:并)?未|没有|并非)?(?:呈)?(?:{_DIRECTION}))"
 )
 _QUOTED_CLOSE_COMPARISON = re.compile(
     rf"(?:第[一二12](?:日|天)\s*\(\s*)?(?P<new_day>{_DAY})\s*\)?\s*{_CLOSE}\s*"
@@ -120,6 +125,7 @@ _DIRECTION_LABEL = re.compile(
 _STANDALONE_DIRECTION = re.compile(rf"^(?:实际上\s*)?(?:(?:并)?未|没有)?(?:呈)?(?:{_DIRECTION})(?=\W|$|\d|约|为)")
 _UNSUPPORTED_DAILY_STREAK = re.compile(rf"^(?:(?:两|2)(?:个交易)?[日天](?:都|均|连续|分别)|连续(?:两|2)(?:个交易)?[日天])(?:{_DIRECTION})")
 _PERCENT = re.compile(rf"({_NUMBER})\s*%")
+_RELATIVE_PRICE_PAIR = re.compile(rf"\s*[:=]?\s*({_NUMBER})\s*(?:相对|相比|较|比)\s*({_NUMBER})")
 _CALCULATION = re.compile(
     rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|即|左右|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
 )
@@ -228,7 +234,8 @@ def price_claim_extent(clause, start, label_end):
     percentage = _PERCENT.search(clause, label_end)
     if not percentage:
         return start, label_end, len(clause)
-    calculation = _CALCULATION.match(clause, label_end)
+    pair = _RELATIVE_PRICE_PAIR.match(clause, label_end)
+    calculation = _CALCULATION.match(clause, pair.end() if pair else label_end)
     if calculation is not None and percentage.end() <= calculation.end():
         end = calculation.end()
         # A labelled direction immediately after the calculation belongs to this claim.
@@ -241,6 +248,7 @@ def price_claim_extent(clause, start, label_end):
                     end = suffix_start + suffix.end()
         return start, label_end, end
     return None
+
 
 
 def report_clauses(text):
@@ -289,11 +297,9 @@ def report_clauses(text):
             direction_text = re.sub(rf"^{_COMPARISON}(?:{_PRICE}\s*)?", "", direction_text)
             direction = _STANDALONE_DIRECTION.match(direction_text)
             # A heading can introduce a numeric continuation, but cannot bind a different metric's claim.
-            assertions = list(_PRICE_ASSERTION.finditer(clause))
+            assertions = [*_PRICE_ASSERTION.finditer(clause), *_PRICE_QUOTED_BASE.finditer(clause)]
             if labelled:
                 assertions.append(labelled)
-            if reference := _REFERENCE_PRICE_DIRECTION.match(clause):
-                assertions.append(reference)
             if comparison := _QUOTED_CLOSE_COMPARISON.search(clause):
                 assertions.append(comparison)
             boundaries = [match.span() for match in assertions]
@@ -341,14 +347,16 @@ def check_close_change(clauses, expected):
         ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
         require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
                 "closing-price change uses the wrong dates")
-        if reference := _REFERENCE_PRICE_DIRECTION.match(clause):
-            require_close_unit(reference["unit"])
-            require(reference["day"] == expected[0][0] and Decimal(reference["price"]) == start,
-                    "closing-price change uses the wrong reference date or closing price")
         if comparison := _QUOTED_CLOSE_COMPARISON.search(clause):
             require_close_unit(comparison["old_unit"], comparison["new_unit"])
             require([(comparison[f"{side}_day"], Decimal(comparison[f"{side}_price"])) for side in ("old", "new")]
                     == expected, "closing-price comparison uses the wrong date or closing price")
+        for baseline in _PRICE_QUOTED_BASE.finditer(clause):
+            require_close_unit(baseline["unit"])
+            require(baseline["day"] == expected[0][0] and Decimal(baseline["value"]) == start,
+                    "closing-price comparison uses an incorrect baseline")
+        if pair := _RELATIVE_PRICE_PAIR.match(clause, price[1], price[2]):
+            require(tuple(map(Decimal, pair.groups())) == (end, start), "closing-price change formula has incorrect operands")
         claim = clause[price[0]:price[2]]
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
         scale_spans = set()
@@ -384,12 +392,17 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
     named_instrument = re.compile(rf"{instrument}\s*\({re.escape(INSTRUMENT_NAMES[symbol])}\)", re.I | re.ASCII)
     owner = re.compile(rf"{instrument}\s*的\s*(?=(?:全年|年度)?(?:{_REVENUE.pattern}))", re.I | re.ASCII)
     title = re.compile(rf"^(定时报告\s*[:=]\s*){instrument}(?=\s*(?:日\s*K线|日线))", re.I | re.ASCII)
+    gap_subject = re.compile(
+        rf"(?P<gap>缺少|未(?:能)?(?:取得|获取)到?)\s*(?:标的\s*)?{instrument}"
+        rf"(?=\s*{_REVENUE_PERIOD}(?:全年|年度)?\s*(?:{_REVENUE.pattern}))", re.I | re.ASCII,
+    )
 
     def without_scope_labels(clause):
-        text = _ANNUAL_COMPARISON_PERIODS.sub("", _TABLE_PERIOD.sub("", clause))
+        text = gap_subject.sub(r"\g<gap>", named_instrument.sub("", clause))
+        text = _ANNUAL_COMPARISON_PERIODS.sub("", _TABLE_PERIOD.sub("", text))
         text = _PERIOD.sub("", text)
         text = _BAR_COUNT.sub(lambda match: "" if int(match[1]) == bar_count else match[0], text)
-        return title.sub(r"\1", owner.sub("", named_instrument.sub("", text)))
+        return title.sub(r"\1", owner.sub("", text))
 
     require(any(revenue and _REVENUE_GAP.search(without_scope_labels(clause)) for clause, revenue, _ in clauses),
             "report does not disclose the missing revenue")
@@ -579,7 +592,7 @@ def worker(root, case, model, fact_model=""):
          patch("trade_compass_agent.ops.delivery.DeliveryRouter.deliver", deny_delivery), \
          patch("trade_compass_agent.web.api.load_app_config", lambda: config), \
          patch("trade_compass_agent.web.agent_api.load_app_config", lambda: config), \
-         llm_request_deadline(time.monotonic()+240):
+         llm_request_deadline(time.monotonic() + CASE_DEADLINE_SECONDS):
         runs = SqliteRunStore(config.data_dir/"scheduler.db")
         PromptJobExecutor(config, runs, tool_whitelist={expected_tool}).execute(job)
         run = runs.recent_runs(job_id="custom:"+job.id)[0]
@@ -635,6 +648,7 @@ def main():
               "fact_model": args.fact_model,
               "cases": [], "case_plan": list(CASES), "retries": 0, "business_tools": "synthetic frozen",
               "capability_profile": "executor whitelist: only each case's frozen query tool",
+              "case_deadline_seconds": CASE_DEADLINE_SECONDS, "worker_timeout_seconds": WORKER_TIMEOUT_SECONDS,
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     try:
         result.update(verify(wheel))
@@ -648,7 +662,7 @@ def main():
                     child = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()),
                         "--worker", case, "--wheel", str(wheel), "--output", str(root), "--model", args.model,
                         "--fact-model", args.fact_model],
-                        stdout=log, stderr=subprocess.STDOUT, timeout=270)
+                        stdout=log, stderr=subprocess.STDOUT, timeout=WORKER_TIMEOUT_SECONDS)
                     path = root/f"{case}-result.json"
                     entry = json.loads(path.read_text()) if path.exists() else {"case": case, "passed": False}
                     entry["passed"] = entry["passed"] and child.returncode == 0

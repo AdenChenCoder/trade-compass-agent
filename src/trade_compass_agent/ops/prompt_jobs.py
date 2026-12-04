@@ -202,11 +202,14 @@ class PromptJobExecutor:
         job_key = f"custom:{job.id}"
 
         run = self.run_store.create_run(job_key, trigger=trigger)
-        if not self.run_store.start_run_if_idle(run):
-            self.run_store.skip_run(run, reason="同一任务正在运行")
-            logger.info("Prompt job %s already running (overlap guard)", job.name)
-            return
+        with self.run_store.own_run(run) as owned:
+            if not owned:
+                self.run_store.skip_run(run, reason="同一任务正在运行")
+                logger.info("Prompt job %s already running (overlap guard)", job.name)
+                return
+            self._execute_owned(job, run)
 
+    def _execute_owned(self, job: PromptJob, run) -> None:
         try:
             step = self.run_store.create_step_run(run.id, "agent")
             self.run_store.start_step(step)

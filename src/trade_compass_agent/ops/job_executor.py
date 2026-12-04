@@ -66,11 +66,14 @@ class JobExecutor:
             self.run_store.skip_run(run, reason="非交易日")
             return run
 
-        if not self.run_store.start_run_if_idle(run):
-            self.run_store.skip_run(run, reason="同一 Job 正在运行（overlap guard）")
-            return run
+        with self.run_store.own_run(run) as owned:
+            if not owned:
+                self.run_store.skip_run(run, reason="同一 Job 正在运行（overlap guard）")
+                return run
+            return await self._execute_owned(job, run, trigger, reflection_context, as_of)
 
-        deadline = time.monotonic() + job.timeout_seconds
+    async def _execute_owned(self, job, run, trigger, reflection_context, as_of) -> RunRecord:
+        deadline = time.monotonic() + job.timeout_seconds if job.timeout_seconds is not None else None
 
         # Resolve stale pending reflections, then inject past lessons
         if job.agent_session:
@@ -85,9 +88,12 @@ class JobExecutor:
             from trade_compass_agent.data.network import drain_timeout_workers, run_with_timeout
 
             stopped = threading.Event()
+            operation_deadline = time.monotonic() + self.config.llm.timeout
+            if deadline is not None:
+                operation_deadline = min(operation_deadline, deadline)
 
             def resolve_reflections():
-                with llm_request_deadline(deadline, is_cancelled=stopped.is_set):
+                with llm_request_deadline(operation_deadline, is_cancelled=stopped.is_set):
                     self.reflection.resolve_pending(
                         job.id, resolve_fn=make_market_resolve_fn(self.config, as_of=as_of),
                         mem_store=mem_store, config=self.config, as_of=as_of,
@@ -96,7 +102,7 @@ class JobExecutor:
             def bounded_reflections():
                 with drain_timeout_workers():
                     return run_with_timeout(
-                        resolve_reflections, max(.001, deadline - time.monotonic()),
+                        resolve_reflections, max(.001, operation_deadline - time.monotonic()),
                         "Resolve pending reflections", is_cancelled=stopped.is_set,
                         on_timeout=stopped.set,
                     )
@@ -151,7 +157,7 @@ class JobExecutor:
         run: RunRecord,
         ctx: StepContext,
         trigger: str,
-        deadline: float,
+        deadline: float | None,
     ) -> None:
         from trade_compass_agent.runtime.workflows.engine import run_workflow_asset_by_id
         from trade_compass_agent.llm.providers import llm_request_deadline
@@ -170,6 +176,8 @@ class JobExecutor:
                 )
 
         def bounded_workflow():
+            if deadline is None:
+                return execute_workflow()
             from trade_compass_agent.data.network import drain_timeout_workers, run_with_timeout
             with drain_timeout_workers():
                 return run_with_timeout(
@@ -182,10 +190,8 @@ class JobExecutor:
         # workflow has cancellation-aware commit guards and runs on a daemon.
         workflow_task = asyncio.create_task(asyncio.to_thread(bounded_workflow))
         try:
-            done, _pending = await asyncio.wait({workflow_task}, timeout=max(0, deadline - time.monotonic()))
-            if not done:
-                raise TimeoutError("Workflow scheduler deadline reached")
-            output = workflow_task.result()
+            remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
+            output = await asyncio.wait_for(asyncio.shield(workflow_task), timeout=remaining)
             analysis = extract_analysis_from_workflow_output(output)
             data = {
                 "workflow_id": job.workflow_id,

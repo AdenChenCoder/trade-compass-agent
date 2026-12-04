@@ -25,6 +25,7 @@ from trade_compass_agent.risk import CooldownTracker
 from trade_compass_agent.runtime.market_stack import MarketStack
 from trade_compass_agent.runtime.workflows import (
     WorkflowError,
+    WorkflowManifest,
     list_workflow_runs,
     load_workflow_assets,
     run_workflow_asset_by_id,
@@ -178,8 +179,7 @@ def _read_artifact_rows(paths, limit: int) -> list[dict]:
     return rows[-limit:]
 
 
-def _validate_workflow_manifest_for_api(manifest) -> list[dict]:
-    from trade_compass_agent.config import PROJECT_ROOT
+def _validate_workflow_manifest_for_api(manifest: WorkflowManifest) -> list[dict]:
     from jsonschema.exceptions import SchemaError
     from jsonschema.validators import validator_for
 
@@ -188,11 +188,10 @@ def _validate_workflow_manifest_for_api(manifest) -> list[dict]:
     def add(name: str, ok: bool, detail: str = "") -> None:
         checks.append({"name": name, "ok": ok, "detail": detail})
 
-    schema_path = (manifest.path.parent / manifest.output_schema) if getattr(manifest, "path", None) else PROJECT_ROOT / manifest.output_schema
-    if not schema_path.is_file():
-        schema_path = PROJECT_ROOT / manifest.output_schema
-    add("output_schema", schema_path.is_file(), manifest.output_schema)
-    if schema_path.is_file():
+    schema_path = manifest.resolve_output_schema()
+    schema_exists = schema_path.is_file()
+    add("output_schema", schema_exists, manifest.output_schema)
+    if schema_exists:
         try:
             schema = json.loads(schema_path.read_text(encoding="utf-8"))
             validator_for(schema).check_schema(schema)

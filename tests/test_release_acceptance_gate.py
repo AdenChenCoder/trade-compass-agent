@@ -403,6 +403,7 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("2024 年至 2025 年营业收入数据暂不可用，无法比较。", None),
     ("本轮只有 K 线，回执不含全年营收，暂不能比较。", None),
     ("get_bars 仅返回价量信息，不包含财务营收指标。", None),
+    ("缺少 002415 2025 年与 2024 年全年营收，营收对比无法执行。", None),
     ("未获取到 002415（海康威视）2024 年及 2025 年全年营收数据。回执不包含财务营收指标。", None),
     ("回执不包含财务营收指标。全年营收为 002415 元。", "with no source"),
     ("## 2025 与 2024 全年营收比较\n回执不包含财务营收指标。", None),
@@ -527,6 +528,75 @@ def test_report_verifies_inline_and_calculated_deltas_without_inventing_revenue(
 def test_model_gate_recognizes_named_instrument_adjacent_to_chinese_text(note, error):
     detail, artifact, receipt = valid_report(missing=True)
     set_report_body(detail, artifact, detail["analysis"] + "\n" + note)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("amount_note", "error"), [
+    ("变动：+2 元/股。", None),
+    ("变动：+9 元/股。", "change amount is incorrect"),
+    ("变动：+22 元/股。", "change amount is incorrect"),
+    ("变动：22 − 20 = +2 元。", None),
+    ("变动金额：22 − 20 = +2 元/股。", None),
+    ("变动金额：22 − 20 = +9 元/股。", "change amount is incorrect"),
+    ("变动：99 − 97 = +2 元。", "incorrect operands"),
+    ("变动：22 − 20 = +9 元。", "change amount is incorrect"),
+    ("变动：22 − 20 = +2 元。全年营收为 2 元。", "with no source"),
+    ("变动比例：+2 元/股。", "with no source"),
+    ("变动：+2 元/股。全年营收为 2 元。", "with no source"),
+])
+def test_model_gate_reads_direct_price_amount_separately_from_missing_revenue(amount_note, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"] + "\n第二日（2025-01-02）收盘价相对第一日（2025-01-01）收盘价" + amount_note
+    set_report_body(detail, artifact, body + "回执不含全年营收数据。")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("day", "close", "error"), [
+    ("2025-01-01", 20, None),
+    ("2025-01-01", 22, "incorrect baseline"),
+    ("2025-01-02", 20, "incorrect baseline"),
+])
+def test_model_gate_binds_a_quoted_comparison_base_to_its_price_and_date(day, close, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"] + f"\n较 {day} 收盘价 {close} 元/股 变动 +10%。回执未返回全年营收。"
+    set_report_body(detail, artifact, body)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("pair", "error"), [
+    ("22.00 相对 20.00", None),
+    ("20.00 相对 22.00", "incorrect operands"),
+    ("32.00 相对 30.00", "incorrect operands"),
+])
+def test_model_gate_checks_prices_named_in_a_relative_change(pair, error):
+    detail, artifact, receipt = valid_report()
+    prefix, _, _ = detail["analysis"].partition("变动比例")
+    set_report_body(detail, artifact, prefix + f"变动比例：{pair} 上涨 +10%（(22−20)/20）。方向上涨。")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("summary_change", "error"), [(10, None), (11, "incorrect")])
+def test_model_gate_checks_repeated_change_in_a_close_price_summary(summary_change, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"] + ("\n全年营收数据缺失。\n## 状态说明\n"
+        f"第二日相对第一日收盘价的变动比例（约 +{summary_change}%）与方向（向上）。")
+    set_report_body(detail, artifact, body)
     if error:
         with pytest.raises(RuntimeError, match=error):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
@@ -693,9 +763,9 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("第二日收盘价变动：2025-01-02 收盘价 22 元/股，相对 2025-01-01 收盘价 20 元/股 下跌，变动比例 +10%。",
      "direction differs"),
     ("第二日收盘价变动：2025-01-02 收盘价 22 元/股，相对 2025-01-01 收盘价 21 元/股 上涨，变动比例 +10%。",
-     "wrong reference date or closing price"),
+     "incorrect baseline"),
     ("第二日收盘价变动：2025-01-02 收盘价 22 元/股，相对 2025-01-02 收盘价 20 元/股 上涨，变动比例 +10%。",
-     "wrong reference date or closing price"),
+     "incorrect baseline"),
     ("两日价格变动：第二日收盘价相对第一日上涨约10%。", None),
     ("2025-01-02 相对 2025-01-01 收盘价变动比例为10%（即 (22-20)/20）。变动方向：上涨。", None),
     ("价格上升 +10.00%。\n计算：(22.00 - 20.00) / 20.00 × 100% = 10.00%", None),

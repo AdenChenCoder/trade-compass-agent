@@ -536,7 +536,7 @@ def _run_review_agent_loop(config, prompt, *, request_id=None, attempt=1, sessio
     if session_id:
         session.session_id = session_id
     try:
-        text = session.run(prompt, timeout=1800)
+        text = session.run(prompt)
     except Exception as exc:
         exc.review_result = _read_review_receipts(config, session.session_id, "")
         raise

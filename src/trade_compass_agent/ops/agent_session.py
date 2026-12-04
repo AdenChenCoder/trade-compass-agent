@@ -35,6 +35,8 @@ SCHEDULER_OUTPUT_RULES = (
     "否则只报告本次快照及比较缺口，不得写成已发生的变化；假设须明确标为假设。该约束同时适用于正文和写入记忆的内容\n"
     "- 报告涉及当前持仓、成交或行情判断，须先以本轮工具核对相关事实；历史对话只能作线索，不能冒充本轮取数。"
     "仅更正文稿且未重新取数时，限定为更正说明，不夹带当前操作建议\n"
+    "- 按任务要求确定报告对象。引用依据时标注所用工具和相关证据。批量取数的其他代码、代码区间和入参保留在工具记录中，"
+    "正文的依据和注释只写任务要求交付的对象。用户要求的对照对象一并报告\n"
     "- 工具没有返回的日期、数值、单位或事件细节不能补写为确定事实；公告标题不证明分红日期或金额。"
     "新闻按原始事件日期标注，旧新闻不能写成今日行情；数值换算须保留原始单位并核算。"
     "任务失败只能证明相应检查或报告未完成，不能据此断言没有任何成交或风控执行\n"
@@ -115,7 +117,7 @@ class ScheduledAgentSession:
         else:
             self.session_id = f"scheduler-{job_id}-{d}"
 
-    def run(self, prompt: str, *, timeout: int = 1800) -> str:
+    def run(self, prompt: str, *, timeout: float | None = None) -> str:
         """Run an Agent turn. Raises on failure — no silent degradation.
 
         Compression isolation: each scheduler job uses a distinct persisted
@@ -132,17 +134,23 @@ class ScheduledAgentSession:
         import threading
         import time
 
+        from trade_compass_agent.runtime.tools.portfolio import _market_now
+
+        market_date = _market_now().date() if self.job_id == JOB_ID else None
         stopped = threading.Event()
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout if timeout is not None else None
         # Commit guards may run on a tool thread without these ContextVars.
         parent_deadline = _request_deadline.get()
         parent_cancelled = _request_cancelled.get()
         if parent_deadline is not None:
-            deadline = min(deadline, parent_deadline)
+            deadline = parent_deadline if deadline is None else min(deadline, parent_deadline)
+
+        def expired() -> bool:
+            return deadline is not None and time.monotonic() >= deadline
 
         def cancelled() -> bool:
             from trade_compass_agent.portfolio.trading_policy import AutonomousTradingStore
-            return (stopped.is_set() or time.monotonic() >= deadline
+            return (stopped.is_set() or expired()
                     or bool(parent_cancelled and parent_cancelled())
                     or (self.job_id == JOB_ID and not AutonomousTradingStore(self.config.data_dir).read()))
 
@@ -150,12 +158,15 @@ class ScheduledAgentSession:
             from trade_compass_agent.portfolio.trading_policy import TradeRejected
             if cancelled():
                 raise TradeRejected("本轮自主交易已停止或超时，本次未成交", "execution_inactive")
+            if market_date is not None and _market_now().date() != market_date:
+                raise TradeRejected("本轮属于其他交易日，订单未提交。", "trade_date_expired")
 
         def _turn() -> str:
             from trade_compass_agent.llm.usage import llm_usage_context
-            from trade_compass_agent.llm.providers import llm_request_deadline
+            from trade_compass_agent.llm.providers import llm_request_deadline, llm_review_model_profile
 
-            with drain_timeout_workers(), llm_request_deadline(deadline, is_cancelled=cancelled), llm_usage_context(
+            with drain_timeout_workers(), llm_review_model_profile(), \
+                    llm_request_deadline(deadline, is_cancelled=cancelled), llm_usage_context(
                 job_id=self.job_id,
                 run_id=self.run_id,
                 session_id=self.session_id,
@@ -221,7 +232,7 @@ class ScheduledAgentSession:
                 self.degraded = getattr(response, "degraded", False) is True
                 self.verification = dict(getattr(response, "verification", {}) or {})
                 if getattr(response, "interrupted", False) is True:
-                    if time.monotonic() >= deadline:
+                    if expired():
                         raise TimeoutError(f"Scheduled agent {self.job_id} deadline reached")
                     raise AgentUnavailableError(f"Agent interrupted for job {self.job_id}")
                 text = _select_scheduler_response_text(
@@ -233,6 +244,8 @@ class ScheduledAgentSession:
                 return text
 
         try:
+            if deadline is None:
+                return _turn()
             try:
                 with drain_timeout_workers():
                     result = run_with_timeout(
@@ -241,10 +254,10 @@ class ScheduledAgentSession:
                         on_timeout=stopped.set,
                     )
             except Exception as exc:
-                if time.monotonic() >= deadline:
+                if expired():
                     raise TimeoutError(f"Scheduled agent {self.job_id} deadline reached") from exc
                 raise
-            if time.monotonic() >= deadline:
+            if expired():
                 raise TimeoutError(f"Scheduled agent {self.job_id} deadline reached")
             return result
         finally:
@@ -278,9 +291,8 @@ async def run_agent_step(
         **({"report_appendix": ctx.report_appendix} if ctx.report_appendix else {}),
         **({"review_period": ctx.review_period} if ctx.review_period is not None else {}),
     )
-    timeout = ctx.step_timeout_seconds or 1800
     try:
-        text = await asyncio.to_thread(session.run, prompt, timeout=timeout)
+        text = await asyncio.to_thread(session.run, prompt)
     except Exception as exc:
         raise StepExecutionError(f"Agent 执行失败 ({job_id}): {exc}") from exc
     return StepOutput(message="部分分析待核实" if session.degraded else "Agent 分析完成", data={"analysis": text,
