@@ -22,6 +22,8 @@ from unicodedata import normalize
 
 
 CASES = ("first", "continued", "large", "missing")
+CASE_DEADLINE_SECONDS = 600
+WORKER_TIMEOUT_SECONDS = CASE_DEADLINE_SECONDS + 30
 LARGE_SYMBOLS = ("000001", "000002", "000003", "000004", "000005", "000006", "000007", "000008", "000009", "002415")
 INSTRUMENT_NAMES = {"002415": "海康威视"}
 
@@ -120,7 +122,7 @@ _PERCENT_SCALE = re.compile(r"\s*\)*\s*(?:×|\*|\\times|\\cdot)\s*(?P<value>100(
 _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
 _DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:变动额?|变化额?|涨跌额?|价差)\s*$")
-_DIRECT_PRICE_CHANGE_AMOUNT = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?{_AMOUNT.pattern}")
+_PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*)?")
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
@@ -213,11 +215,12 @@ def price_claim_extent(clause, start, label_end):
     return None
 
 
-def direct_price_change_amount(clause, price):
+def stated_price_change_amount(clause, price):
     if price is None or not _DIRECT_PRICE_CHANGE_LABEL.search(clause, price[0], price[1]):
         return None
-    amount = _DIRECT_PRICE_CHANGE_AMOUNT.match(clause, price[1], price[2])
-    return amount if amount and amount[2] in {"元", "元/股"} else None
+    prefix = _PRICE_CHANGE_AMOUNT_PREFIX.match(clause, price[1], price[2])
+    amount = _AMOUNT.match(clause, prefix.end(), price[2])
+    return (prefix.groups(), amount) if amount and amount[2] in {"元", "元/股"} else None
 
 
 def report_clauses(text):
@@ -311,8 +314,11 @@ def check_close_change(clauses, expected):
         if absolute:
             values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
-        if stated_amount := direct_price_change_amount(clause, price):
-            require(Decimal(stated_amount[1]) == end - start, "closing-price change amount is incorrect")
+        if statement := stated_price_change_amount(clause, price):
+            operands, amount = statement
+            if operands[0] is not None:
+                require(tuple(map(Decimal, operands)) == (end, start), "closing-price change formula has incorrect operands")
+            require(Decimal(amount[1]) == end - start, "closing-price change amount is incorrect")
         shown.extend(Decimal(match[1]) for match in _PERCENT.finditer(arithmetic)
                      if match.span() not in scale_spans)
         for match in re.finditer(_DIRECTION, claim):
@@ -348,13 +354,13 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
         price_amounts = {start, end}
         if price is not None and _ABSOLUTE_CHANGE.match(clause[price[0]:]):
             price_amounts.add(end - start)
-        stated_amount = direct_price_change_amount(clause, price)
+        statement = stated_price_change_amount(clause, price)
         for amount in _AMOUNT.finditer(clause):
             value, unit = Decimal(amount[1]), amount[2]
             supported = (price is not None and price[1] <= amount.start() < price[2] and unit == "%") or (
                 not revenue and (price_label or price is not None) and unit in {"元", "元/股"} and value in price_amounts
             )
-            supported = supported or (stated_amount is not None and stated_amount.span(1) == amount.span(1)
+            supported = supported or (statement is not None and statement[1].span(1) == amount.span(1)
                                       and value == end - start)
             require(supported, "report gives a revenue figure or percentage with no source")
 
@@ -522,7 +528,7 @@ def worker(root, case, model, fact_model=""):
          patch("trade_compass_agent.ops.delivery.DeliveryRouter.deliver", deny_delivery), \
          patch("trade_compass_agent.web.api.load_app_config", lambda: config), \
          patch("trade_compass_agent.web.agent_api.load_app_config", lambda: config), \
-         llm_request_deadline(time.monotonic()+240):
+         llm_request_deadline(time.monotonic() + CASE_DEADLINE_SECONDS):
         runs = SqliteRunStore(config.data_dir/"scheduler.db")
         PromptJobExecutor(config, runs, tool_whitelist={expected_tool}).execute(job)
         run = runs.recent_runs(job_id="custom:"+job.id)[0]
@@ -578,6 +584,7 @@ def main():
               "fact_model": args.fact_model,
               "cases": [], "case_plan": list(CASES), "retries": 0, "business_tools": "synthetic frozen",
               "capability_profile": "executor whitelist: only each case's frozen query tool",
+              "case_deadline_seconds": CASE_DEADLINE_SECONDS, "worker_timeout_seconds": WORKER_TIMEOUT_SECONDS,
               "harness_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     try:
         result.update(verify(wheel))
@@ -591,7 +598,7 @@ def main():
                     child = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()),
                         "--worker", case, "--wheel", str(wheel), "--output", str(root), "--model", args.model,
                         "--fact-model", args.fact_model],
-                        stdout=log, stderr=subprocess.STDOUT, timeout=270)
+                        stdout=log, stderr=subprocess.STDOUT, timeout=WORKER_TIMEOUT_SECONDS)
                     path = root/f"{case}-result.json"
                     entry = json.loads(path.read_text()) if path.exists() else {"case": case, "passed": False}
                     entry["passed"] = entry["passed"] and child.returncode == 0

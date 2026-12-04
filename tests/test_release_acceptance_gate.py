@@ -473,6 +473,10 @@ def test_model_gate_binds_absolute_price_change_even_with_a_revenue_gap(amount):
     ("变动：+2 元/股。", None),
     ("变动：+9 元/股。", "change amount is incorrect"),
     ("变动：+22 元/股。", "change amount is incorrect"),
+    ("变动：22 − 20 = +2 元。", None),
+    ("变动：99 − 97 = +2 元。", "incorrect operands"),
+    ("变动：22 − 20 = +9 元。", "change amount is incorrect"),
+    ("变动：22 − 20 = +2 元。全年营收为 2 元。", "with no source"),
     ("变动比例：+2 元/股。", "with no source"),
     ("变动：+2 元/股。全年营收为 2 元。", "with no source"),
 ])
