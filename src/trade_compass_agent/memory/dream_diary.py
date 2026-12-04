@@ -143,35 +143,44 @@ def _settled_procedure_decisions(config: AppConfig, as_of: date) -> dict[str, st
     from trade_compass_agent.portfolio import JsonPaperPortfolio
 
     portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl", costs=config.trading_costs)
-    zone = ZoneInfo(config.scheduler.timezone)
-    portfolio.trades = [trade for trade in portfolio.trades
-                        if (trade.timestamp.astimezone(zone) if trade.timestamp.tzinfo else trade.timestamp).date() <= as_of]
+    portfolio.restrict_executions(as_of, ZoneInfo(config.scheduler.timezone))
     quantities = Counter()
     for row in portfolio.realized_trades():
         if row.entry_trade_id and row.exit_trade_id and row.entry_trade_id != row.exit_trade_id:
             quantities[row.entry_trade_id] += row.quantity
-    decisions = {row.id: row for row in DecisionStore(config.data_dir).search(limit=None)}
+    def terms(decision):
+        return decision.symbol, decision.account, decision.side, decision.quantity, decision.price
+
+    decisions = {}
+    conflicted = set()
+    for row in DecisionStore(config.data_dir).search(limit=None):
+        previous = decisions.get(row.id)
+        if previous and (terms(row) != terms(previous)
+                         or (row.entry_trade_id and previous.entry_trade_id and row.entry_trade_id != previous.entry_trade_id)):
+            conflicted.add(row.id)
+        elif previous is None or not previous.entry_trade_id:
+            decisions[row.id] = row
+
     entries = {trade.trade_id: trade for trade in portfolio.trades if trade.side == "buy" and trade.trade_id}
     linked_counts = Counter(trade.decision_id for trade in entries.values() if trade.decision_id)
 
     def matches(entry, decision):
-        return (entry.symbol, entry.account.value, entry.side, entry.quantity, entry.price) == (
-            decision.symbol, decision.account, decision.side, decision.quantity, decision.price,
-        )
+        return (entry.symbol, entry.account.value, entry.side, entry.quantity, entry.price) == terms(decision)
 
     # Explicit links on the ledger remain usable while the decision projection
     # is missing. The read tool can rebuild that projection when it is opened.
     confirmed = {}
     for entry in entries.values():
         decision_id = entry.decision_id
-        if not decision_id or linked_counts[decision_id] != 1 or quantities[entry.trade_id] != entry.quantity:
+        if (not decision_id or decision_id in conflicted or linked_counts[decision_id] != 1
+                or quantities[entry.trade_id] != entry.quantity):
             continue
         decision = decisions.get(decision_id)
         if decision is None or (decision.entry_trade_id in (None, entry.trade_id) and matches(entry, decision)):
             confirmed[decision_id] = entry.trade_id
     for decision in decisions.values():
         entry = entries.get(decision.entry_trade_id)
-        if (entry is not None and not entry.decision_id and decision.id not in linked_counts
+        if (entry is not None and not entry.decision_id and decision.id not in linked_counts and decision.id not in conflicted
                 and matches(entry, decision)
                 and quantities[entry.trade_id] == entry.quantity):
             confirmed[decision.id] = entry.trade_id

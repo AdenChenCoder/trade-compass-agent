@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import math
 from typing import Any
@@ -136,6 +136,7 @@ def resolve_pending_with_market(
         return {"unresolved_positions": unresolved}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（盘前无实时估值基线）"
 
     from trade_compass_agent.portfolio import JsonPaperPortfolio, PaperPortfolio
+    from trade_compass_agent.portfolio.simulator import execution_timestamp
     from trade_compass_agent.runtime.market_stack import MarketStack
 
     ledger = config.data_dir / "paper_trades.jsonl"
@@ -147,21 +148,19 @@ def resolve_pending_with_market(
 
     current_positions, closed_lots, baseline_positions = [], [], []
     baseline_day_fills = set()
+    fill_days = {}
     if portfolio is not None:
-        cutoff_trades = []
-        for trade in portfolio.trades:
-            stamp = trade.timestamp
-            local = stamp.astimezone(zone).replace(tzinfo=None) if stamp.tzinfo else stamp
-            if local.date() <= today:
-                cutoff_trades.append(replace(trade, timestamp=local))
-        portfolio.trades = cutoff_trades
+        portfolio.restrict_executions(today, zone)
+        fill_days = {trade.trade_id: execution_timestamp(trade.timestamp, trade.price_source, zone).date()
+                     for trade in portfolio.trades}
         closed_lots = portfolio.realized_trades()
         if any(not snap.get("entry_trade_ids") for _, snap in eligible_snapshots):
             baseline = PaperPortfolio(costs=config.trading_costs)
-            baseline.trades = [trade for trade in cutoff_trades if trade.timestamp.date() < run_date]
+            baseline.trades = portfolio.trades
+            baseline.restrict_executions(run_date - timedelta(days=1), zone)
             baseline_positions = baseline.positions()
-            baseline_day_fills = {(trade.symbol, _position_account(trade)) for trade in cutoff_trades
-                                  if trade.timestamp.date() == run_date}
+            baseline_day_fills = {(trade.symbol, _position_account(trade)) for trade in portfolio.trades
+                                  if fill_days[trade.trade_id] == run_date}
         if historical:
             from trade_compass_agent.portfolio.planning import dated_close_references
 
@@ -235,7 +234,8 @@ def resolve_pending_with_market(
         if held is None:
             closed = [lot for lot in closed_lots if lot.symbol == symbol
                       and (not acct_filter or _position_account(lot) == acct_filter)
-                      and lot.opened_at.date() <= run_date <= lot.closed_at.date()]
+                      and lot.entry_trade_id in fill_days and lot.exit_trade_id in fill_days
+                      and fill_days[lot.entry_trade_id] <= run_date <= fill_days[lot.exit_trade_id]]
             if not original_ids <= {lot.entry_trade_id for lot in closed}:
                 unresolved.append({"symbol": symbol, "account": acct_filter, "reason": "historical_lot_unverified"})
                 continue

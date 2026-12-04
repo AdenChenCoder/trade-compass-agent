@@ -6,12 +6,13 @@ import hashlib
 import json
 import time
 import logging
-from datetime import datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import os
 from pathlib import Path
 from typing import Callable, Iterable
 import tempfile
+from zoneinfo import ZoneInfo
 
 from trade_compass_agent.concurrency import atomic_write
 from trade_compass_agent.config import TradingCostConfig
@@ -23,6 +24,14 @@ from trade_compass_agent.portfolio.costs import estimate_trade_fee
 logger = logging.getLogger(__name__)
 _MARKET_REFRESH_TIMEOUT_SECONDS = 12.0
 _SINA_BATCH_TIMEOUT_SECONDS = 6.0
+_MARKET_TIMEZONE = ZoneInfo("Asia/Shanghai")
+
+
+def execution_timestamp(stamp: datetime, price_source: str | None, zone: ZoneInfo) -> datetime:
+    """Read effective fill time while keeping persisted timestamps and IDs intact."""
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=_MARKET_TIMEZONE if price_source == "market_quote" else zone)
+    return stamp.astimezone(zone)
 
 
 @dataclass(frozen=True)
@@ -71,6 +80,18 @@ class PaperPortfolio:
     def __init__(self, costs: TradingCostConfig | None = None) -> None:
         self.trades: list[PaperTrade] = []
         self.costs = costs or TradingCostConfig()
+        self._execution_zone: ZoneInfo | None = None
+
+    def restrict_executions(self, through: date, zone: ZoneInfo) -> None:
+        """Scope an in-memory reporting view by the scheduler's calendar day."""
+        self.trades = [trade for trade in self.trades
+                       if execution_timestamp(trade.timestamp, trade.price_source, zone).date() <= through]
+        self._execution_zone = zone
+
+    def _execution_order(self, trade: PaperTrade) -> datetime:
+        if self._execution_zone is None:
+            return trade.timestamp
+        return execution_timestamp(trade.timestamp, trade.price_source, self._execution_zone).astimezone(timezone.utc)
 
     def record(self, trade: PaperTrade) -> None:
         self.trades.append(trade)
@@ -120,7 +141,7 @@ class PaperPortfolio:
                     name=names.get(symbol, ""),
                     price_source="last_trade",
                     price_is_fresh=False,
-                    opened_at=min(lot.timestamp for lot in open_lots),
+                    opened_at=open_lots[0].timestamp,
                     entry_trade_ids=tuple(lot.trade_id for lot in open_lots if lot.trade_id),
                 )
             )
@@ -173,7 +194,7 @@ class PaperPortfolio:
     def trade_history(self, *, trade_ids: set[str] | None = None, limit: int | None = None) -> list[dict]:
         """Actual executions, distinct from FIFO lot settlements and decisions."""
         trades = [t for t in self.trades if trade_ids is None or t.trade_id in trade_ids]
-        trades.sort(key=lambda t: t.timestamp.timestamp(), reverse=True)
+        trades.sort(key=lambda trade: self._execution_order(trade).timestamp(), reverse=True)
         if limit is not None:
             trades = trades[:limit]
         return [_trade_payload(t) for t in trades]
@@ -223,7 +244,7 @@ class PaperPortfolio:
         lots: dict[tuple[str, AccountKind], list[_Lot]] = defaultdict(list)
         realized: list[RealizedTrade] = []
         fees: dict[AccountKind, float] = defaultdict(float)
-        for trade in sorted(self.trades, key=lambda item: item.timestamp):
+        for trade in sorted(self.trades, key=self._execution_order):
             key = (trade.symbol, trade.account)
             fee = self.estimate_fee(trade)
             fees[trade.account] += fee
@@ -274,7 +295,8 @@ class PaperPortfolio:
 
     def _last_prices(self) -> dict[tuple[str, AccountKind], float]:
         last_price: dict[tuple[str, AccountKind], float] = {}
-        for trade in self.trades:
+        trades = sorted(self.trades, key=self._execution_order) if self._execution_zone else self.trades
+        for trade in trades:
             last_price[(trade.symbol, trade.account)] = trade.price
         return last_price
 
@@ -448,7 +470,7 @@ class PaperPortfolio:
                     name=names.get(symbol, ""),
                     price_source=price_source,
                     price_is_fresh=price_is_fresh,
-                    opened_at=min(lot.timestamp for lot in open_lots),
+                    opened_at=open_lots[0].timestamp,
                     entry_trade_ids=tuple(lot.trade_id for lot in open_lots if lot.trade_id),
                 )
             )
@@ -458,7 +480,7 @@ class PaperPortfolio:
         equity = 0.0
         peak = 0.0
         max_dd = 0.0
-        for trade in sorted((item for item in self.trades if item.account == account), key=lambda item: item.timestamp):
+        for trade in sorted((item for item in self.trades if item.account == account), key=self._execution_order):
             gross = trade.quantity * trade.price
             fee = self.estimate_fee(trade)
             equity += -gross - fee if trade.side == "buy" else gross - fee
@@ -550,11 +572,7 @@ class JsonPaperPortfolio(PaperPortfolio):
         from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
         with portfolio_transaction(self.path):
-            raw_rows = [
-                json.loads(line)
-                for line in self.path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ] if self.path.exists() else []
+            raw_rows = [row for _, row in self._raw_ledger_rows()]
             needs_rewrite = any(
                 not row.get("trade_id")
                 or (
@@ -594,15 +612,20 @@ class JsonPaperPortfolio(PaperPortfolio):
             self.trades = enriched
             return True
 
-    def _load(self) -> list[PaperTrade]:
+    def _raw_ledger_rows(self) -> Iterable[tuple[int, dict]]:
         if not self.path.exists():
-            return []
+            return
+        for line_number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.strip():
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError(f"Invalid trade ledger row {line_number}: expected a JSON object")
+                yield line_number, row
+
+    def _load(self) -> list[PaperTrade]:
         signal_metadata = None
         trades: list[PaperTrade] = []
-        for line_number, line in enumerate(self.path.read_text(encoding="utf-8").splitlines(), start=1):
-            if not line.strip():
-                continue
-            raw = json.loads(line)
+        for line_number, raw in self._raw_ledger_rows():
             trade_id = str(raw.get("trade_id") or _legacy_trade_id(raw, line_number))
             signal_attribution = raw.get("signal_attribution")
             execution_signal = raw.get("execution_signal")

@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from trade_compass_agent.ops.autonomous_trading import JOB_ID
 from trade_compass_agent.ops.run_content import read_short_stock_reviews
+from trade_compass_agent.portfolio.simulator import execution_timestamp
 from trade_compass_agent.runtime.report_contract import Finding
 
 if TYPE_CHECKING:
@@ -148,8 +149,10 @@ _LABELED_TRADE_PRICE = re.compile(
     r"(?P<label>成交|买入|卖出|平仓|清仓)价(?:格)?\s*(?:为|是|[：:=])?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)(?![0-9.])"
 )
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
-_SHARE_QUANTITY = r"[0-9]+|[零〇一二两三四五六七八九十百千万亿]+"
-_TRADE_QUANTITY = re.compile(rf"(?<![0-9.])({_SHARE_QUANTITY})\s*股")
+_GROUPED_SHARES = r"[0-9]{1,3}(?:[,，][0-9]{3})+"
+_SHARE_QUANTITY = rf"(?:{_GROUPED_SHARES}|[0-9]+|[零〇一二两三四五六七八九十百千万亿]+)"
+_TRADE_QUANTITY = re.compile(rf"(?<![0-9.])(?<![0-9][,，])({_SHARE_QUANTITY})\s*股")
+_TRADE_CLAUSE_BREAK = re.compile(r"[；;]|(?<![0-9])[,，]|[,，](?![0-9]{3}(?:[,，][0-9]{3})*\s*股)")
 _TRADE_ID = re.compile(r"\b(?i:trade_id)[：:= ]+([A-Za-z0-9_-]+)")
 _UNREALIZED_AMOUNT = re.compile(
     r"(?:浮动盈亏|浮盈亏|浮盈|浮亏|未实现盈亏)(?:金额)?\s*(?:暂记为|记为|为|约)?\s*[+\-−]?[0-9]+(?:\.[0-9]+)?\s*元"
@@ -251,11 +254,13 @@ def _journal_records(path: Path):
         logger.warning("Could not read journal records from %s", path.name, exc_info=True)
 
 
-def _local_timestamp(record: dict, zone: ZoneInfo) -> datetime | None:
+def _local_timestamp(record: dict, zone: ZoneInfo, *, fill: bool = False) -> datetime | None:
     try:
         stamp = datetime.fromisoformat(record["timestamp"])
     except (KeyError, TypeError, ValueError):
         return None
+    if fill:
+        return execution_timestamp(stamp, record.get("price_source"), zone)
     return stamp.astimezone(zone) if stamp.tzinfo else stamp
 
 
@@ -333,6 +338,8 @@ def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
     for path in sorted((data_dir / "agent_sessions").glob("*.jsonl")):
         check_execution_active()
         calls: dict[str, dict] = {}
+        original_orders: dict[tuple[str, str], dict] = {}
+        pending_indices: dict[str, int] = {}
         for row in _journal_records(path):
             if row.get("role") == "user":
                 calls.clear()
@@ -343,15 +350,25 @@ def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
                         continue
                     function = _payload(call.get("function"))
                     if function.get("name") == "place_paper_trade":
-                        calls[call["id"]] = _payload(function.get("arguments"))
+                        args = _payload(function.get("arguments"))
+                        calls[call["id"]] = args
+                        trade_id = args.get("trade_id")
+                        if isinstance(trade_id, str) and trade_id:
+                            original_orders[call["id"], trade_id] = args
                 continue
             if row.get("role") != "tool" or row.get("name") != "place_paper_trade":
                 continue
             call_id = row.get("tool_call_id")
-            args = calls.pop(call_id, None) if isinstance(call_id, str) else None
-            if args is None:
+            if not isinstance(call_id, str):
                 continue
             receipt = _payload(row.get("content"))
+            trade_id = receipt.get("trade_id")
+            if receipt.get("historical") is True and isinstance(trade_id, str):
+                args = original_orders.get((call_id, trade_id))
+            else:
+                args = calls.pop(call_id, None)
+            if args is None:
+                continue
             when = _local_timestamp({"timestamp": row.get("tool_result_at")}, zone) or _local_timestamp(row, zone)
             symbol = receipt.get("symbol") or args.get("symbol")
             side = receipt.get("side") or args.get("side")
@@ -360,12 +377,8 @@ def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
                 continue
             if not isinstance(account, str) or account not in _ACCOUNTS:
                 continue
-            trade_id = receipt.get("trade_id")
             if receipt.get("status") == "executed" and isinstance(trade_id, str) and trade_id and receipt.get("symbol") == symbol:
-                execution_time = _local_timestamp(receipt, zone)
-                if execution_time is not None and not execution_time.tzinfo and receipt.get("price_source") == "market_quote":
-                    execution_time = execution_time.replace(tzinfo=ZoneInfo("Asia/Shanghai")).astimezone(zone)
-                when = execution_time or when
+                when = _local_timestamp(receipt, zone, fill=True) or when
                 if trade_id in executed_ids:
                     continue
                 outcome = "executed"
@@ -377,11 +390,22 @@ def _session_orders(data_dir: Path, day: date, zone: ZoneInfo) -> list[dict]:
                 continue
             if when is None or when.date() != day:
                 continue
+            order = {"session_id": path.stem, "tool_call_id": call_id, "time": when.isoformat(),
+                     "symbol": symbol, "side": side, "account": account, "outcome": outcome}
             if outcome == "executed":
                 executed_ids.add(trade_id)
-            orders.append({"session_id": path.stem, "tool_call_id": call_id, "time": when.isoformat(),
-                           "symbol": symbol, "side": side, "account": account, "outcome": outcome,
-                           **({"trade_id": trade_id} if outcome == "executed" else {})})
+                order["trade_id"] = trade_id
+                index = pending_indices.pop(trade_id, None)
+                if index is not None:
+                    orders[index] = order
+                    continue
+            elif outcome == "execution_unknown":
+                pending_id = trade_id or args.get("trade_id")
+                if isinstance(pending_id, str) and pending_id:
+                    if pending_id in executed_ids or pending_id in pending_indices:
+                        continue
+                    pending_indices[pending_id] = len(orders)
+            orders.append(order)
     return orders
 
 
@@ -676,7 +700,7 @@ def _asserted_trade_sentences(parts: dict[str, str]):
 
 def _explicit_trade_fragments(text: str, reference: date):
     """Find literal checks missing from extraction, without inferring trading intent."""
-    for clause in re.split(r"[，,；;]", text):
+    for clause in _TRADE_CLAUSE_BREAK.split(text):
         labeled_prices = [match["price"] for match in _LABELED_TRADE_PRICE.finditer(clause)]
         if not _TRADE_ACTION.search(clause) and not labeled_prices:
             continue
@@ -696,8 +720,9 @@ def _priced_executions(text: str):
 
 
 def _share_amount(token: str) -> int | None:
-    if token.isdecimal():
-        return int(token)
+    digits_only = token.replace(",", "").replace("，", "")
+    if digits_only.isdecimal():
+        return int(digits_only)
     scales = {"十": 10, "百": 100, "千": 1000, "万": 10000, "亿": 100000000}
     digits = {**_CHINESE_NUMBER, "〇": 0}
     total = group = last_scale = 0
@@ -948,7 +973,7 @@ def render_journal_body(
         trade_count = count
         day_fills = [
             row for row in (receipt.get("recent_trades") or [])
-            if isinstance(row, dict) and (stamp := _local_timestamp(row, zone)) is not None and stamp.date() == report_day
+            if isinstance(row, dict) and (stamp := _local_timestamp(row, zone, fill=True)) is not None and stamp.date() == report_day
         ]
         positions = [row for row in (receipt.get("positions") or []) if isinstance(row, dict)]
         reentries = [row for row in (receipt.get("reentry_records") or []) if isinstance(row, dict)]

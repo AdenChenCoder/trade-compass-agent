@@ -159,6 +159,88 @@ def test_journal_uses_exchange_receipt_and_aware_result_day_across_host_midnight
     assert [row["trade_id"] for row in prior] == ["prior-fill"]
 
 
+@pytest.mark.parametrize("recovered", [False, True])
+def test_journal_and_period_review_agree_on_a_market_fill_across_timezones(tmp_path, monkeypatch, recovered):
+    from trade_compass_agent.config import SchedulerConfig
+    from trade_compass_agent.ops.journal_actions import journal_actions, render_journal_body
+    from trade_compass_agent.runtime.review_period import ReviewPeriod
+    from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
+    from trade_compass_agent.runtime.tools import portfolio
+
+    zone = "America/Los_Angeles"
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory",
+                       scheduler=SchedulerConfig(timezone=zone))
+    shanghai = datetime(2026, 11, 24, 9, 45)
+    local_day = date(2026, 11, 23)
+    next_day = date(2026, 11, 24)
+    monkeypatch.setattr(portfolio, "_market_now", lambda: shanghai)
+    monkeypatch.setattr(portfolio, "_latest_execution_price", lambda *_: (10, shanghai))
+    monkeypatch.setattr(portfolio, "buying_power", lambda *_: 100_000)
+    monkeypatch.setattr(portfolio, "require_single_account", lambda *_: None)
+    monkeypatch.setattr(portfolio, "_sync_decision_journal", lambda *_: None)
+    stack = SimpleNamespace(config=config)
+    args = {"symbol": "000001", "side": "buy", "quantity": 1200, "price_source": "market_quote",
+            "trade_id": "market-fill", "record_decision": False}
+    raw = portfolio.tool_place_paper_trade(stack, **args)
+    fill = json.loads(raw)
+    assert fill["status"] == "executed" and fill["timestamp"] == shanghai.isoformat()
+    ledger_path = config.data_dir / "paper_trades.jsonl"
+    ledger_bytes = ledger_path.read_bytes()
+
+    store = SessionStore(config.data_dir / "agent_sessions")
+    session = store.get_or_create("cross-timezone")
+    stamp = datetime(2026, 11, 23, 17, 45)
+    store.append(session, SessionMessageRecord("assistant", "", stamp, tool_calls=[
+        {"id": "order", "function": {"name": "place_paper_trade", "arguments": json.dumps(args)}},
+    ]))
+    if recovered:
+        store.append(session, SessionMessageRecord(
+            "tool", json.dumps({"execution_unconfirmed": True, "trade_id": "market-fill"}), stamp,
+            name="place_paper_trade", tool_call_id="order", tool_result_at="2026-11-24T01:45:00+00:00",
+        ))
+        assert journal_actions(config.data_dir, local_day, zone)["orders"][0]["outcome"] == "execution_unknown"
+        later = datetime(2026, 11, 24, 9)
+        store.append(session, SessionMessageRecord("user", "继续核对", later))
+        # The new turn may reuse a call ID. Only the original order ID belongs to the recovered receipt.
+        store.append(session, SessionMessageRecord("assistant", "", later, tool_calls=[
+            {"id": "order", "function": {"name": "place_paper_trade", "arguments": json.dumps({
+                **args, "symbol": "000002", "trade_id": "new-order",
+            })}},
+        ]))
+        raw = json.dumps({**json.loads(portfolio.revoke_and_reconcile_paper_trade(
+            config.data_dir, config.trading_costs, "market-fill", sync_projections=False,
+        )), "historical": True})
+        stamp = later
+    store.append(session, SessionMessageRecord(
+        "tool", raw, stamp, name="place_paper_trade", tool_call_id="order",
+    ))
+
+    claim = "今日000001买入1,200股。"
+    def review(_system, message, _schema):
+        data = json.loads(message)
+        return journal_review_response({"quote": claim, "kind": "fills", "symbol": "000001", "side": "buy"},
+                                       payload=data)
+
+    for day, count in ((local_day, 1), (next_day, 0)):
+        with portfolio.journal_ledger_read(day):
+            receipt = portfolio.tool_analyze_portfolio(stack)
+        ledger = json.loads(receipt)
+        assert ledger["day_trade_count"] == count
+        assert ledger["recent_trades"][0]["timestamp"] == shanghai.isoformat()
+        assert ledger["journal_trade_facts"][0]["date"] == local_day.isoformat()
+        actions = journal_actions(config.data_dir, day, zone)
+        assert [(row["symbol"], row["outcome"]) for row in actions["orders"]] == ([("000001", "executed")] if count else [])
+        period = ReviewPeriod.read(config, day, cutoff=datetime(2026, 11, 25))
+        assert period.evidence["current"]["trade_count"] == count
+        body, findings, _ = render_journal_body(
+            f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n保留成交记录。",
+            [("analyze_portfolio", receipt)], day.isoformat(), timezone=zone, actions=actions, reflections={}, review_call=review,
+        )
+        assert (claim in body) == bool(count)
+        assert [finding.code for finding in findings] == ([] if count else ["journal_activity_unsupported"])
+    assert ledger_path.read_bytes() == ledger_bytes
+
+
 @pytest.mark.parametrize("with_records", [False, True])
 @pytest.mark.parametrize("unsupported_overview", [None, "今日零对话、零成交，账户维持原持仓，无任何操作。",
                                                    "各账户全天均未采取任何交易或风控行动。",
@@ -600,13 +682,14 @@ def test_journal_prefetch_timeout_keeps_normal_fallback_without_claiming_zero(
     monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio.is_historical_journal", lambda *_: False)
     reads = []
 
-    def execute(calls, *_args):
-        tool, = calls
+    def execute(calls, *_args, on_start, on_result):
+        (tool,) = calls
+        started = loop.time.monotonic()
+        on_start(tool)
         reads.append(tool.name)
         result = ('{"error":"本地账本读取超时","timed_out":true}' if tool.name == "analyze_portfolio"
                   else '{"execution_trades":[{"trade_id":"read-1"}]}')
-        if callback := _args[-1]:
-            callback(tool, result)
+        on_result(tool, started, result)
         return {tool.id: result}
 
     def complete(messages, **kwargs):
@@ -854,7 +937,9 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
     import time
 
     from trade_compass_agent.config import AgentConfig, LLMConfig
-    from trade_compass_agent.llm.providers import ChatCompletion, LLMExecutionCancelled, _request_deadline
+    from trade_compass_agent.llm.providers import (
+        ChatCompletion, LLMExecutionCancelled, _request_deadline, llm_request_deadline,
+    )
     from trade_compass_agent.runtime import loop
     from trade_compass_agent.runtime.tools.registry import ToolRegistry
 
@@ -897,9 +982,10 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
     monkeypatch.setattr(loop.AgentLoop, "_maybe_background_review", lambda *a, **k: None)
     monkeypatch.setattr(ToolRegistry, "execute", execute)
-    output = asyncio.run(ops.agent_daily_journal(StepContext(
-        config=config, date=date.fromisoformat(day), step_timeout_seconds=240, run_id="writer-subdeadline",
-    )))
+    with llm_request_deadline(time.monotonic() + 240):
+        output = asyncio.run(ops.agent_daily_journal(StepContext(
+            config=config, date=date.fromisoformat(day), run_id="writer-subdeadline",
+        )))
     assert reads == ["analyze_portfolio", "analyze_portfolio"]
     assert len(attempts) == 2 and attempts[0] < attempts[1]
     assert "本地账本记录当日无成交" in output.data["analysis"]
@@ -1045,17 +1131,21 @@ def test_ledger_only_journal_rejects_placeholder_pnl_even_without_model_extracti
         assert [finding.code for finding in findings] == ([] if expected else ["journal_position_pnl_unsupported"])
 
 
-@pytest.mark.parametrize(("stated", "quantity", "publish"), [("一百", 100, True), ("两百", 200, False),
-                                                            ("100", 100, True), ("200", 200, False)])
+@pytest.mark.parametrize(("stated", "quantity"), [
+    ("一千两百", 1200), ("一千三百", 1300), ("1200", 1200), ("1300", 1300),
+    ("1,200", 1200), ("1,300", 1300), ("1，200", 1200), ("1，300", 1300),
+])
 @pytest.mark.parametrize("model_extracts", [True, False])
-def test_journal_verifies_quantities_regardless_of_notation(stated, quantity, publish, model_extracts):
+@pytest.mark.parametrize("with_price", [True, False])
+def test_journal_verifies_quantities_regardless_of_notation(stated, quantity, model_extracts, with_price):
     from trade_compass_agent.ops.journal_actions import render_journal_body
 
     day = "2026-11-24"
-    claim = f"000001卖出{stated}股。"
+    claim = f"000001{' 11月21日以11元' if with_price else ''}卖出{stated}股。"
     receipt = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0,
                "journal_trade_facts": [{"symbol": "000001", "account": "short_stock", "side": "sell",
-                                        "role": "sell", "date": "2026-11-21", "trade_id": "actual", "quantity": 100}]}
+                                        "role": "sell", "date": "2026-11-21", "trade_id": "actual",
+                                        "quantity": 1200, "price": 11}]}
 
     def review(_system, message, _schema):
         claims = [{"section": "review", "quote": claim, "symbol": "000001", "action": "sell", "quantity": quantity}]
@@ -1066,5 +1156,6 @@ def test_journal_verifies_quantities_regardless_of_notation(stated, quantity, pu
         [("analyze_portfolio", json.dumps(receipt))], day, timezone="Asia/Shanghai",
         actions={}, reflections={}, review_call=review,
     )
+    publish = quantity == 1200
     assert (claim in body) is publish
     assert [finding.code for finding in findings] == ([] if publish else ["journal_trade_fact_unsupported"])

@@ -13,7 +13,7 @@ import pytest
 
 from trade_compass_agent.config import AppConfig
 from trade_compass_agent.domain import AccountKind, PaperTrade
-from trade_compass_agent.ops.reflection import JobReflection, PendingReflection
+from trade_compass_agent.ops.reflection import DeferredReflection, JobReflection, PendingReflection
 from trade_compass_agent.ops.reflection_resolver import (
     extract_alerts,
     extract_position_snapshots,
@@ -284,7 +284,10 @@ def test_reflection_can_recover_same_cutoff_quote_after_midnight(config, monkeyp
 
 
 @pytest.mark.parametrize("historical", [False, True])
-def test_missing_ledger_remains_pending_until_the_same_cutoff_can_be_verified(config, monkeypatch, historical):
+@pytest.mark.parametrize("invalid_row", [None, "null", "[]", "42", '{"side":'])
+def test_unavailable_ledger_remains_pending_until_the_same_cutoff_can_be_verified(
+    config, monkeypatch, historical, invalid_row,
+):
     from types import SimpleNamespace
 
     from trade_compass_agent.ops.journal_actions import format_reflection_observations
@@ -304,18 +307,58 @@ def test_missing_ledger_remains_pending_until_the_same_cutoff_can_be_verified(co
     def resolve(pending):
         return resolve_pending_with_market(pending, config, as_of=cutoff)
 
-    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
-    assert reflection.pending_reasons("close") == {"ledger_unavailable": 1}
-    assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
     ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
     for day, side, trade_id in ((20, "buy", "original"), (23, "sell", "exit")):
         ledger.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side=side, quantity=100,
                                  price=10, timestamp=datetime(2026, 11, day, 10), reason="fixture", trade_id=trade_id))
+    original_bytes = ledger.path.read_bytes()
+    if invalid_row is None:
+        ledger.path.unlink()
+    else:
+        ledger.path.write_bytes(original_bytes + invalid_row.encode() + b"\n")
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
+    assert reflection.pending_reasons("close") == {"ledger_unavailable": 1}
+    assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
+    assert reflection.pending_count("close") == 1
+    ledger.path.write_bytes(original_bytes)
     reflection = JobReflection(config.memory_dir)
     (result,) = reflection.resolve_pending("close", resolve, as_of=cutoff)
     assert "2026-11-24 核验时原仓已平仓" in format_reflection_observations(result.actuals["positions"])
     assert reflection.pending_count("close") == 0
     assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
+
+
+def test_historical_reflection_uses_effective_execution_days_across_timezones(config, monkeypatch):
+    from types import SimpleNamespace
+    from trade_compass_agent.runtime.market_stack import MarketStack
+
+    config = replace(config, scheduler=replace(config.scheduler, timezone="America/Los_Angeles"))
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 11, 25))
+    monkeypatch.setattr(MarketStack, "from_config", lambda _: SimpleNamespace(provider=None))
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for side, identity, stamp, source in (
+        ("buy", "legacy", datetime(2026, 11, 20, 9), "legacy_import"),
+        ("sell", "market", datetime(2026, 11, 24, 9, 45), "market_quote"),
+        ("buy", "future", datetime.fromisoformat("2026-11-24T16:30:00+00:00"), "user_confirmed"),
+    ):
+        ledger.record(PaperTrade("000001", AccountKind.SHORT_STOCK, side, 100, 10, stamp, "fixture",
+                                 trade_id=identity, price_source=source))
+    original = ledger.path.read_bytes()
+    pending = PendingReflection(
+        job_id="close", run_id="timezone-exit", run_date="2026-11-21", summary="按期核对原持仓",
+        predictions={"mark_to_market": {"positions": [
+            {"symbol": "000001", "account": "short_stock", "pnl_pct": 0, "entry_trade_ids": ["legacy"]},
+        ]}},
+    )
+    before_exit = resolve_pending_with_market(pending, config, as_of=date(2026, 11, 22))
+    assert isinstance(before_exit, DeferredReflection)
+    assert before_exit.reason == "historical_quote_unavailable"
+    actuals, _ = resolve_pending_with_market(pending, config, as_of=date(2026, 11, 23))
+    assert actuals["positions"] == [
+        {"symbol": "000001", "account": "short_stock", "predicted_pnl_pct": 0, "status": "closed",
+         "observed_on": "2026-11-23"},
+    ]
+    assert ledger.path.read_bytes() == original
 
 
 def test_restart_repairs_committed_reflection_search_without_replaying_feedback(config, monkeypatch):

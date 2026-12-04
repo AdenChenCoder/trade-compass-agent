@@ -204,7 +204,7 @@ def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path, monkeypatch, 
     from datetime import date, datetime, timedelta
     import json
 
-    from trade_compass_agent.config import AppConfig
+    from trade_compass_agent.config import AppConfig, SchedulerConfig
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.memory.decision_store import DecisionStore
     from trade_compass_agent.memory.dream_diary import run_procedure_extraction
@@ -212,7 +212,8 @@ def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path, monkeypatch, 
     from trade_compass_agent.runtime.market_stack import MarketStack
     from trade_compass_agent.runtime.tools.registry import ToolRegistry
 
-    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       scheduler=SchedulerConfig(timezone="America/Los_Angeles"))
     portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
     decisions = DecisionStore(config.data_dir)
     anchor = datetime(2026, 11, 12, 10)
@@ -225,8 +226,12 @@ def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path, monkeypatch, 
         ).id
         refs.append(decision_id)
         for side, trade_id, when in (("buy", entry_id, start), ("sell", f"exit-{index}", start + timedelta(days=1))):
+            price_source = "provided_execution"
+            if index == 4 and side == "sell":
+                when = datetime(2026, 11, 23, 9, 45)  # November 22 in the scheduling timezone.
+                price_source = "market_quote"
             portfolio.record(PaperTrade(symbol="000001", account=AccountKind.SHORT_STOCK, side=side,
-                                        quantity=100, price=10, timestamp=when,
+                                        quantity=100, price=10, timestamp=when, price_source=price_source,
                                         reason="隔离模拟成交", trade_id=trade_id,
                                         decision_id=decision_id if side == "buy" else None))
     registry = ToolRegistry(MarketStack.from_config(config), skill_store=SkillStore(config.memory_dir / "skills"),
@@ -247,18 +252,30 @@ def test_dreaming_procedure_write_checks_ledger_evidence(tmp_path, monkeypatch, 
                 return "核对完成"
 
         monkeypatch.setattr("trade_compass_agent.ops.agent_session.ScheduledAgentSession", CheckingSession)
-        conflicting_id = refs[0]
-        decisions.store_decision("000002", "buy", 100, 10, "short_stock", decision_id=conflicting_id)
-        rejected = json.loads(registry.execute("skill_manage", {
-            "action": "create", "name": "wrong-identity", "content": _skill("wrong-identity"),
-            "reason": "决策身份冲突", "confidence": 0.7, "evidence": refs[:5],
-        }))
-        assert rejected["code"] == "procedure_evidence_unverified"
-        # Restore the projection before exercising the missing-file recovery path.
-        decisions._file.unlink()
+        for rows in (
+            (("000002", "entry-0"), ("000001", "entry-0")),
+            (("000001", "entry-0"), ("000002", "entry-0")),
+            (("000001", "wrong-entry"), ("000001", "entry-0")),
+            (("000001", "entry-0"), ("000001", "wrong-entry")),
+        ):
+            for symbol, entry_id in rows:
+                DecisionStore(config.data_dir).store_decision(
+                    symbol, "buy", 100, 10, "short_stock", decision_id=refs[0], entry_trade_id=entry_id,
+                )
+            rejected = json.loads(registry.execute("skill_manage", {
+                "action": "create", "name": "wrong-identity", "content": _skill("wrong-identity"),
+                "reason": "决策身份冲突", "confidence": 0.7, "evidence": refs[:5],
+            }))
+            assert rejected["code"] == "procedure_evidence_unverified"
+            decisions._file.unlink()
+        assert not registry._skill_store.get("wrong-identity")
         for _ in range(2):
             assert run_procedure_extraction(config, [], run_date=date(2026, 11, 22)) == "核对完成"
         assert portfolio.path.read_bytes() == original
+    for entry_id in ("entry-0", None):
+        DecisionStore(config.data_dir).store_decision(
+            "000001", "buy", 100, 10, "short_stock", decision_id=refs[0], entry_trade_id=entry_id,
+        )
     args = {"action": "create", "name": "dream-review", "content": _skill("dream-review"),
             "reason": "有独立结算证据的流程", "confidence": 0.7}
     for evidence, confidence in (

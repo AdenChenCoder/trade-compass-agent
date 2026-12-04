@@ -7,7 +7,7 @@ import logging
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, datetime, time
+from datetime import UTC, date, datetime, time
 import math
 from pathlib import Path
 import threading
@@ -25,7 +25,7 @@ from trade_compass_agent.portfolio.lot_sizing import (
     suggest_rebalance_for_pnl,
 )
 from trade_compass_agent.portfolio.market_rules import infer_market_rules
-from trade_compass_agent.portfolio.simulator import PaperPortfolio
+from trade_compass_agent.portfolio.simulator import PaperPortfolio, execution_timestamp
 from trade_compass_agent.portfolio.trading_policy import (
     AutonomousTradingStore,
     TradeRejected,
@@ -214,10 +214,16 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
     if read_scope and not ledger_path.is_file():
         return json.dumps({"error": "本地成交账本不可用，无法核实当日成交", "ledger_available": False},
                           ensure_ascii=False)
-    portfolio = _get_portfolio(stack)
+    try:
+        portfolio = _get_portfolio(stack)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        if not read_scope:
+            raise
+        logger.warning("Journal ledger unavailable (%s)", type(exc).__name__)
+        return json.dumps({"error": "本地成交账本不可用，无法核实当日成交", "ledger_available": False},
+                          ensure_ascii=False)
     if journal_day is not None:
-        zone = ZoneInfo(timezone)
-        portfolio.trades = [trade for trade in portfolio.trades if _trade_day(trade, zone) <= journal_day]
+        portfolio.restrict_executions(journal_day, ZoneInfo(timezone))
     try:
         positions = (portfolio.positions() if planning_reference_date or local_only else
                      portfolio.positions_with_market_prices(provider=stack.provider))
@@ -435,8 +441,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
 
 
 def _trade_day(trade: PaperTrade, zone: ZoneInfo) -> date:
-    stamp = trade.timestamp
-    return (stamp.astimezone(zone) if stamp.tzinfo else stamp).date()
+    return execution_timestamp(trade.timestamp, trade.price_source, zone).date()
 
 
 def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: ZoneInfo) -> dict:
@@ -450,10 +455,8 @@ def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: Zo
         if row.exit_trade_id:
             settled.setdefault(row.exit_trade_id, []).append(row)
 
-    def instant(trade):
-        return trade.timestamp if trade.timestamp.tzinfo else trade.timestamp.replace(tzinfo=zone)
-
-    for trade in sorted(portfolio.trades, key=instant):
+    for trade in sorted(portfolio.trades, key=lambda row: execution_timestamp(
+            row.timestamp, row.price_source, zone).astimezone(UTC)):
         key = (trade.symbol, trade.account)
         before = quantities.get(key, 0)
         role = trade.side

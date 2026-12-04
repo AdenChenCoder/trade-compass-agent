@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from trade_compass_agent.config import AppConfig
 from trade_compass_agent.llm.providers import llm_response_contract
 from trade_compass_agent.portfolio import JsonPaperPortfolio
+from trade_compass_agent.portfolio.simulator import execution_timestamp
 from trade_compass_agent.runtime.report_contract import Finding
 
 TOOL = "review_period_ledger"
@@ -95,9 +96,12 @@ class ReviewPeriod:
             return cls(day, weekly, {**scope, "available": False})
         try:
             portfolio = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl", costs=config.trading_costs)
-            trades = sorted((replace(trade, timestamp=_local(trade.timestamp, zone))
-                             for trade in portfolio.trades if _local(trade.timestamp, zone) < stop),
-                            key=lambda trade: trade.timestamp)
+            trades = []
+            for trade in portfolio.trades:
+                local = execution_timestamp(trade.timestamp, trade.price_source, zone)
+                if local < stop:
+                    trades.append(replace(trade, timestamp=local))
+            trades.sort(key=lambda trade: trade.timestamp)
             # The portfolio deliberately tolerates unmatched sells in repairs.
             # Such a ledger cannot establish complete period performance.
             quantities = defaultdict(int)
