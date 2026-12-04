@@ -14,6 +14,7 @@ from trade_compass_agent.runtime.exceptions import AttachmentInputError, AgentTu
 from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
+    parse_tool_arguments,
 )
 from trade_compass_agent.llm.providers import (
     ChatMessage, LLMExecutionCancelled, create_chat_client, is_lmstudio_qwen, llm_tool_choice,
@@ -32,7 +33,6 @@ from trade_compass_agent.runtime.session import SessionMessageRecord, SessionSto
 from trade_compass_agent.runtime.session_title import suggest_session_title
 from trade_compass_agent.runtime.skills import discover_skills, load_agent_skills_config
 from trade_compass_agent.runtime.intake import enrich_user_message, parse_attachments
-from trade_compass_agent.runtime.learning import curate_turn_insight
 from trade_compass_agent.runtime.mcp.client import get_mcp_registry
 from trade_compass_agent.runtime.tools.registry import PARALLEL_SAFE_TOOLS, ToolRegistry
 from trade_compass_agent.runtime.types import TurnEvent, TurnResponse, TurnSection
@@ -62,12 +62,20 @@ _PREPARE_REPLY = "prepare_chat_reply"
 _PREPARE_REPLY_SCHEMA = {"type": "function", "function": {
     "name": _PREPARE_REPLY,
     "description": "仅在已收集足够依据、不再需要调用其他工具时，单独调用此工具，下一步会直接书写最终答复。"
-                   "可按需选本轮有行情结果的标的放图，普通提及的标的不选。不要在同一轮附带答复正文。",
-    "parameters": {"type": "object", "properties": {
-        "chart_symbols": {"type": "array", "items": {"type": "string"}, "maxItems": 3,
-                          "description": "最终答复确实需要配K线图的证券代码，按展示顺序。无需要时传空数组。"},
-    }, "required": ["chart_symbols"], "additionalProperties": False},
+                   "本轮工具返回的图表会随最终答复一并交付。不要在同一轮附带答复正文。",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
 }}
+_CHART_OPTION = {
+    "get_bars": {
+        "type": "boolean", "default": False,
+        "description": "是否把此调用返回的该标的、该周期的 K 线图附在最终答复中。"
+                       "用户要求附图时，对要展示的每组标的和周期传 true。仅用于分析时省略。",
+    },
+    "kline_forecast": {
+        "type": "boolean", "default": True,
+        "description": "是否把本次预测图附在最终答复中。用户要求只给文字或不要图时传 false。",
+    },
+}
 _REPLY_INSTRUCTION = (
     "资料收集完成。直接用已有工具结果和原任务要求撰写发给用户的最终答复。"
     "如有缺口请如实说明。此阶段没有可用工具，也不要在正文里写出工具调用。"
@@ -605,8 +613,12 @@ class AgentLoop:
         native_conversation = None
         buffer_report = session.session_id.startswith("scheduler-") or self.verify_report_grounding
         show_turn_activity = self.activity_snapshot is not None
-        streamable_reply = (show_turn_activity and not buffer_report
+        deliver_tool_charts = show_turn_activity and not buffer_report
+        streamable_reply = (deliver_tool_charts
                             and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", "")))
+        if deliver_tool_charts:
+            # Apply current presentation options to existing conversations too.
+            tool_schemas = [_with_reply_chart_option(schema) for schema in tool_schemas]
         if streamable_reply:
             # A turn-local presentation control must not alter the frozen tool registry.
             tool_schemas = [*tool_schemas, _PREPARE_REPLY_SCHEMA]
@@ -753,7 +765,6 @@ class AgentLoop:
         max_rounds = self.config.agent.max_tool_rounds
         incomplete_reason = ""
         tool_calls_log: list[tuple[str, str]] = []
-        chart_candidates: dict[str, TurnSection] = {}
         write_reply = False
 
         def record_tool_effects(name: str, arguments: str, result: str) -> None:
@@ -788,19 +799,8 @@ class AgentLoop:
                 self._nudge.on_memory_write()
             elif name == "skill_manage" and is_committed_mutation(name, arguments, result):
                 self._nudge.on_skill_write()
-        def tool_output(name: str, result: str) -> TurnSection | None:
-            return None if buffer_report else _section_from_tool(name, result, chart_data=show_turn_activity)
-
-        def prepare_reply_sections(arguments: str) -> list[TurnSection]:
-            try:
-                selected = json.loads(arguments).get("chart_symbols", [])
-            except (ValueError, TypeError, AttributeError):
-                return []
-            if not isinstance(selected, list):
-                return []
-            symbols = dict.fromkeys(symbol for symbol in selected if isinstance(symbol, str))
-            return [replace(chart_candidates[symbol], kind="chart", content="")
-                    for symbol in list(symbols)[:3] if symbol in chart_candidates]
+            if deliver_tool_charts and (chart := _reply_chart(name, arguments, result)):
+                sections.append(chart)
 
         stream_partial_answer = not buffer_report
         streamed_answer = False
@@ -827,17 +827,15 @@ class AgentLoop:
 
         def emit_tool_end(tc, started: float, result: str, activity_id: str) -> None:
             payload = build_tool_end_payload(tc.name, started, result)
-            section = tool_output(tc.name, result)
-            if section is not None and show_turn_activity:
-                payload["result_summary"] = section.content
-                for symbol in section.symbols if section.chart_data or section.forecast_data else ():
-                    existing = chart_candidates.get(symbol)
-                    if existing is None or section.forecast_data:
-                        chart_candidates[symbol] = section
+            if section := _section_from_tool(tc.name, result):
+                if section.symbols:
+                    payload["symbols"] = section.symbols
+                if deliver_tool_charts:
+                    payload["result_summary"] = section.content
             self._emit("tool_end", {**payload, "activity_id": activity_id})
 
         def emit_legacy_section(name: str, result: str) -> None:
-            if not show_turn_activity and (section := tool_output(name, result)):
+            if not show_turn_activity and not buffer_report and (section := _section_from_tool(name, result)):
                 sections.append(section)
                 self._emit("section", _section_to_dict(section))
 
@@ -1098,7 +1096,6 @@ class AgentLoop:
                     reply_calls = [tc for tc in effective_tool_calls if tc.name == _PREPARE_REPLY]
                     effective_tool_calls = [tc for tc in effective_tool_calls if tc.name != _PREPARE_REPLY]
                     if reply_calls and not effective_tool_calls:
-                        sections = prepare_reply_sections(reply_calls[0].arguments)
                         write_reply = True
                         continue
                 if effective_tool_calls and not is_last_round and not answer_only:
@@ -1461,21 +1458,6 @@ class AgentLoop:
                 native_conversation.commit(session.messages, context=(
                     session.messages[context_start:] if fresh_context
                     else self.session_store.load_context(session)))
-            if not quality.degraded:
-                if (show_turn_activity and self.config.agent.learning_enabled and self.config.allow_external_llm_memory
-                        and verification.get("artifact_id")):
-                    self._emit("status", {"phase": "learning"})
-                from trade_compass_agent.llm.providers import llm_request_deadline
-                try:
-                    with llm_request_deadline(time.monotonic() + self.config.llm.timeout,
-                                              is_cancelled=is_cancelled):
-                        _check_cancelled()
-                        curate_turn_insight(config=self.config, user_message=message, response=response,
-                            report_run_id=report_run_id, report_call=read_only_report_call)
-                        _check_cancelled()
-                except LLMExecutionCancelled:
-                    _check_cancelled()  # User stop is distinct from parent workflow expiry.
-                    raise
             self._nudge.on_user_turn()
             review_messages = messages + [ChatMessage(role="assistant", content=final_text)]
             try:
@@ -1517,7 +1499,7 @@ class AgentLoop:
             section_payload = [_section_to_dict(s) for s in sections]
             if published_response is not None:
                 # The main answer already exists in history and its native cursor.
-                # Stopping auxiliary learning must not append a second copy of it.
+                # Preserve the original reply if cancellation races with finalization.
                 response = replace(published_response, interrupted=True)
                 self._update_session_summary(session, tool_calls_log, final_text)
             else:
@@ -1598,13 +1580,35 @@ def _section_to_dict(section: TurnSection) -> dict:
     return d
 
 
+def _with_reply_chart_option(schema: dict) -> dict:
+    function = schema.get("function") or {}
+    option = _CHART_OPTION.get(function.get("name"))
+    if option is None:
+        return schema
+    parameters = function["parameters"]
+    properties = {**parameters["properties"], "include_chart": option}
+    return {**schema, "function": {**function, "parameters": {**parameters, "properties": properties}}}
+
+
+def _reply_chart(name: str, arguments: str, result: str) -> TurnSection | None:
+    option = _CHART_OPTION.get(name)
+    if option is None or parse_tool_arguments(arguments).get("include_chart", option["default"]) is not True:
+        return None
+    section = _section_from_tool(name, result, chart_data=True)
+    if section is None or not section.symbols or not section.chart_data:
+        return None
+    if section.forecast_data is not None and not section.forecast_data.get("forecast_bars"):
+        return None
+    return replace(section, kind="chart", content="")
+
+
 def _section_from_tool(tool_name: str, result: str, *, chart_data: bool = False) -> TurnSection | None:
     if tool_name == "get_bars":
         return _compact_bars_summary(result, chart_data=chart_data)
     if tool_name == "get_market_pulse":
         return _compact_pulse_summary(result)
     if tool_name == "kline_forecast":
-        return _compact_forecast_summary(result)
+        return _compact_forecast_summary(result, chart_data=chart_data)
     return None
 
 
@@ -1626,19 +1630,16 @@ def _compact_bars_summary(result: str, *, chart_data: bool = False) -> TurnSecti
     if close is None:
         return None
     count_text = f"{count} 根" if isinstance(count, int) else f"{len(bars)} 根"
-    chart = None
-    if chart_data and all(
-        isinstance(bar, dict) and isinstance(bar.get("timestamp"), str)
-        and all(type(bar.get(field)) in (int, float) for field in ("open", "high", "low", "close", "volume"))
-        for bar in bars
-    ):
-        chart = {"timeframe": timeframe, "bars": bars}
+    period = "日线" if timeframe == "1d" else timeframe
+    title = f"{symbol} 行情" if symbol else "行情"
+    if chart_data and symbol:
+        title = f"{symbol} {period} 行情"
     return TurnSection(
-        title=f"{symbol} 行情" if symbol else "行情",
-        content=f"{symbol} {'日线' if timeframe == '1d' else timeframe} {count_text}，最新收盘 {close}",
+        title=title,
+        content=f"{symbol} {period} {count_text}，最新收盘 {close}",
         symbols=[symbol] if symbol else [],
         kind="summary",
-        chart_data=chart,
+        chart_data=_saved_chart_data(timeframe, bars) if chart_data else None,
     )
 
 
@@ -1666,7 +1667,20 @@ def _compact_pulse_summary(result: str) -> TurnSection | None:
     return TurnSection(title="市场脉搏", content="，".join(parts), kind="summary")
 
 
-def _compact_forecast_summary(result: str) -> TurnSection | None:
+def _saved_chart_data(timeframe: str, bars: object) -> dict | None:
+    import math
+
+    if not isinstance(bars, list) or not bars or not all(
+        isinstance(bar, dict) and isinstance(bar.get("timestamp"), str)
+        and all(type(bar.get(field)) in (int, float) and math.isfinite(bar[field])
+                for field in ("open", "high", "low", "close", "volume"))
+        for bar in bars
+    ):
+        return None
+    return {"timeframe": timeframe, "bars": bars}
+
+
+def _compact_forecast_summary(result: str, *, chart_data: bool = False) -> TurnSection | None:
     try:
         payload = json.loads(result)
     except json.JSONDecodeError:
@@ -1698,6 +1712,7 @@ def _compact_forecast_summary(result: str) -> TurnSection | None:
         symbols=[symbol],
         kind="summary",
         forecast_data=forecast_data,
+        chart_data=_saved_chart_data("1d", payload.get("historical_bars")) if chart_data else None,
     )
 
 

@@ -14,7 +14,6 @@ _PHASES = {
     "compose": "正在组织最终回复",
     "reply": "正在撰写回复",
     "saving": "正在保存回复",
-    "learning": "正在整理本轮记忆",
 }
 _TOOL_LABELS = {
     "get_bars": "查询历史行情",

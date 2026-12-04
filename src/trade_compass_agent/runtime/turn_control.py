@@ -63,13 +63,16 @@ class TurnRegistry:
                 return True
             return False
 
-    def unregister(self, turn_id: str) -> None:
+    def unregister(self, turn_id: str, *, publish_terminal: Callable[[], None] | None = None) -> None:
         with self._lock:
             turn = self._turns.pop(turn_id, None)
             if turn:
                 turn.cancel_event.set()
             if turn and self._session_turn.get(turn.session_id) == turn_id:
                 self._session_turn.pop(turn.session_id, None)
+            # The next registration must not clear the preceding terminal receipt.
+            if publish_terminal is not None:
+                publish_terminal()
 
 
 _registry = TurnRegistry()

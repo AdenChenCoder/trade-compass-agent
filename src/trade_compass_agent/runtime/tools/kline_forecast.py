@@ -117,4 +117,10 @@ def tool_kline_forecast(stack: MarketStack, **kwargs: Any) -> str:
         "disclaimer": "⚠️ 模型预测仅供参考，不构成投资建议。实际走势受多重因素影响。",
     }
 
+    if kwargs.get("include_chart", True) is True:
+        response["historical_bars"] = [
+            {"timestamp": bar.timestamp.isoformat(), "open": bar.open, "high": bar.high,
+             "low": bar.low, "close": bar.close, "volume": bar.volume}
+            for bar in raw_bars[-30:]
+        ]
     return json.dumps(response, ensure_ascii=False, default=str)

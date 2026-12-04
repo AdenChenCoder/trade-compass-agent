@@ -36,7 +36,6 @@ _OPERATIONS: dict[str, str] = {
     "builtin.agent_eod_reflection": "agent_eod_reflection",
     "builtin.reflect_decisions": "reflect_decisions",
     "builtin.write_audit_summary": "write_audit_summary",
-    "builtin.compact_memory": "compact_memory",
     "builtin.resolve_reflections": "resolve_reflections",
     "builtin.curate_knowledge": "curate_knowledge",
     "builtin.update_research_artifacts": "update_research_artifacts",

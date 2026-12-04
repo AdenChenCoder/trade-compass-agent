@@ -434,7 +434,6 @@ def test_agent_daily_journal_injects_reflection_context() -> None:
         message="resolved",
         data={"lessons": ["今日 lesson"]},
     )
-    ctx.upstream["memory_compact"] = StepOutput(message="ok")
 
     captured: dict[str, str] = {}
 
@@ -448,3 +447,4 @@ def test_agent_daily_journal_injects_reflection_context() -> None:
 
     assert "跨 run lesson A" in captured["prompt"]
     assert "今日 lesson" in captured["prompt"]
+    assert "记忆压缩" not in captured["prompt"]

@@ -292,6 +292,12 @@ class TestToolKlineForecast:
 
         assert result["symbol"] == "600519"
         assert len(result["forecast_bars"]) == 3
+        assert len(result["historical_bars"]) == 30
+        assert result["historical_bars"][-1]["timestamp"] == bars[-1].timestamp.isoformat()
+        assert result["historical_bars"][-1]["close"] == bars[-1].close
+        text_only = json.loads(tool_kline_forecast(stack, symbol="600519", horizon=3, include_chart=False))
+        assert "historical_bars" not in text_only
+        assert text_only["forecast_bars"] == result["forecast_bars"]
         assert "confidence_band" in result
         assert "disclaimer" in result
         assert result["quality_status"] == "experimental"

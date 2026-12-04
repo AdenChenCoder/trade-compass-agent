@@ -53,7 +53,7 @@ def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, cons
         output = dispatched["results"][0]["output"]
         assert [e.data["status"] for e in events if e.event == "specialist_done"] == ["error" if incomplete else "ok"]
     else:
-        learned, reviews = [], []
+        reviews = []
 
         class MainClient(NativeAgentClient):
             def __init__(self):
@@ -68,11 +68,9 @@ def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, cons
                 return ChatCompletion(content="以下为已取得的研究内容。")
 
         monkeypatch.setattr(loop_module, "create_chat_client", lambda cfg: MainClient())
-        monkeypatch.setattr(loop_module, "curate_turn_insight", lambda **kw: learned.append(kw))
         monkeypatch.setattr(AgentLoop, "_maybe_background_review", lambda *a, **kw: reviews.append(kw))
         response = AgentLoop.from_config(config, on_event=events.append).run_turn("请安排专家研究600519")
         assert response.degraded is incomplete
-        assert bool(learned) is not incomplete
         assert bool(reviews) is not incomplete
         if incomplete:
             assert reason in response.summary and reason in response.warnings

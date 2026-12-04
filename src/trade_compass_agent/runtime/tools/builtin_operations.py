@@ -1240,16 +1240,6 @@ async def write_audit_summary(ctx: StepContext) -> StepOutput:
     )
 
 
-async def compact_memory(ctx: StepContext) -> StepOutput:
-    """Save selected historical memory records without rewriting their meaning."""
-    from trade_compass_agent.runtime.learning import compact_memory_summary
-
-    path = compact_memory_summary(ctx.config)
-    if path:
-        return StepOutput(message=f"记忆摘录已保存至 {path.name}", data={"artifact": str(path)})
-    return StepOutput(message="无需压缩", data={})
-
-
 async def curate_knowledge(ctx: StepContext) -> StepOutput:
     """Curator: archive stale/inactive entries, scan conflicts, semantic merge."""
     curator_cfg = ctx.config.memory.curator
@@ -1458,14 +1448,12 @@ async def agent_daily_journal(ctx: StepContext) -> StepOutput:
     """Agent operation: write a reflective daily trading journal."""
     audit = ctx.upstream.get("audit_summary", StepOutput.empty())
     reflection = ctx.upstream.get("reflection", StepOutput.empty())
-    memory = ctx.upstream.get("memory_compact", StepOutput.empty())
 
     today_lessons = reflection.data.get("lessons") or []
     prompt = (
         f"今日交易日记 {ctx.date.isoformat()}。请撰写一份有逻辑、有反思的交易日记：\n\n"
         f"## 今日数据\n"
         f"- Agent 对话次数: {audit.data.get('agent_turns', 0)}\n"
-        f"- 记忆压缩: {memory.message}\n"
         f"- 反思决议: {reflection.message}\n\n"
         f"{_review_execution_section(ctx, days=1)}"
         f"{_reflection_section(ctx)}"

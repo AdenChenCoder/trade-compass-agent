@@ -13,7 +13,7 @@ import {
 import { ChevronDown, Loader2, Paperclip, Send, Square, X } from "lucide-react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { toast } from "sonner";
-import { ActivityPhase, ActivityTimeline } from "@/components/agent/ActivityTimeline";
+import { ActivityTimeline } from "@/components/agent/ActivityTimeline";
 import { ChatMessage } from "@/components/agent/ChatMessage";
 import { SessionSidebar, SessionSidebarToggle } from "@/components/agent/SessionSidebar";
 import { SkillSlashMenu, type SkillSlashMenuHandle } from "@/components/agent/SkillSlashMenu";
@@ -1009,10 +1009,6 @@ export function AgentPage() {
               <ActivityTimeline activity={activity} running />
               {streamingMessage ? <ChatMessage message={streamingMessage} /> : null}
             </div>
-          ) : null}
-
-          {streaming && activeReplySaved && activity?.phase_kind === "learning" && activity.phase ? (
-            <ActivityPhase label={activity.phase} />
           ) : null}
 
           {showNewMessages ? (

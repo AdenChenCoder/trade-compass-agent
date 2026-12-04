@@ -121,7 +121,7 @@ class NotificationConfig:
 class AgentConfig:
     require_llm: bool = True
     max_tool_rounds: int = 60
-    learning_enabled: bool = False
+    learning_enabled: bool = False  # Legacy configuration compatibility.
     multimodal: bool = True
     llm_session_titles: bool = False
 
