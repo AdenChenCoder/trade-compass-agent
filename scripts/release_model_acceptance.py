@@ -94,6 +94,8 @@ _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?{_CHANGE}{_CHANGE_SU
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _PRICE_DELTA_LABEL_END = re.compile(r"(?:变动额?|变化额?|涨跌额?|价差)$")
 _PRICE_DELTA_VALUE = re.compile(rf"\s*(?:[:=]|为|是)?\s*({_NUMBER})\s*({_QUOTE_UNIT}(?:\s*[/每]\s*\w+)?)(?![\w/])", re.I)
+_PRICE_DELTA_FORMULA = re.compile(rf"\s*[:=]?\s*({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*({_NUMBER})\s*({_QUOTE_UNIT})")
+_PRICE_DELTA_INLINE = re.compile(rf"\s*\(\s*({_NUMBER})\s*({_QUOTE_UNIT})\s*\)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
 _PRICE_ASSERTION = re.compile(
@@ -101,9 +103,16 @@ _PRICE_ASSERTION = re.compile(
     rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _REFERENCE_PRICE_DIRECTION = re.compile(
-    rf"^(?:相较于?|相比|相对|较|比)\s*(?P<day>{_DAY})(?:日)?\s*(?:的\s*)?{_CLOSE}\s*"
+    rf"^(?:相较于?|相比|相对|较|比)\s*(?:第[一二12](?:日|天)\s*\(\s*)?"
+    rf"(?P<day>{_DAY})\s*\)?(?:日)?\s*(?:的\s*)?{_CLOSE}\s*"
     rf"(?P<price>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*"
     rf"(?:(?:并)?未|没有|并非)?(?:呈)?(?:{_DIRECTION})"
+)
+_QUOTED_CLOSE_COMPARISON = re.compile(
+    rf"(?:第[一二12](?:日|天)\s*\(\s*)?(?P<new_day>{_DAY})\s*\)?\s*{_CLOSE}\s*"
+    rf"(?P<new_price>{_NUMBER})\s*(?P<new_unit>{_QUOTE_UNIT})\s*(?:相较于?|相比|相对|较|比)\s*"
+    rf"(?:第[一二12](?:日|天)\s*\(\s*)?(?P<old_day>{_DAY})\s*\)?\s*{_CLOSE}\s*"
+    rf"(?P<old_price>{_NUMBER})\s*(?P<old_unit>{_QUOTE_UNIT})\s*(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _DIRECTION_LABEL = re.compile(
     rf"^(?:(?:{_PRICE}\s*)?(?:变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
@@ -285,6 +294,8 @@ def report_clauses(text):
                 assertions.append(labelled)
             if reference := _REFERENCE_PRICE_DIRECTION.match(clause):
                 assertions.append(reference)
+            if comparison := _QUOTED_CLOSE_COMPARISON.search(clause):
+                assertions.append(comparison)
             boundaries = [match.span() for match in assertions]
             if direction:
                 offset = len(clause) - len(direction_text)
@@ -305,6 +316,18 @@ def direct_price_delta(clause, price):
     return None
 
 
+def price_delta_terms(clause, price):
+    _, label_end, end = price
+    if delta := direct_price_delta(clause, price):
+        yield delta.start(1), delta[1], delta[2], ()
+    elif _PRICE_DELTA_LABEL_END.search(clause, 0, label_end):
+        if formula := _PRICE_DELTA_FORMULA.match(clause, label_end, end):
+            yield formula.start(3), formula[3], formula[4], (Decimal(formula[1]), Decimal(formula[2]))
+    for percentage in _PERCENT.finditer(clause, label_end, end):
+        if inline := _PRICE_DELTA_INLINE.match(clause, percentage.end()):
+            yield inline.start(1), inline[1], inline[2], ()
+
+
 def check_close_change(clauses, expected):
     start, end = (price for _, price in expected)
     days = {day for day, _ in expected}
@@ -322,6 +345,10 @@ def check_close_change(clauses, expected):
             require_close_unit(reference["unit"])
             require(reference["day"] == expected[0][0] and Decimal(reference["price"]) == start,
                     "closing-price change uses the wrong reference date or closing price")
+        if comparison := _QUOTED_CLOSE_COMPARISON.search(clause):
+            require_close_unit(comparison["old_unit"], comparison["new_unit"])
+            require([(comparison[f"{side}_day"], Decimal(comparison[f"{side}_price"])) for side in ("old", "new")]
+                    == expected, "closing-price comparison uses the wrong date or closing price")
         claim = clause[price[0]:price[2]]
         arithmetic = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1) / \2", claim)
         scale_spans = set()
@@ -330,9 +357,12 @@ def check_close_change(clauses, expected):
                 require(tuple(map(Decimal, match.groups())) == operands, "closing-price change formula has incorrect operands")
                 if scale := _PERCENT_SCALE.match(arithmetic, match.end()):
                     scale_spans.add(scale.span("value"))
-        if delta := direct_price_delta(clause, price):
-            require_close_unit(re.sub(r"每\s*股$", "/股", delta[2]))
-            require(Decimal(delta[1]) == end - start, "closing-price change amount is incorrect")
+        deltas = list(price_delta_terms(clause, price))
+        if deltas:
+            for _, value, unit, operands in deltas:
+                require_close_unit(re.sub(r"每\s*股$", "/股", unit))
+                require(not operands or operands == (end, start), "closing-price change formula has incorrect operands")
+                require(Decimal(value) == end - start, "closing-price change amount is incorrect")
         elif absolute := _ABSOLUTE_CHANGE.match(claim):
             values = re.findall(_NUMBER, claim[absolute.end():])
             require(not values or Decimal(values[-1]) == end - start, "closing-price change amount is incorrect")
@@ -372,11 +402,11 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
                     "report gives a revenue figure or percentage with no source")
         price_label = bool(re.search(_CLOSE, clause))
         price_amounts = {start, end}
-        delta = direct_price_delta(clause, price) if price is not None else None
+        deltas = {position for position, *_ in price_delta_terms(clause, price)} if price is not None else set()
         if price is not None and _ABSOLUTE_CHANGE.match(clause[price[0]:]):
             price_amounts.add(end - start)
         for amount in _AMOUNT.finditer(clause):
-            if delta is not None and amount.start(1) == delta.start(1):
+            if amount.start(1) in deltas:
                 # The closing-price check has already verified this exact amount and unit.
                 continue
             value, unit = Decimal(amount[1]), amount[2]

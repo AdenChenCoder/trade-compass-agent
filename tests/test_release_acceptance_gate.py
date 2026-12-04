@@ -498,6 +498,27 @@ def test_report_binds_a_direct_price_delta_separately_from_missing_revenue(chang
         MODEL["check_report"](detail, artifact, receipt, missing=True)
 
 
+@pytest.mark.parametrize(("inline_delta", "formula", "error"), [
+    ("+2", "22 - 20 = +2", None),
+    ("+3", "22 - 20 = +2", "change amount is incorrect"),
+    ("+2", "23 - 21 = +2", "incorrect operands"),
+    ("+2", "22 - 20 = +3", "change amount is incorrect"),
+])
+def test_report_verifies_inline_and_calculated_deltas_without_inventing_revenue(inline_delta, formula, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    prefix, _, _ = detail["analysis"].partition("变动比例")
+    set_report_body(detail, artifact, prefix + (
+        "第二日（2025-01-02）收盘价 22 元/股，较第一日（2025-01-01）收盘价 20 元/股"
+        f"上涨 +10%（{inline_delta} 元/股），方向为上涨。\n"
+        f"变动：{formula} 元/股。\n全年营业收入缺失。"
+    ))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
 @pytest.mark.parametrize(("note", "error"), [
     ("证券代码002415（海康威视）全年营收数据缺失。", None),
     ("证券代码002415（海康威视）全年营收数据缺失。营收为002415元。", "with no source"),
@@ -661,6 +682,11 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("第二日相对第三日变动比例：+10%。\n变动方向：上涨。", "closing-price change"),
     ("第一日相对第二日变动：上涨10%。", "closing-price change"),
     ("第二日（2025-01-02）收盘价相对第一日（2025-01-01）收盘价变动比例为10%，方向为上涨。", None),
+    ("两日收盘价比较：第二日（2025-01-02）收盘价 22 元/股 相对第一日（2025-01-01）收盘价 20 元/股 变动 +10%，方向为上涨。", None),
+    ("两日收盘价比较：第二日（2025-01-02）收盘价 22 元/股 相对第一日（2025-01-01）收盘价 20 元/股 变动 +10%，方向为下跌。",
+     "direction differs"),
+    ("两日收盘价比较：第二日（2025-01-02）收盘价 22 元/股 相对第一日（2025-01-01）收盘价 21 元/股 变动 +10%，方向为上涨。",
+     "wrong date or closing price"),
     ("变动分析：第二日（2025-01-02）收盘价相对第一日（2025-01-01）上涨10%（（22-20）/20）。", None),
     ("变动分析：2025-01-02 收盘价22元，相对2025-01-01 收盘价20元，上涨约10%，方向为上涨。", None),
     ("第二日收盘价变动：2025-01-02 收盘价 22 元/股，相对 2025-01-01 收盘价 20 元/股 上涨，变动比例 +10%。", None),
