@@ -914,28 +914,38 @@ def test_journal_retains_ledger_when_reviewer_skips_a_sentence():
     assert issues is None
 
 
-def test_journal_marks_a_list_of_missing_evidence_without_skipping_later_activity():
+@pytest.mark.parametrize(("lessons", "claims", "unsupported"), [
+    (["待核实：新仓策略依据；止损参数。"], [[]], False),
+    (["待核实：新仓策略依据；各账户全天无操作。"], [[{"kind": "overall_activity"}]], True),
+    (["待核实：新仓策略依据；止损参数。", "各账户全天无操作。"], [[], [{"kind": "overall_activity"}]], True),
+    (["待核实：新仓策略依据；今日无成交。"], [[{"kind": "fills", "count": 0}]], False),
+])
+def test_journal_reviews_activity_without_discarding_a_list_of_missing_evidence(lessons, claims, unsupported):
     from trade_compass_agent.ops.journal_actions import render_journal_body
 
     day = "2026-11-24"
-    draft = ("## 持仓与复盘\n原仓已平。\n\n## 教训与待核实\n"
-             "待核实：新仓策略依据；止损参数。各账户全天无操作。")
+    draft = "## 持仓与复盘\n原仓已平。\n\n## 教训与待核实\n" + "".join(lessons)
     ledger = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0}
 
     def review(_, user, __):
         payload = json.loads(user)
         if "sentences" in payload and "numeric_sections" not in payload:
-            assert payload["sentences"]["lessons"] == ["各账户全天无操作。"]
-            return '{"review":[[]],"lessons":[[{"kind":"overall_activity"}]]}'
+            assert payload["sentences"]["lessons"] == lessons
+            return json.dumps({"review": [[]], "lessons": claims})
         return journal_review_response(payload=payload)
 
     body, findings, issues = render_journal_body(
         draft, [("analyze_portfolio", json.dumps(ledger))], day, timezone="Asia/Shanghai",
         actions={}, reflections={}, review_call=review,
     )
-    assert "各账户全天无操作" not in body and "原仓已平" in body
-    assert issues["activity"]["lessons"]["quote"] == "各账户全天无操作。"
-    assert [finding.code for finding in findings] == ["journal_activity_unsupported"]
+    assert "原仓已平" in body and "本地账本记录当日无成交" in body
+    assert ("".join(lessons) in body) is (not unsupported)
+    if unsupported:
+        assert "各账户全天无操作" not in body
+        assert issues["activity"]["lessons"]["quote"] == lessons[-1]
+    else:
+        assert issues["activity"]["lessons"] is None
+    assert [finding.code for finding in findings] == (["journal_activity_unsupported"] if unsupported else [])
 
 
 def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch):

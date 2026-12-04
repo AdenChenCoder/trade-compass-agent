@@ -239,6 +239,8 @@ _ACTIVITY_REVIEW = (
     "有具体止损金额时填 previous_stop 和 new_stop。未写出的字段省略，不填猜测。"
     "例如「全天正常观望」或「各账户全天未做任何交易和风控操作」提取 overall_activity；「零成交」提取 fills 和 count=0。"
     "「零成交不能推断今天正常观望或检查正常」说明证据局限，未断言正常观望、正常检查或全天操作；不可标作 overall_activity。"
+    "逐项判断「待核实」实际修饰的内容。「待核实：委托记录；是否调整过止损」没有操作断言；"
+    "「待核实：委托记录；各账户全天无操作」的后一项是独立断言，提取 overall_activity。"
     "只输出 JSON，键为 review 和 lessons。每个键的数组与同名输入 sentences 严格一一对齐，"
     "不能多写或少写。没有断言的句子填空数组。声称全天无操作的句子填 [{\"kind\":\"overall_activity\"}]。"
     "「11 月 21 日平仓，11 月 23 日另开新仓」只陈述其他日期，两笔都不提取。"
@@ -1058,15 +1060,11 @@ def render_journal_body(
 
     parts = {"review": sections[2].strip(), "lessons": sections[4].strip()}
     sentences = _journal_sentences(parts)
-    # The writer uses this prefix for a list of missing evidence. Keep its
-    # semicolon-separated items together, without extending scope to the next sentence.
-    activity_sentences = {section: [text for text in rows if not text.startswith(("待核实：", "待核实:"))]
-                          for section, rows in sentences.items()}
     activity_claims = _model_object(review_call(_ACTIVITY_REVIEW, json.dumps({
         "date": day, "date_display": f"{report_day.month} 月 {report_day.day} 日",
-        "sentences": activity_sentences,
-    }, ensure_ascii=False), _activity_schema(activity_sentences)))
-    activity_issues = _activity_findings(activity_claims, activity_sentences, trade_count, day_fills, actions)
+        "sentences": sentences,
+    }, ensure_ascii=False), _activity_schema(sentences)))
+    activity_issues = _activity_findings(activity_claims, sentences, trade_count, day_fills, actions)
     reflection_source = "\n".join([reflections.get("historical_context") or "", *reflections.get("lessons", [])]).strip()
     reflection_issues = _reflection_findings(_model_object(review_call(_REFLECTION_REVIEW, json.dumps({
         "date": day, "reflection_source": reflection_source, "sections": parts,
