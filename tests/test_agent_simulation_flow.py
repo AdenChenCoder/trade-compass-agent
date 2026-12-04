@@ -179,16 +179,19 @@ def test_cancel_after_fill_keeps_receipt_and_stops_next_order(tmp_path, monkeypa
                                   session_store=SessionStore(config.data_dir / "agent_sessions"))
     result = agent.run_turn(instruction, session_id="cancel-after-fill", is_cancelled=stopped.is_set)
     history = SessionStore(config.data_dir / "agent_sessions").load(result.session_id)
-    (receipt,) = [(m.tool_call_id, json.loads(m.content)) for m in history.messages if m.role == "tool"]
+    receipts = {m.tool_call_id: json.loads(m.content) for m in history.messages if m.role == "tool"}
     (trade,) = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades
     assert result.interrupted
     assert executed == [trade.trade_id]
-    assert receipt[0] == "first" and receipt[1]["trade_id"] == trade.trade_id
+    assert set(receipts) == {"first", "second"}
+    assert receipts["first"]["trade_id"] == trade.trade_id
+    assert receipts["second"]["execution_started"] is False
+    assert "execution_unconfirmed" not in receipts["second"]
 
     def inspect_history(messages, **kwargs):
         sources = {m.tool_call_id: m.content for m in messages if m.role == "tool"}
         assert json.loads(sources["first"])["trade_id"] == trade.trade_id
-        assert "调用未完成" in sources["second"]
+        assert json.loads(sources["second"]) == receipts["second"]
         return ChatCompletion(content="已核对一笔成交，另一笔执行中断。")
 
     monkeypatch.setattr(loop_module, "create_chat_client", lambda _: SimpleNamespace(stream_complete=inspect_history))

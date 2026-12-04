@@ -729,7 +729,10 @@ def test_run_owned_receipts_prove_partial_activity_but_legacy_traces_stay_unknow
     sessions = config.data_dir / "agent_sessions"
     sessions.mkdir()
     (sessions / "scheduler-autonomous-execution-failed-intraday-2026-10-21.jsonl").write_text(
-        json.dumps({"role": "tool", "name": "analyze_portfolio", "content": "{}"}) + "\n")
+        json.dumps({"role": "tool", "name": "analyze_portfolio", "content": "{}"}) + "\n"
+        + json.dumps({"role": "tool", "name": "place_paper_trade", "content": json.dumps({
+            "error_type": "cancelled_before_dispatch", "execution_started": False,
+        })}) + "\n")
     (sessions / "scheduler-autonomous-2026-10-21.jsonl").write_text(
         json.dumps({"role": "tool", "name": "get_bars", "content": "{}"}) + "\n")
     facts = ops._review_execution_context(StepContext(config=config, date=date(2026, 10, 21), run_id="current-review"), days=1)

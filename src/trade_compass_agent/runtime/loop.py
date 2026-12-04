@@ -225,7 +225,7 @@ def _execute_tool_calls(
     memory_report=None,
     *,
     on_start: Callable[[ToolCall], None] | None = None,
-    on_result: Callable[[ToolCall, float, str], None] | None = None,
+    on_result: Callable[[ToolCall, float | None, str], None] | None = None,
 ) -> dict[str, str]:
     """Execute tool calls with selective parallelism.
 
@@ -344,7 +344,15 @@ def _execute_tool_calls(
         accept_result(tc, started, result)
 
     for tc in tool_calls:
-        if tc.id not in results:
+        if tc.id in results:
+            continue
+        if tc.name == "place_paper_trade":
+            accept_result(tc, None, json.dumps({
+                "error": "调用未完成：任务已停止，模拟委托未提交。",
+                "error_type": "cancelled_before_dispatch",
+                "execution_started": False,
+            }, ensure_ascii=False))
+        else:
             results[tc.id] = json.dumps({"error": "cancelled"}, ensure_ascii=False)
 
     return results
@@ -973,8 +981,11 @@ class AgentLoop:
                 nonlocal tool_batch_timed_out
                 self.session_store.append(session, SessionMessageRecord(
                     role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name,
-                    tool_result_at=datetime.now(timezone.utc).isoformat() if tc.name == "place_paper_trade" else None,
+                    tool_result_at=(datetime.now(timezone.utc).isoformat()
+                                    if tc.name == "place_paper_trade" and started is not None else None),
                 ))
+                if started is None:
+                    return  # Persist the undispatched order, without presenting it as executed tool activity.
                 tool_calls_log.append((tc.name, result))
                 messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
                 try:

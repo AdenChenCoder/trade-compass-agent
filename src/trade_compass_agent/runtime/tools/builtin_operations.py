@@ -1375,6 +1375,19 @@ async def update_research_artifacts(ctx: StepContext) -> StepOutput:
     return await update_artifact_tracking(ctx)
 
 
+def _observed_tool_receipt(record: dict) -> bool:
+    if record.get("role") != "tool":
+        return False
+    if record.get("name") == "place_paper_trade":
+        try:
+            payload = json.loads(record.get("content", ""))
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("error_type") == "cancelled_before_dispatch":
+            return False
+    return True
+
+
 def _review_execution_context(ctx: StepContext, *, days: int) -> dict:
     """Read the same job ledger as the workbench, using the review's local days."""
     import sqlite3
@@ -1421,7 +1434,7 @@ def _review_execution_context(ctx: StepContext, *, days: int) -> dict:
         receipt_count = None
         if session_files:
             try:
-                receipt_count = sum(json.loads(line).get("role") == "tool"
+                receipt_count = sum(_observed_tool_receipt(json.loads(line))
                                     for file in session_files for line in file.read_text().splitlines() if line.strip())
             except (OSError, ValueError, AttributeError):
                 receipt_count = None
