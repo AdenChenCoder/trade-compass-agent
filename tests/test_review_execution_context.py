@@ -1073,11 +1073,6 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
 
     def review(_system, message, _schema):
         payload = json.loads(message)
-        if "numeric_sections" in payload and not mode.endswith("_comparison"):
-            spans = payload["literal_trade_spans"]
-            assert any(close_day in quote and price_text in quote for quote in spans["review"])
-            assert all(quote in payload["numeric_sections"][section]
-                       for section, quotes in spans.items() for quote in quotes)
         return journal_review_response(payload=payload, numbers={
             "trade_facts": [] if mode == "omitted" or mode.endswith("_comparison") else claims
         })
@@ -1092,6 +1087,48 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     assert [finding.code for finding in findings] == (
         [] if supported else ["journal_trade_interval_unsupported" if mode == "wrong_gap" else "journal_trade_fact_unsupported"]
     )
+
+
+@pytest.mark.parametrize("exit_date", ["2026-11-21", "2026-11-22"])
+def test_journal_extracts_complete_trades_when_dates_follow_the_price(exit_date):
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    entry = "原仓成本 10.0（2026-11-20 买入）"
+    exit = f"原仓卖出价 11.0（{exit_date} 卖出）"
+    review = f"历史成交（short_stock）：000001 {entry}、{exit}。"
+    receipt = {
+        "ledger_available": True, "ledger_date": day, "day_trade_count": 0,
+        "journal_trade_facts": [
+            {"symbol": "000001", "account": "short_stock", "side": "buy", "role": "buy",
+             "date": "2026-11-20", "price": 10.0, "trade_id": "old-a"},
+            {"symbol": "000001", "account": "short_stock", "side": "sell", "role": "close",
+             "date": "2026-11-21", "price": 11.0, "trade_id": "close-a"},
+        ],
+    }
+
+    def extract(_system, message, _schema):
+        payload = json.loads(message)
+        claims = []
+        if "numeric_sections" in payload:
+            assert payload["numeric_sections"]["review"] == review
+            assert "literal_trade_spans" not in payload
+            claims = [
+                {"section": "review", "quote": quote, "symbol": "000001", "account": "short_stock",
+                 "action": side, "date": stamp, "price": price}
+                for quote, side, stamp, price in ((entry, "buy", "2026-11-20", 10), (exit, "sell", exit_date, 11))
+            ]
+        return journal_review_response(payload=payload, numbers={"trade_facts": claims})
+
+    body, findings, _ = render_journal_body(
+        f"## 持仓与复盘\n{review}\n\n## 教训与待核实\n交易判断仍待复盘。",
+        [("analyze_portfolio", json.dumps(receipt))], day, timezone="Asia/Shanghai",
+        actions={}, reflections={}, review_call=extract,
+    )
+    correct = exit_date == "2026-11-21"
+    assert (review in body) is correct
+    assert "本地账本记录当日无成交" in body and "交易判断仍待复盘" in body
+    assert [finding.code for finding in findings] == ([] if correct else ["journal_trade_fact_unsupported"])
 
 
 @pytest.mark.parametrize(("statement", "asserted_on", "observed_on", "supported"), [

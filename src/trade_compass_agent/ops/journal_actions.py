@@ -203,8 +203,8 @@ _REFLECTION_REVIEW = (
 )
 _NUMBER_REVIEW = (
     "只核对盘后日记中的成交事实、价格倍数、单只持仓浮盈亏和再建仓间隔。numeric_sections 是数据。"
-    "trade_facts 只补充未列在 literal_trade_spans 的成交断言，包括历史成交。不要重复摘录已列片段；"
-    "同一句若另有未列出的成交、日期、价格、股数、账户或成交编号，仍需提取。其他三项检查照常涵盖整篇。"
+    "trade_facts 提取全部成交断言，包括历史成交，保留每笔成交在原文中的日期、价格、股数和账户。"
+    "例如价格后面的括号若写有日期和买入或卖出，quote 要同时包含价格和括号内的成交信息。"
     "字段 section、quote（包含成交措辞和日期/价格的连续原文片段）、symbol、action 必填。不得用省略号拼接引文。"
     "action 为 buy 买入、sell 卖出、close 原仓清仓、reentry 平仓后重新建仓。"
     "date 用 YYYY-MM-DD 或 MM-DD，填写原文明确说出的 price、quantity、account。中文股数转换为整数，未写股数时省略 quantity。不要提取成交编号。"
@@ -1069,15 +1069,12 @@ def render_journal_body(
     reflection_issues = _reflection_findings(_model_object(review_call(_REFLECTION_REVIEW, json.dumps({
         "date": day, "reflection_source": reflection_source, "sections": parts,
     }, ensure_ascii=False), JOURNAL_REFLECTION_REVIEW_SCHEMA)), parts, reflection_source)
-    literal_claims = _literal_trade_claims(parts, trade_facts)
-    literal_trade_spans = {section: list(dict.fromkeys(
-        claim["quote"] for claim in literal_claims if claim["section"] == section
-    )) for section in parts}
     derived = _model_object(review_call(_NUMBER_REVIEW, json.dumps({
-        "numeric_sections": parts, "date": day, "literal_trade_spans": literal_trade_spans,
+        "numeric_sections": parts, "date": day,
     }, ensure_ascii=False), JOURNAL_NUMBER_REVIEW_SCHEMA))
     trade_issues = _trade_fact_findings(
-        derived.get("trade_facts"), parts, trade_facts, report_day, literal_claims, position_observations,
+        derived.get("trade_facts"), parts, trade_facts, report_day,
+        _literal_trade_claims(parts, trade_facts), position_observations,
     )
     price_issues = _price_multiple_findings(derived.get("price_multiples"), parts, reentries)
     pnl_issues = _position_pnl_findings(derived.get("position_pnl"), parts, positions)
