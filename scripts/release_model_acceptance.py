@@ -98,7 +98,9 @@ _PRICE_DELTA_LABEL_END = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?
 _PRICE_DELTA_UNIT = rf"{_QUOTE_UNIT}(?:\s*[/每]\s*\w+)?(?![\w/])"
 _PRICE_DELTA_VALUE = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?({_NUMBER})\s*({_PRICE_DELTA_UNIT})", re.I)
 _PRICE_DELTA_FORMULA = re.compile(
-    rf"\s*(?:(?:[:=]|为|是)\s*)?({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*({_NUMBER})\s*({_PRICE_DELTA_UNIT})", re.I,
+    rf"\s*(?:(?:[:=]|为|是)\s*)?(?P<new>{_NUMBER})\s*(?P<new_unit>{_PRICE_DELTA_UNIT})?\s*-\s*"
+    rf"(?P<old>{_NUMBER})\s*(?P<old_unit>{_PRICE_DELTA_UNIT})?\s*=\s*"
+    rf"(?P<delta>{_NUMBER})\s*(?P<delta_unit>{_PRICE_DELTA_UNIT})", re.I,
 )
 _PRICE_DELTA_INLINE = re.compile(rf"\s*\(\s*({_NUMBER})\s*({_QUOTE_UNIT})\s*\)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
@@ -315,20 +317,19 @@ def report_clauses(text):
             continuation = price is not None and not _PERCENT.search(clause, price[1], price[2])
 
 
-def direct_price_delta(clause, price):
-    _, label_end, end = price
-    if _PRICE_DELTA_LABEL_END.search(clause, 0, label_end):
-        return _PRICE_DELTA_VALUE.match(clause, label_end, end)
-    return None
-
-
 def price_delta_terms(clause, price):
     _, label_end, end = price
-    if delta := direct_price_delta(clause, price):
-        yield delta.start(1), delta[1], delta[2], ()
-    elif _PRICE_DELTA_LABEL_END.search(clause, 0, label_end):
+    if _PRICE_DELTA_LABEL_END.search(clause, 0, label_end):
         if formula := _PRICE_DELTA_FORMULA.match(clause, label_end, end):
-            yield formula.start(3), formula[3], formula[4], (Decimal(formula[1]), Decimal(formula[2]))
+            # Resolve the whole equation before interpreting an individual amount after the label.
+            for key in ("new_unit", "old_unit"):
+                if unit := formula[key]:
+                    require_close_unit(re.sub(r"每\s*股$", "/股", unit))
+            yield formula.start("delta"), formula["delta"], formula["delta_unit"], (
+                Decimal(formula["new"]), Decimal(formula["old"]),
+            )
+        elif delta := _PRICE_DELTA_VALUE.match(clause, label_end, end):
+            yield delta.start(1), delta[1], delta[2], ()
     for percentage in _PERCENT.finditer(clause, label_end, end):
         if inline := _PRICE_DELTA_INLINE.match(clause, percentage.end()):
             yield inline.start(1), inline[1], inline[2], ()

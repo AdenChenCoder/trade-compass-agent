@@ -504,6 +504,12 @@ def test_report_binds_a_direct_price_delta_separately_from_missing_revenue(chang
     ("+3", "22 - 20 = +2", "change amount is incorrect"),
     ("+2", "23 - 21 = +2", "incorrect operands"),
     ("+2", "22 - 20 = +3", "change amount is incorrect"),
+    ("+2", "22 元/股 − 20 元/股 = +2", None),
+    ("+2", "23 元/股 − 21 元/股 = +2", "incorrect operands"),
+    ("+2", "20 元/股 − 22 元/股 = +2", "incorrect operands"),
+    ("+2", "22 元/股 − 20 元/股 = +3", "change amount is incorrect"),
+    ("+2", "22 元/手 − 20 元/股 = +2", "wrong unit"),
+    ("+2", "22 元/股 − 20 美元/股 = +2", "wrong unit"),
 ])
 def test_report_verifies_inline_and_calculated_deltas_without_inventing_revenue(inline_delta, formula, error):
     detail, artifact, receipt = valid_report(missing=True)
