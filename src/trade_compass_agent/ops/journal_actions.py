@@ -41,6 +41,7 @@ _JOURNAL_LESSONS = "教训与待核实"
 _JOURNAL_SOURCE_OWNERSHIP = (
     "日记标题、成交明细及操作状态由程序生成。正文不要重复成交日期、价格、股数或成交编号。"
     "可以解释原仓平仓与新仓各自的策略意义、风险和证据局限。"
+    "程序也会列出当前持仓的核实估值，正文解释估值的意义和局限。"
     "程序会原样附上「反思观测记录」里的核验日期、仓位状态、盈亏率、百分点和证据局限。"
     "正文只解释这些反思的意义与限制，不改述核验日期、仓位状态或数值。"
     "复盘核验日期不能用于描述何时实际平仓。"
@@ -1078,6 +1079,33 @@ def _render_journal_fills(facts: list[dict], day: str) -> tuple[str, int]:
     return heading + "\n".join(lines), day_count
 
 
+def _render_journal_valuation(positions: list[dict], total: object) -> str:
+    lines = []
+    for row in positions:
+        symbol, account = row.get("symbol"), row.get("account")
+        if (not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
+                or not isinstance(account, str) or account not in _ACCOUNTS):
+            continue
+        fields = []
+        for key, label in (("last_price", "现价"), ("market_value", "市值"), ("unrealized_pnl", "浮动盈亏")):
+            value = row.get(key)
+            verified = row.get("price_is_fresh") is True and type(value) in (int, float) and math.isfinite(value)
+            fields.append(f"{label} {value} 元" if verified else f"{label}未核实")
+        lines.append(f"- {symbol}（{_ACCOUNTS[account]}）· " + "，".join(fields) + "。")
+    if not lines:
+        return ""
+    if len(lines) == len(positions) and all(row.get("price_is_fresh") is True for row in positions):
+        totals = []
+        if type(total) in (float, int) and math.isfinite(total):
+            totals.append(f"市值 {total} 元")
+        amounts = [row.get("unrealized_pnl") for row in positions]
+        if all(type(value) in (int, float) and math.isfinite(value) for value in amounts):
+            totals.append(f"浮动盈亏 {round(math.fsum(amounts), 2)} 元")
+        if totals:
+            lines.append("- 持仓合计" + "，".join(totals) + "。")
+    return "\n\n## 持仓估值\n\n" + "\n".join(lines)
+
+
 def render_journal_body(
     draft: str,
     tool_results: list[tuple[str, str]],
@@ -1093,6 +1121,7 @@ def render_journal_body(
     trade_count = None
     day_fills = []
     positions = []
+    position_value = None
     reentries = []
     trade_facts = []
     for tool, raw in tool_results:
@@ -1115,6 +1144,7 @@ def render_journal_body(
             if isinstance(row, dict) and (stamp := _local_timestamp(row, zone, fill=True)) is not None and stamp.date() == report_day
         ]
         positions = [row for row in (receipt.get("positions") or []) if isinstance(row, dict)]
+        position_value = receipt.get("total_market_value")
         reentries = [row for row in (receipt.get("reentry_records") or []) if isinstance(row, dict)]
         trade_facts = [row for row in (receipt.get("journal_trade_facts") or []) if isinstance(row, dict)
                        and isinstance(row.get("date"), str) and row["date"] <= day]
@@ -1132,6 +1162,7 @@ def render_journal_body(
         body += f"\n\n{message}"
         findings.append(Finding("data", "journal_trade_details_unconfirmed", message))
     body += fills_text
+    body += _render_journal_valuation(positions, position_value)
     position_observations = reflections.get("position_observations", [])
     observations = format_reflection_observations(position_observations)
     observation_section = f"\n\n## 反思观测记录\n\n{observations}" if observations else ""

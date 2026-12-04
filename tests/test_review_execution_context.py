@@ -658,6 +658,7 @@ def test_journal_first_portfolio_read_never_fetches_market_data(tmp_path, monkey
     assert bool(learned) is bool(background) is (ledger in refreshed_ledgers)
     if ledger in refreshed_ledgers:
         assert output.data["degraded"] is False and "持仓估值已核实" in output.data["analysis"]
+        assert "000001（短线股票）· 现价 10.25 元，市值" in output.data["analysis"]
         assert "持仓价格未更新" not in output.data["analysis"]
         artifact_id = output.data["verification"]["artifact_id"]
         artifact = json.loads((config.data_dir / "report_artifacts" / f"{artifact_id}.json").read_text())
@@ -903,6 +904,8 @@ def test_journal_publishes_owned_execution_rows_and_scoped_reentry(tmp_path, mon
     assert "2026-11-23 · 000001（ETF 轮动）· 买入 100 股，成交价 20" in body
     assert next(line for line in lines if "成交编号 other-account" in line).endswith("成交编号 other-account。")
     assert "after-cutoff" not in body and "2026-11-21 核验时原仓已平仓" in body
+    assert "现价未核实，市值未核实，浮动盈亏未核实" in body
+    assert "持仓合计市值" not in body
     assert analysis in body and "模拟委托：未核实" in body and "止损调整：未核实" in body
     assert output["verification"]["report"] == "complete"
     stored = SessionStore(config.data_dir / "agent_sessions").load(output["session_id"])
