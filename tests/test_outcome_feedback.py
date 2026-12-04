@@ -467,6 +467,11 @@ class TestApplyOutcomeFeedback:
 
 class TestReflectionHook:
     def test_resolve_pending_triggers_feedback(self, config: AppConfig, monkeypatch: pytest.MonkeyPatch):
+        from datetime import date, datetime
+
+        from trade_compass_agent.domain import AccountKind, PaperTrade
+        from trade_compass_agent.portfolio import JsonPaperPortfolio
+
         reflection = JobReflection(config.memory_dir)
         mem_store = MemoryStore(config.memory_dir)
         mem_store._atomic_write(
@@ -488,20 +493,19 @@ class TestReflectionHook:
         reflection.store_pending(
             "close",
             "run-close",
-            predictions={"mark_to_market": {"positions": [{"symbol": "600183", "pnl_pct": 10.0}]}},
+            predictions={"mark_to_market": {"positions": [
+                {"symbol": "600183", "pnl_pct": 10.0, "entry_trade_ids": ["original"]},
+            ]}},
             summary="收盘",
             run_date=__import__("datetime").date(2026, 6, 1),
         )
 
-        pos = __import__("unittest.mock", fromlist=["MagicMock"]).MagicMock(
-            symbol="600183", avg_cost=100.0, last_price=80.0,
-        )
-        monkeypatch.setattr(
-            "trade_compass_agent.portfolio.JsonPaperPortfolio",
-            lambda *a, **k: __import__("unittest.mock", fromlist=["MagicMock"]).MagicMock(
-                positions_with_market_prices=lambda provider: [pos],
-            ),
-        )
+        ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+        ledger.record(PaperTrade(symbol="600183", account=AccountKind.SHORT_STOCK, side="buy", quantity=100,
+                                 price=100, timestamp=datetime(2026, 6, 1, 10), reason="fixture", trade_id="original"))
+        monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices",
+                            lambda self, provider: [replace(p, last_price=80, price_is_fresh=True) for p in self.positions()])
+        monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 6, 2))
         monkeypatch.setattr(
             "trade_compass_agent.runtime.market_stack.MarketStack.from_config",
             lambda cfg: __import__("unittest.mock", fromlist=["MagicMock"]).MagicMock(provider=__import__("unittest.mock", fromlist=["MagicMock"]).MagicMock()),

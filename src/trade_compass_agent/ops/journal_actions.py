@@ -148,20 +148,27 @@ _LABELED_TRADE_PRICE = re.compile(
     r"(?P<label>成交|买入|卖出|平仓|清仓)价(?:格)?\s*(?:为|是|[：:=])?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)(?![0-9.])"
 )
 _TRADE_SYMBOL = re.compile(r"(?<![0-9])[0-9]{6}(?![0-9])")
-_TRADE_QUANTITY = re.compile(r"(?<![0-9.])([0-9]+)\s*股")
+_SHARE_QUANTITY = r"[0-9]+|[零〇一二两三四五六七八九十百千万亿]+"
+_TRADE_QUANTITY = re.compile(rf"(?<![0-9.])({_SHARE_QUANTITY})\s*股")
 _TRADE_ID = re.compile(r"\b(?i:trade_id)[：:= ]+([A-Za-z0-9_-]+)")
 _UNREALIZED_AMOUNT = re.compile(
     r"(?:浮动盈亏|浮盈亏|浮盈|浮亏|未实现盈亏)(?:金额)?\s*(?:暂记为|记为|为|约)?\s*[+\-−]?[0-9]+(?:\.[0-9]+)?\s*元"
 )
 _CLOSE_VERBS = ("平掉原仓", "卖出并平仓", "卖出平仓", "卖出清仓", "平仓", "清仓")
+_EXECUTION_VERB = "|".join(("重新买入", "重新建仓", "另开新仓", "再建仓", *_CLOSE_VERBS, "买入", "卖出", "建仓", "开仓"))
 _RELATIVE_DURATION = re.compile(r"次日|隔日|隔天|翌日|第二天|当日|同日|[0-9一二两三四五六七八九十]+\s*(?:个交易日|交易日|天后|日后|天)")
 _LITERAL_TRADE_PRICE = re.compile(
     r"(?<![0-9.])(?:(?P<date>(?:[0-9]{4}[-/.年]\s*)?[0-9]{1,2}(?:[-/.]|\s*月\s*)[0-9]{1,2}(?:\s*日)?)"
     r"(?=[以按\s])\s*)?"
     r"(?P<intro>[以按])?\s*(?P<price>[0-9]+(?:\.[0-9]+)?)\s*(?P<currency>元)?\s*"
-    r"(?P<operation>重新买入|重新建仓|另开新仓|再建仓|" + "|".join(_CLOSE_VERBS) + r"|买入|卖出)(?!价)"
-    r"(?:\s*(?P<quantity>[0-9]+)\s*股)?"
+    rf"(?P<operation>{_EXECUTION_VERB})(?!价)"
+    rf"(?:\s*(?P<quantity>{_SHARE_QUANTITY})\s*股)?"
     r"(?:\s*[(（]\s*" + _TRADE_ID.pattern + r"\s*[)）])?"
+)
+_LITERAL_EXECUTION_QUANTITY = re.compile(
+    rf"(?P<symbol>{_TRADE_SYMBOL.pattern})\s*(?:原仓|新仓)?\s*"
+    rf"(?:(?:于|在)?\s*(?P<date>{_TRADE_DATE.pattern})\s*)?(?:已经|已)?\s*"
+    rf"(?P<operation>{_EXECUTION_VERB})\s*(?P<quantity>{_SHARE_QUANTITY})\s*股"
 )
 JOURNAL_NUMBER_REVIEW_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["price_multiples", "position_pnl", "trade_intervals", "trade_facts"],
@@ -220,6 +227,7 @@ _ACTIVITY_REVIEW = (
     "止盈为 triggered、not_triggered 或 completed。"
     "有具体止损金额时填 previous_stop 和 new_stop。未写出的字段省略，不填猜测。"
     "例如「全天正常观望」或「各账户全天未做任何交易和风控操作」提取 overall_activity；「零成交」提取 fills 和 count=0。"
+    "「零成交不能推断今天正常观望或检查正常」说明证据局限，未断言正常观望、正常检查或全天操作；不可标作 overall_activity。"
     "只输出 JSON，键为 review 和 lessons。每个键的数组与同名输入 sentences 严格一一对齐，"
     "不能多写或少写。没有断言的句子填空数组。声称全天无操作的句子填 [{\"kind\":\"overall_activity\"}]。"
     "「11 月 21 日平仓，11 月 23 日另开新仓」只陈述其他日期，两笔都不提取。"
@@ -687,30 +695,66 @@ def _priced_executions(text: str):
     return (match for match in _LITERAL_TRADE_PRICE.finditer(text) if match["intro"] or match["currency"])
 
 
+def _share_amount(token: str) -> int | None:
+    if token.isdecimal():
+        return int(token)
+    scales = {"十": 10, "百": 100, "千": 1000, "万": 10000, "亿": 100000000}
+    digits = {**_CHINESE_NUMBER, "〇": 0}
+    total = group = last_scale = 0
+    digit = None
+    for character in token:
+        if character in scales:
+            scale = scales[character]
+            if scale < 10000:
+                group += (1 if digit is None else digit) * scale
+            elif scale == 10000:
+                total += (group + (digit or 0)) * scale
+                group = 0
+            else:
+                total = (total + group + (digit or 0)) * scale
+                group = 0
+            digit, last_scale = None, scale
+        else:
+            if digit is not None and digit != 0:
+                return None
+            if digit == 0:
+                last_scale = 0
+            digit = digits[character]
+    if digit and last_scale > 10:
+        return None  # A colloquial final digit without a unit or zero is ambiguous.
+    return total + group + (digit or 0)
+
+
 def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict]:
     """Bind explicit execution phrases to a named security or exact ledger ID."""
-    actions = {"买入": "buy", "卖出": "sell", **dict.fromkeys(_CLOSE_VERBS, "close")}
+    actions = {"买入": "buy", "建仓": "buy", "开仓": "buy", "卖出": "sell", **dict.fromkeys(_CLOSE_VERBS, "close")}
     claims = []
     for section, text in _asserted_trade_sentences(parts):
-        for match in chain(_priced_executions(text), _LABELED_TRADE_PRICE.finditer(text)):
+        for match in chain(_priced_executions(text), _LABELED_TRADE_PRICE.finditer(text),
+                           _LITERAL_EXECUTION_QUANTITY.finditer(text)):
             fields = match.groupdict()
             if fields.get("label") == "成交":
                 continue  # The wording alone does not specify an execution side.
             symbols = _TRADE_SYMBOL.findall(text[:match.start()])
             quote = match[0].strip()
             trade_id = _TRADE_ID.search(quote)
-            if symbols:
+            if fields.get("symbol"):
+                symbol = fields["symbol"]
+            elif symbols:
                 symbol = symbols[-1]
             elif trade_id:
                 matches = [fill["symbol"] for fill in facts if fill.get("trade_id") == trade_id[1]]
                 symbol = matches[0] if len(matches) == 1 else ""
             else:
                 continue
+            quantity = _share_amount(fields["quantity"]) if fields.get("quantity") is not None else None
+            if fields.get("price") is None and quantity is None:
+                continue
             claims.append({
                 "section": section, "quote": quote, "symbol": symbol,
                 "action": actions.get(fields.get("label") or fields.get("operation"), "reentry"), "date": fields.get("date"),
-                "price": float(match["price"]),
-                **({"quantity": int(fields["quantity"])} if fields.get("quantity") is not None else {}),
+                **({"price": float(fields["price"])} if fields.get("price") is not None else {}),
+                **({"quantity": quantity} if quantity is not None else {}),
             })
     return claims
 
@@ -745,7 +789,8 @@ def _trade_fact_findings(
         fields = {"price": row["price"]} if "price" in row else {}
         if "quantity" in row:
             fields["quantity"] = row["quantity"]
-        visible_quantities = {int(value) for value in _TRADE_QUANTITY.findall(row["quote"])}
+        visible_quantities = {value for token in _TRADE_QUANTITY.findall(row["quote"])
+                              if (value := _share_amount(token)) is not None}
         if visible_quantities:
             quantity = row.get("quantity")
             if len(visible_quantities) != 1 or (quantity is not None and quantity not in visible_quantities):

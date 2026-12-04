@@ -909,7 +909,7 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
 @pytest.mark.parametrize("mode", ["correct", "wrong_date", "wrong_price", "wrong_account", "wrong_identity_extraction",
                                  "omitted", "correct_unitless", "wrong_unitless",
                                  "correct_id", "wrong_id", "wrong_quantity", "correct_gap", "wrong_gap",
-                                 "correct_comparison", "wrong_comparison"])
+                                 "correct_comparison", "wrong_comparison", "correct_generic_open", "wrong_generic_open"])
 def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     from trade_compass_agent.domain import AccountKind, PaperTrade
     from trade_compass_agent.ops.journal_actions import render_journal_body
@@ -948,6 +948,9 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     if mode.endswith("_gap"):
         interval = "次日" if mode == "wrong_gap" else "两天后"
         separator, new = "", f"后{interval}即以 20.0 元重新建仓"
+    if mode.endswith("_generic_open"):
+        price = 21 if mode == "wrong_generic_open" else 20
+        separator, new = "。", f"000001 新仓 2026-11-23 以 {price}.0 元建仓"
     draft = (f"## 持仓与复盘\n{old}{separator}{new}。\n\n## 教训与待核实\n"
              "分别核算原仓和新仓。000001在11.00元平仓后以20.00元重新建仓。")
     with journal_ledger_read(date.fromisoformat(day)):
@@ -961,7 +964,7 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     ]
     if mode.endswith("unitless"):
         del claims[0]["price"]
-    if standalone or mode.endswith("_gap"):
+    if standalone or mode.endswith(("_gap", "_generic_open")):
         claims.pop()  # The model may omit a literal claim whose ledger ID is visible.
 
     def review(_system, message, _schema):
@@ -980,7 +983,7 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
         actions={}, reflections={}, review_call=review,
     )
     assert "000001在11.00元平仓后以20.00元重新建仓" in body
-    supported = mode in {"correct", "correct_unitless", "correct_id", "correct_gap", "correct_comparison"}
+    supported = mode in {"correct", "correct_unitless", "correct_id", "correct_gap", "correct_comparison", "correct_generic_open"}
     assert (old in body and new in body) is supported
     assert [finding.code for finding in findings] == (
         [] if supported else ["journal_trade_interval_unsupported" if mode == "wrong_gap" else "journal_trade_fact_unsupported"]
@@ -1044,7 +1047,8 @@ def test_ledger_only_journal_rejects_placeholder_pnl_even_without_model_extracti
 
 @pytest.mark.parametrize(("stated", "quantity", "publish"), [("一百", 100, True), ("两百", 200, False),
                                                             ("100", 100, True), ("200", 200, False)])
-def test_journal_verifies_extracted_quantities_regardless_of_notation(stated, quantity, publish):
+@pytest.mark.parametrize("model_extracts", [True, False])
+def test_journal_verifies_quantities_regardless_of_notation(stated, quantity, publish, model_extracts):
     from trade_compass_agent.ops.journal_actions import render_journal_body
 
     day = "2026-11-24"
@@ -1054,9 +1058,8 @@ def test_journal_verifies_extracted_quantities_regardless_of_notation(stated, qu
                                         "role": "sell", "date": "2026-11-21", "trade_id": "actual", "quantity": 100}]}
 
     def review(_system, message, _schema):
-        return journal_review_response(payload=json.loads(message), numbers={"trade_facts": [
-            {"section": "review", "quote": claim, "symbol": "000001", "action": "sell", "quantity": quantity}
-        ]})
+        claims = [{"section": "review", "quote": claim, "symbol": "000001", "action": "sell", "quantity": quantity}]
+        return journal_review_response(payload=json.loads(message), numbers={"trade_facts": claims if model_extracts else []})
 
     body, findings, _ = render_journal_body(
         f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n核对原始回执。",
