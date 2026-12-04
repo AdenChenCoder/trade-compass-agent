@@ -39,15 +39,16 @@ _ACCOUNT_INSTRUCTION = (
 _JOURNAL_REVIEW = "持仓与复盘"
 _JOURNAL_LESSONS = "教训与待核实"
 _JOURNAL_SOURCE_OWNERSHIP = (
-    "日记标题、当日成交及操作状态由程序生成。正文不要重复。"
+    "日记标题、成交明细及操作状态由程序生成。正文不要重复成交日期、价格、股数或成交编号。"
+    "可以解释原仓平仓与新仓各自的策略意义、风险和证据局限。"
     "程序会原样附上「反思观测记录」里的核验日期、仓位状态、盈亏率、百分点和证据局限。"
     "正文只解释这些反思的意义与限制，不改述核验日期、仓位状态或数值。"
-    "成交日期与价格只来自成交回执，复盘核验日期不能用于描述何时实际平仓。"
+    "复盘核验日期不能用于描述何时实际平仓。"
 )
 JOURNAL_WRITER_FORMAT = (
     f"只写两个 Markdown 小节「## {_JOURNAL_REVIEW}」和「## {_JOURNAL_LESSONS}」，"
-    "各一小段，共约 200–400 字。第一节概括持仓、历史成交和已保存的反思，第二节写具体教训及尚未核实的资料。"
-    "原仓平仓与重新建仓各写成交回执的日期和价格，正文省略自行推算的时间间隔或价格倍数。"
+    "各一小段，共约 200–400 字。第一节解释持仓和已保存的反思，第二节写具体教训及尚未核实的资料。"
+    "全文省略自行推算的成交间隔和价格倍数。"
     "用「待核实：」起句列出尚待取得的资料。"
     + _JOURNAL_SOURCE_OWNERSHIP
 )
@@ -338,7 +339,7 @@ def journal_terminal_messages(messages: list[ChatMessage]) -> list[ChatMessage]:
             "receipts": receipts,
             "instruction": (
                 "读取阶段已结束。只根据这些回执和此前给出的记录撰写两节日记，新增资料缺口写为未核实。"
-                "用最后一份完整持仓回执核对估值。历史平仓与新仓分别写回执中的日期和价格，省略推算的间隔和倍数。"
+                "用最后一份完整持仓回执解释估值。用原仓、新仓和证券代码指代相关记录，省略推算的间隔和倍数。"
                 + _JOURNAL_SOURCE_OWNERSHIP
                 + "输出 JSON，review 是「持仓与复盘」的一段正文，lessons 是「教训与待核实」的一段正文，均不带标题。"
             ),
@@ -1040,6 +1041,43 @@ def _confirm_overall_activity(
                       for i, group in enumerate(groups)] for section, groups in claims.items()}
 
 
+def _render_journal_fills(facts: list[dict], day: str) -> tuple[str, int]:
+    def display_id(value: str) -> str:
+        return re.sub(r"([\\`*_{}\[\]<>#+!|])", r"\\\1", " ".join(value.split()))
+
+    roles = {"buy": "买入", "sell": "卖出", "close": "原仓平仓", "reentry": "重新建仓"}
+    lines = []
+    day_count = 0
+    for row in facts:
+        symbol, account, role = row.get("symbol"), row.get("account"), row.get("role")
+        price, quantity = row.get("price"), row.get("quantity")
+        if (not isinstance(symbol, str) or not _SYMBOL.fullmatch(symbol)
+                or not isinstance(account, str) or account not in _ACCOUNTS
+                or not isinstance(role, str) or role not in roles
+                or type(price) not in (int, float) or not math.isfinite(price) or price <= 0
+                or type(quantity) is not int or quantity <= 0):
+            continue
+        line = f"- {row['date']} · {symbol}（{_ACCOUNTS[account]}）· {roles[role]} {quantity} 股，成交价 {price} 元"
+        trade_id = row.get("trade_id")
+        if isinstance(trade_id, str) and trade_id.strip():
+            line += f"，成交编号 {display_id(trade_id)}"
+        previous = row.get("previous_exit_id")
+        if role == "reentry" and isinstance(previous, str) and previous.strip():
+            line += f"，对应原仓平仓编号 {display_id(previous)}"
+        pnl = row.get("realized_pnl")
+        if type(pnl) in (int, float) and math.isfinite(pnl):
+            line += f"，已实现盈亏 {pnl} 元（扣费后）"
+            fees = row.get("settlement_fees")
+            if type(fees) in (int, float) and math.isfinite(fees):
+                line += f"，对应费用 {fees} 元"
+        lines.append(line + "。")
+        day_count += row["date"] == day
+    if not lines:
+        return "", day_count
+    heading = f"\n\n## 成交明细\n\n本地账本截至 {day}，列出当日及近期相关成交。\n\n"
+    return heading + "\n".join(lines), day_count
+
+
 def render_journal_body(
     draft: str,
     tool_results: list[tuple[str, str]],
@@ -1088,6 +1126,12 @@ def render_journal_body(
     else:
         activity = f"本地账本记录当日成交 {trade_count} 笔。" if trade_count else "本地账本记录当日无成交。"
     body = f"# 交易日记 {day}\n\n## 当日成交\n\n{activity}"
+    fills_text, rendered_count = _render_journal_fills(trade_facts, day)
+    if trade_count and rendered_count < trade_count:
+        message = "部分当日成交明细未核实。" if rendered_count else "当日成交明细未核实。"
+        body += f"\n\n{message}"
+        findings.append(Finding("data", "journal_trade_details_unconfirmed", message))
+    body += fills_text
     position_observations = reflections.get("position_observations", [])
     observations = format_reflection_observations(position_observations)
     observation_section = f"\n\n## 反思观测记录\n\n{observations}" if observations else ""

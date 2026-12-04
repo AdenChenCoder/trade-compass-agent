@@ -21,6 +21,13 @@ unknown, ambiguous, partial and rejected states. A mathematically valid
 calculation still needs source-bound operands. A sell and a later buy establish
 order in time and require position evidence to establish closure and reentry.
 
+The postmarket journal publishes each execution in its own line from the dated
+ledger receipt, including the account, quantity and fill price. It keeps current
+and recent historical fills distinct from reflection observations and links a
+reentry only to the recorded exit for the same position. The Agent explains the
+holdings, decisions and evidence limits. Missing execution or action records stay
+unconfirmed in both the journal and its saved evidence.
+
 The Agent can explain whether evidence supports a strategy or reusable lesson.
 Program thresholds govern only the explicit criteria for facts, permissions
 and writes. Model judgments such as semantic overlap and usefulness remain

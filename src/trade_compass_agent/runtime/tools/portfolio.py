@@ -233,7 +233,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         positions = portfolio.positions()
     summaries = portfolio.account_summaries(positions)
     realized = portfolio.realized_trades()
-    journal_facts = _journal_trade_facts(portfolio, realized, ZoneInfo(timezone)) if read_scope else {}
+    journal_facts = _journal_trade_facts(portfolio, realized, ZoneInfo(timezone), journal_day) if journal_day else {}
     references = {}
     if planning_reference_date:
         from trade_compass_agent.portfolio.planning import planning_close_references
@@ -444,7 +444,7 @@ def _trade_day(trade: PaperTrade, zone: ZoneInfo) -> date:
     return execution_timestamp(trade.timestamp, trade.price_source, zone).date()
 
 
-def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: ZoneInfo) -> dict:
+def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: ZoneInfo, day: date) -> dict:
     """Project full-close/reopen pairs from fills in the same symbol and account."""
     quantities = {}
     exits = {}
@@ -453,7 +453,7 @@ def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: Zo
     settled = {}
     for row in realized:
         if row.exit_trade_id:
-            settled.setdefault(row.exit_trade_id, []).append(row)
+            settled.setdefault((row.symbol, row.account, row.exit_trade_id), []).append(row)
 
     for trade in sorted(portfolio.trades, key=lambda row: execution_timestamp(
             row.timestamp, row.price_source, zone).astimezone(UTC)):
@@ -472,7 +472,7 @@ def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: Zo
             if exit_trade is not None and trade.trade_id:
                 role = "reentry"
                 previous_exit_id = exit_trade.trade_id
-                lots = settled.get(exit_trade.trade_id, [])
+                lots = settled.get((*key, exit_trade.trade_id), [])
                 cost = (round(sum(lot.entry_price * lot.quantity for lot in lots) / exit_trade.quantity, 3)
                         if sum(lot.quantity for lot in lots) == exit_trade.quantity else None)
                 result.append({
@@ -481,15 +481,22 @@ def _journal_trade_facts(portfolio: JsonPaperPortfolio, realized: list, zone: Zo
                     "exit_trade_id": exit_trade.trade_id, "entry_trade_id": trade.trade_id,
                     "exit_price": exit_trade.price, "entry_price": trade.price, "prior_cost": cost,
                 })
-        facts.append({"symbol": trade.symbol, "account": trade.account.value,
-                      "date": _trade_day(trade, zone).isoformat(), "side": trade.side, "role": role,
-                      "price": trade.price, "quantity": trade.quantity, "trade_id": trade.trade_id,
-                      "previous_exit_id": previous_exit_id})
+        lots = settled.get((*key, trade.trade_id), []) if trade.side == "sell" else []
+        fact = {"symbol": trade.symbol, "account": trade.account.value,
+                "date": _trade_day(trade, zone).isoformat(), "side": trade.side, "role": role,
+                "price": trade.price, "quantity": trade.quantity, "trade_id": trade.trade_id,
+                "previous_exit_id": previous_exit_id}
+        if lots and sum(lot.quantity for lot in lots) == trade.quantity:
+            fact["realized_pnl"] = round(sum(lot.pnl for lot in lots), 4)
+            fact["settlement_fees"] = round(sum(lot.fees for lot in lots), 4)
+        facts.append(fact)
     pairs = result[-20:]
-    endpoints = {pair[key] for pair in pairs for key in ("exit_trade_id", "entry_trade_id")}
-    recent = {row["trade_id"] for row in facts[-20:]}
+    endpoints = {(pair["symbol"], pair["account"], pair[key])
+                 for pair in pairs for key in ("exit_trade_id", "entry_trade_id")}
+    report_date = day.isoformat()
     return {"reentry_records": pairs, "journal_trade_facts": [
-        row for row in facts if row["trade_id"] in endpoints or row["trade_id"] in recent
+        row for index, row in enumerate(facts) if index >= len(facts) - 20 or row["date"] == report_date
+        or (row["symbol"], row["account"], row["trade_id"]) in endpoints
     ]}
 
 

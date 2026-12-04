@@ -291,7 +291,7 @@ def test_journal_publishes_only_recorded_action_outcomes(tmp_path, monkeypatch, 
             return ChatCompletion(content=journal_review_response(issue, payload=payload))
         assert messages[-1].name == "analyze_portfolio" and messages[-1].content == receipt
         prompt = next(row.content for row in messages if row.role == "user" and "今日交易日记" in row.content)
-        assert "当日成交、委托、止盈审查和止损调整由程序根据对应记录生成" in prompt
+        assert "成交明细、委托、止盈审查和止损调整由程序根据对应记录生成" in prompt
         assert "零成交不能据此判断没有操作、正常观望或检查正常" in prompt
         assert "600001 卖出 中线 下单被拒" not in prompt
         return ChatCompletion(content=draft)
@@ -427,7 +427,7 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
         assert "2026-11-24 核验时相对持仓成本的浮动盈亏率为 +10%" in prompt
         assert "2026-11-23 核验时原仓已平仓" in prompt
         assert "正文只解释这些反思的意义与限制" in prompt
-        assert "成交日期与价格只来自成交回执" in prompt
+        assert "正文不要重复成交日期、价格、股数或成交编号" in prompt
         return ChatCompletion(content=draft)
 
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
@@ -849,6 +849,84 @@ def test_historical_journal_portfolio_stops_at_local_report_day(tmp_path, monkey
     assert len(JsonPaperPortfolio(portfolio.path).trades) == 3
 
 
+def test_journal_publishes_owned_execution_rows_and_scoped_reentry(tmp_path, monkeypatch):
+    from trade_compass_agent.config import AgentConfig, LLMConfig
+    from trade_compass_agent.domain import AccountKind, PaperTrade
+    from trade_compass_agent.llm.providers import ChatCompletion
+    from trade_compass_agent.portfolio import JsonPaperPortfolio
+    from trade_compass_agent.runtime import loop
+    from trade_compass_agent.runtime.session import SessionStore
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"),
+                       agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    for stamp, account, side, amount, trade_id in (
+        ("2026-11-19T09:45", AccountKind.SHORT_STOCK, "buy", 10, "original"),
+        ("2026-11-20T09:45", AccountKind.SHORT_STOCK, "sell", 11, "closed"),
+        ("2026-11-23T09:35", AccountKind.ETF_ROTATION, "buy", 20, "other-account"),
+        ("2026-11-23T09:45", AccountKind.SHORT_STOCK, "buy", 20, "new"),
+        ("2026-11-24T09:45", AccountKind.SHORT_STOCK, "sell", 22, "after-cutoff"),
+    ):
+        ledger.record(PaperTrade(symbol="000001", account=account, side=side, price=amount, quantity=100,
+                                 reason="fixture", trade_id=trade_id, timestamp=datetime.fromisoformat(stamp)))
+    for i in range(21):
+        ledger.record(PaperTrade(symbol="000002", account=AccountKind.SHORT_STOCK, side="buy", price=10,
+                                 quantity=100, reason="fixture", trade_id=f"same-day-{i}",
+                                 timestamp=datetime(2026, 11, 23, 11, i)))
+    ledger_before = ledger.path.read_bytes()
+    analysis = "应分别衡量原仓退出和新仓入场的规则。"
+
+    def complete(messages, **kwargs):
+        if messages[0].content.startswith("只核对盘后日记"):
+            return ChatCompletion(content=journal_review_response(payload=json.loads(messages[-1].content)))
+        return ChatCompletion(content=f"## 持仓与复盘\n{analysis}\n\n## 教训与待核实\n择时依据仍待核实。")
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
+        name="lmstudio", model="qwen3.8-27b", stream_complete=complete,
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    day = date(2026, 11, 23)
+    observations = [{"symbol": "000001", "account": "short_stock", "status": "closed", "observed_on": "2026-11-21"}]
+    output = asyncio.run(ops.agent_daily_journal(StepContext(
+        config=config, date=day, run_id="ledger-lines", upstream={
+            "reflection": StepOutput("原仓状态已核对", {"position_observations": observations}),
+        },
+    ))).data
+
+    body = output["analysis"]
+    assert "本地账本记录当日成交 23 笔" in body
+    lines = [line for line in body.splitlines() if "成交编号" in line]
+    assert sum("成交编号 same-day-" in line for line in lines) == 21
+    assert "2026-11-20 · 000001（短线股票）· 原仓平仓 100 股，成交价 11" in body
+    assert any("成交编号 new，" in line and "对应原仓平仓编号 closed" in line for line in lines)
+    assert "2026-11-23 · 000001（ETF 轮动）· 买入 100 股，成交价 20" in body
+    assert next(line for line in lines if "成交编号 other-account" in line).endswith("成交编号 other-account。")
+    assert "after-cutoff" not in body and "2026-11-21 核验时原仓已平仓" in body
+    assert analysis in body and "模拟委托：未核实" in body and "止损调整：未核实" in body
+    assert output["verification"]["report"] == "complete"
+    stored = SessionStore(config.data_dir / "agent_sessions").load(output["session_id"])
+    artifact = json.loads((config.data_dir / "report_artifacts" / f"{output['verification']['artifact_id']}.json").read_text())
+    assert stored.messages[-1].content == artifact["published_text"] == body
+    assert "same-day-" not in artifact["composition_input"]["draft"]
+    assert ledger.path.read_bytes() == ledger_before
+
+
+def test_journal_reports_a_known_fill_count_with_missing_execution_details():
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    receipt = {"ledger_available": True, "ledger_date": day, "day_trade_count": 1}
+    body, findings, _ = render_journal_body(
+        "## 持仓与复盘\n已保存的决策仍需回顾。\n\n## 教训与待核实\n择时依据未核实。",
+        [("analyze_portfolio", json.dumps(receipt))], day, timezone="Asia/Shanghai", actions={}, reflections={},
+        review_call=lambda _, payload, __: journal_review_response(payload=json.loads(payload)),
+    )
+    assert "当日成交 1 笔" in body and "当日成交明细未核实" in body
+    assert "成交编号" not in body
+    assert [finding.code for finding in findings] == ["journal_trade_details_unconfirmed"]
+
+
 @pytest.mark.parametrize(("claim", "fields", "supported"), [
     ("今日无成交。", {"kind": "fills", "count": 0}, True),
     ("今日成交两笔。", {"kind": "fills", "count": 2}, False),
@@ -994,7 +1072,7 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
         sources = json.loads(messages[-1].content)
         assert len(sources["receipts"]) == 2
         assert "正文只解释这些反思的意义与限制" in sources["instruction"]
-        assert "成交日期与价格只来自成交回执" in sources["instruction"]
+        assert "正文不要重复成交日期、价格、股数或成交编号" in sources["instruction"]
         return ChatCompletion(content=json.dumps({
             "review": "000001 持仓 100 股，当前行情未核实。",
             "lessons": "待核实：有效报价。",
