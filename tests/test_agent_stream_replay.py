@@ -272,3 +272,91 @@ def test_trace_setup_failure_releases_the_reserved_session(client, monkeypatch):
     assert client.get(f"/api/agent/sessions/{sid}/messages").json()["active_turn_id"] is None
     monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda config: _mock_chat_client()())
     assert client.post("/api/agent/turn", json={"session_id": sid, "message": "重新发送"}).status_code == 200
+
+
+def test_reply_streams_separately_from_tools_and_saved_reply_precedes_learning(client, monkeypatch):
+    from dataclasses import replace
+
+    config = agent_api.load_app_config()
+    config = replace(config, agent=replace(config.agent, learning_enabled=True), allow_external_llm_memory=True)
+    first_delta = Event()
+    continue_reply = Event()
+    learning = Event()
+    finish_learning = Event()
+    live = []
+    chart_bar = {"timestamp": "2026-11-30", "open": 12, "high": 13,
+                 "low": 11, "close": 12.5, "volume": 100}
+
+    class Qwen:
+        name, model = "lmstudio", "qwen3.6-35b-a3b"
+
+        def stream_complete(self, messages, *, tools=None, on_delta=None, is_cancelled=None):
+            if not tools:
+                assert "直接" in messages[-1].content
+                on_delta("分段正文第一段。")
+                assert continue_reply.wait(10)
+                on_delta("最终结论。")
+                return ChatCompletion(content="分段正文第一段。最终结论。")
+            if any(message.role == "tool" for message in messages):
+                assert any(schema["function"]["name"] == "prepare_chat_reply" for schema in tools)
+                return ChatCompletion(content=None, tool_calls=[
+                    ToolCall("reply", "prepare_chat_reply", '{"chart_symbols":["000002","000003"]}'),
+                ])
+            on_delta("仅供模型的临时内容")
+            return ChatCompletion(content="仅供模型的临时内容", tool_calls=[
+                ToolCall("pulse", "get_market_pulse", "{}"),
+                ToolCall("bars1", "get_bars", '{"symbol":"000001"}'),
+                ToolCall("bars2", "get_bars", '{"symbol":"000002"}'),
+            ])
+
+    def market_result(self, name, arguments):
+        if name == "get_market_pulse":
+            return '{"limit_up":{"count":37},"sectors":[{"name":"白酒Ⅲ","change_pct":2.13}]}'
+        assert name == "get_bars"  # The reply control must never reach the tool executor.
+        return json.dumps({"symbol": json.loads(arguments)["symbol"], "bars": [chart_bar]})
+
+    publish = agent_api._publish_stream
+
+    def watch(sid, event):
+        live.append(event)
+        publish(sid, event)
+        if event.event == "delta":
+            first_delta.set()
+        if event.event == "activity" and event.data.get("phase_kind") == "learning":
+            learning.set()
+
+    def wait_in_learning(**_):
+        assert finish_learning.wait(10)
+
+    monkeypatch.setattr(agent_api, "load_app_config", lambda: config)
+    monkeypatch.setattr(agent_api, "_publish_stream", watch)
+    monkeypatch.setattr(ToolRegistry, "execute", market_result)
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Qwen())
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.curate_turn_insight", wait_in_learning)
+    sid = client.post("/api/agent/sessions").json()["session_id"]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        turn = executor.submit(client.post, "/api/agent/turn", json={"session_id": sid, "message": "市场如何？"})
+        try:
+            assert first_delta.wait(10), turn.result().json() if turn.done() else live
+            received = [event.data["text"] for event in live if event.event == "delta"]
+            assert received == ["分段正文第一段。"]
+            assert not any(event.event in {"section", "reply_saved", "done"} for event in live)
+            continue_reply.set()
+            assert learning.wait(10)
+            saved = next(event for event in live if event.event == "reply_saved")
+            page = client.get(f"/api/agent/sessions/{sid}/messages").json()
+            assert page["has_active_turn"] is True
+            reply = page["messages"][-1]
+            assert reply["content"] == saved.data["summary"]
+            assert "涨停 37 家" not in reply["content"]
+            assert "仅供模型" not in reply["content"]
+            assert [section["symbols"] for section in reply["sections"]] == [["000002"]]
+            assert reply["sections"][0]["chart_data"]["bars"] == [chart_bar]
+            assert any(item.get("result_summary") == "涨停 37 家，领涨 白酒Ⅲ +2.13%" for item in reply["activity"]["entries"])
+            assert not any(event.event == "done" for event in live)
+        finally:
+            continue_reply.set()
+            finish_learning.set()
+        completed = turn.result(timeout=10)
+    assert completed.status_code == 200
+    assert client.get(f"/api/agent/sessions/{sid}/messages").json()["has_active_turn"] is False

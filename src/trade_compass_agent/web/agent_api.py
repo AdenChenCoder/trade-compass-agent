@@ -131,6 +131,7 @@ class TurnSectionPayload(BaseModel):
     symbols: list[str] = Field(default_factory=list)
     kind: str | None = None
     forecast_data: dict | None = None
+    chart_data: dict | None = None
 
 
 class TurnResponsePayload(BaseModel):
@@ -204,6 +205,7 @@ class SessionSectionPayload(BaseModel):
     symbols: list[str] = Field(default_factory=list)
     kind: str | None = None
     forecast_data: dict | None = None
+    chart_data: dict | None = None
 
 
 class ToolCallPayload(BaseModel):
@@ -355,7 +357,11 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
         config = load_app_config()
         trace_writer = TurnTraceWriter(config.data_dir / "runs" / turn_id)
         agent_loop = _loop_for_session(session_id, capture)
-        agent_loop.activity_snapshot = finish_activity
+        def saved_activity(outcome: str, data_insufficient: bool = False) -> dict | None:
+            with event_lock:
+                return activity.snapshot(outcome, data_insufficient)
+
+        agent_loop.activity_snapshot = saved_activity
         attachments = [a.model_dump(exclude_none=True) for a in (body.attachments or [])]
         result = agent_loop.run_turn(
             body.message,
@@ -412,6 +418,7 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
                 symbols=list(s.symbols),
                 kind=s.kind,
                 forecast_data=s.forecast_data,
+                chart_data=s.chart_data,
             )
             for s in result.sections
         ],
@@ -597,6 +604,7 @@ def _session_message_payload(message, *, include_activity=False) -> SessionMessa
                 symbols=list(section.get("symbols") or []),
                 kind=section.get("kind"),
                 forecast_data=section.get("forecast_data"),
+                chart_data=section.get("chart_data"),
             )
             for section in message.sections
             if isinstance(section, dict)

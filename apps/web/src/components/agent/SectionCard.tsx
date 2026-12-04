@@ -33,7 +33,7 @@ function useForecast(symbol: string | undefined, enabled: boolean) {
 
 export function SectionCard({ section }: { section: TurnSection }) {
   const chartSymbol = section.symbols?.[0];
-  const showChart = Boolean(chartSymbol) && section.kind === "summary";
+  const showChart = Boolean(chartSymbol) && (section.kind === "summary" || section.kind === "chart");
 
   const embeddedForecast = isForecastPayload(section.forecast_data)
     ? section.forecast_data
@@ -47,7 +47,7 @@ export function SectionCard({ section }: { section: TurnSection }) {
 
   const forecastQuery = useForecast(
     chartSymbol,
-    showChart && hasForecastContent,
+    section.kind === "summary" && showChart && hasForecastContent,
   );
 
   const forecastOverlay = embeddedForecast
@@ -55,6 +55,21 @@ export function SectionCard({ section }: { section: TurnSection }) {
     : forecastQuery.data && !forecastQuery.isError
       ? toForecastOverlay(forecastQuery.data)
       : undefined;
+
+  const chart = showChart && chartSymbol ? (
+    <Suspense fallback={<div className="h-20 rounded-md border bg-muted/10" />}>
+      <KlineMiniChart
+        symbol={chartSymbol}
+        timeframe={section.chart_data?.timeframe}
+        savedBars={section.chart_data?.bars}
+        forecast={forecastOverlay}
+      />
+    </Suspense>
+  ) : null;
+
+  if (section.kind === "chart") {
+    return chart ? <figure aria-label={section.title} className="m-0">{chart}</figure> : null;
+  }
 
   return (
     <Card>
@@ -72,21 +87,17 @@ export function SectionCard({ section }: { section: TurnSection }) {
         </div>
       </CardHeader>
       <CardContent className="space-y-3">
-        {showChart && chartSymbol ? (
-          <Suspense fallback={<div className="h-20 rounded-md border bg-muted/10" />}>
-            <KlineMiniChart symbol={chartSymbol} forecast={forecastOverlay} />
-          </Suspense>
-        ) : null}
+        {chart}
         {forecastQuery.isError ? (
           <ForecastUnavailableNotice error={forecastQuery.error} />
         ) : null}
-        <div className="prose prose-sm max-w-none dark:prose-invert">
+        {section.content ? <div className="prose prose-sm max-w-none dark:prose-invert">
           <Suspense
             fallback={<p className="whitespace-pre-wrap m-0">{section.content}</p>}
           >
             <Markdown>{section.content}</Markdown>
           </Suspense>
-        </div>
+        </div> : null}
       </CardContent>
     </Card>
   );

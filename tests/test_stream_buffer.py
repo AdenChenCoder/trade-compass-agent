@@ -27,9 +27,11 @@ def test_stream_buffer_assigns_ids_for_events_without_id() -> None:
 def test_reconnect_keeps_activity_when_answer_chunks_evict_the_previous_cursor():
     buffer = SessionStreamBuffer(capacity=2)
     activity = buffer.append(TurnEvent(event="activity", data={"revision": 7, "entries": [{"id": "tool"}]}))
-    deltas = [buffer.append(TurnEvent(event="delta", data={"text": chunk})) for chunk in ["a", "b"]]
+    for chunk in ["a", "b", "c"]:
+        buffer.append(TurnEvent(event="delta", data={"text": chunk}))
     recovered = buffer.replay_after(activity.id, include_activity=True)
-    assert recovered == [TurnEvent(event="activity", data=activity.data), *deltas]
+    assert recovered == [TurnEvent(event="activity", data=activity.data),
+                         TurnEvent(event="answer_snapshot", data={"text": "abc"})]
     buffer.clear()
     assert buffer.replay_after(activity.id, include_activity=True) == []
 
@@ -44,5 +46,6 @@ def test_reconnect_sends_a_single_current_activity_without_reordering_text():
 
     assert buffer.replay_after(cursor.id, include_activity=True) == [first, latest, last]
     assert buffer.replay_after(None, include_activity=True) == [
-        TurnEvent(event="activity", data=latest.data), cursor, first, last,
+        TurnEvent(event="activity", data=latest.data),
+        TurnEvent(event="answer_snapshot", data={"text": "ab"}), cursor,
     ]

@@ -11,6 +11,10 @@ _PHASES = {
     "evidence": "正在根据工具结果继续分析",
     "summary": "正在整理已有结果",
     "context": "正在整理对话上下文",
+    "compose": "正在组织最终回复",
+    "reply": "正在撰写回复",
+    "saving": "正在保存回复",
+    "learning": "正在整理本轮记忆",
 }
 _TOOL_LABELS = {
     "get_bars": "查询历史行情",
@@ -56,10 +60,10 @@ class TurnActivity:
         if self._outcome is not None:
             return False
         data = event.data
-        if event.event == "status" and (label := _PHASES.get(data.get("phase"))):
-            self.phase = label
-        elif event.event == "delta" and self.phase:
-            self.phase = None
+        if event.event == "status" and data.get("phase") in _PHASES:
+            self.phase = data["phase"]
+        elif event.event == "delta" and not data.get("final") and self.phase != "reply":
+            self.phase = "reply"
         elif event.event in {"tool_start", "tool_end", "specialist_started", "specialist_done"}:
             activity_id = data.get("activity_id")
             if not isinstance(activity_id, str) or not activity_id:
@@ -77,6 +81,9 @@ class TurnActivity:
                 entry = self.entries[key]
                 status = data.get("activity_status", data.get("status"))
                 entry["status"] = status if status in {"ok", "error", "partial", "stopped", "unknown"} else "unknown"
+                summary = data.get("result_summary")
+                if isinstance(summary, str) and summary:
+                    entry["result_summary"] = summary
                 duration = data.get("duration_ms")
                 if isinstance(duration, int) and duration >= 0:
                     entry["duration_ms"] = duration
@@ -94,8 +101,9 @@ class TurnActivity:
             self.revision += 1
         return self.snapshot()
 
-    def snapshot(self) -> dict | None:
-        outcome = self._outcome or "running"
+    def snapshot(self, outcome: str | None = None, data_insufficient: bool = False) -> dict | None:
+        preview = outcome is not None and self._outcome is None
+        outcome = self._outcome or outcome or "running"
         if outcome != "running" and not self.entries and outcome == "done":
             return None
         entries = [dict(entry) for entry in self.entries.values()]
@@ -105,9 +113,10 @@ class TurnActivity:
                     entry["status"] = "unknown"
         return {
             "turn_id": self.turn_id,
-            "revision": self.revision,
+            "revision": self.revision + int(preview),
             "entries": entries,
-            "phase": self.phase if outcome == "running" else None,
+            "phase": _PHASES.get(self.phase) if outcome == "running" else None,
+            "phase_kind": self.phase if outcome == "running" else None,
             "outcome": outcome,
-            "data_insufficient": self._data_insufficient,
+            "data_insufficient": data_insufficient if preview else self._data_insufficient,
         }

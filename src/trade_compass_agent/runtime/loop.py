@@ -58,6 +58,21 @@ _MAX_PARALLEL_WORKERS = 6
 _PARALLEL_TOOL_TIMEOUT_SECONDS = 15.0
 _BATCH_TOOL_TIMEOUT_SECONDS = 60.0
 _SEARCH_TOOL_TIMEOUT_SECONDS = 40.0
+_PREPARE_REPLY = "prepare_chat_reply"
+_PREPARE_REPLY_SCHEMA = {"type": "function", "function": {
+    "name": _PREPARE_REPLY,
+    "description": "仅在已收集足够依据、不再需要调用其他工具时，单独调用此工具，下一步会直接书写最终答复。"
+                   "可按需选本轮有行情结果的标的放图，普通提及的标的不选。不要在同一轮附带答复正文。",
+    "parameters": {"type": "object", "properties": {
+        "chart_symbols": {"type": "array", "items": {"type": "string"}, "maxItems": 3,
+                          "description": "最终答复确实需要配K线图的证券代码，按展示顺序。无需要时传空数组。"},
+    }, "required": ["chart_symbols"], "additionalProperties": False},
+}}
+_REPLY_INSTRUCTION = (
+    "资料收集完成。直接用已有工具结果和原任务要求撰写发给用户的最终答复。"
+    "如有缺口请如实说明。此阶段没有可用工具，也不要在正文里写出工具调用。"
+)
+
 TOOL_ROUND_LIMIT_MESSAGE = "已达到分析轮次上限，基于已获取数据总结如下：请查看上方工具输出。"
 
 _DSML_BLOCK_RE = re.compile(
@@ -589,6 +604,12 @@ class AgentLoop:
         from trade_compass_agent.llm.native_session import NativeConversation
         native_conversation = None
         buffer_report = session.session_id.startswith("scheduler-") or self.verify_report_grounding
+        show_turn_activity = self.activity_snapshot is not None
+        streamable_reply = (show_turn_activity and not buffer_report
+                            and is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", "")))
+        if streamable_reply:
+            # A turn-local presentation control must not alter the frozen tool registry.
+            tool_schemas = [*tool_schemas, _PREPARE_REPLY_SCHEMA]
         if turn_id:
             self._emit(
                 "turn_started",
@@ -620,6 +641,10 @@ class AgentLoop:
             previous_reply=next((m.content for m in reversed(history) if m.role == "assistant" and m.content), ""),
         )
         model_request = enriched
+        if streamable_reply:
+            model_request += ("\n\n[回复方式] 查询现况或最新行情时先取得本轮工具回执，"
+                              "历史对话里的数值不能当成本轮结果。资料足够时单独调用 "
+                              "prepare_chat_reply。即使这轮无需查询也一样，之后再写给用户的正文。")
         if self.capture_task_report_completion:
             from trade_compass_agent.runtime.report_publication import TASK_REPORT_STATUS_INSTRUCTION
             model_request += TASK_REPORT_STATUS_INSTRUCTION
@@ -728,6 +753,8 @@ class AgentLoop:
         max_rounds = self.config.agent.max_tool_rounds
         incomplete_reason = ""
         tool_calls_log: list[tuple[str, str]] = []
+        chart_candidates: dict[str, TurnSection] = {}
+        write_reply = False
 
         def record_tool_effects(name: str, arguments: str, result: str) -> None:
             nonlocal incomplete_reason
@@ -761,12 +788,20 @@ class AgentLoop:
                 self._nudge.on_memory_write()
             elif name == "skill_manage" and is_committed_mutation(name, arguments, result):
                 self._nudge.on_skill_write()
-            section = _section_from_tool(name, result)
-            if section and not buffer_report:
-                sections.append(section)
-                self._emit("section", _section_to_dict(section))
+        def tool_output(name: str, result: str) -> TurnSection | None:
+            return None if buffer_report else _section_from_tool(name, result, chart_data=show_turn_activity)
 
-        show_turn_activity = self.activity_snapshot is not None
+        def prepare_reply_sections(arguments: str) -> list[TurnSection]:
+            try:
+                selected = json.loads(arguments).get("chart_symbols", [])
+            except (ValueError, TypeError, AttributeError):
+                return []
+            if not isinstance(selected, list):
+                return []
+            symbols = dict.fromkeys(symbol for symbol in selected if isinstance(symbol, str))
+            return [replace(chart_candidates[symbol], kind="chart", content="")
+                    for symbol in list(symbols)[:3] if symbol in chart_candidates]
+
         stream_partial_answer = not buffer_report
         streamed_answer = False
 
@@ -791,7 +826,20 @@ class AgentLoop:
             self._emit("tool_start", {**build_tool_start_payload(tc.name, tc.arguments), "activity_id": activity_id})
 
         def emit_tool_end(tc, started: float, result: str, activity_id: str) -> None:
-            self._emit("tool_end", {**build_tool_end_payload(tc.name, started, result), "activity_id": activity_id})
+            payload = build_tool_end_payload(tc.name, started, result)
+            section = tool_output(tc.name, result)
+            if section is not None and show_turn_activity:
+                payload["result_summary"] = section.content
+                for symbol in section.symbols if section.chart_data or section.forecast_data else ():
+                    existing = chart_candidates.get(symbol)
+                    if existing is None or section.forecast_data:
+                        chart_candidates[symbol] = section
+            self._emit("tool_end", {**payload, "activity_id": activity_id})
+
+        def emit_legacy_section(name: str, result: str) -> None:
+            if not show_turn_activity and (section := tool_output(name, result)):
+                sections.append(section)
+                self._emit("section", _section_to_dict(section))
 
         native_tool_started = {}
 
@@ -912,6 +960,7 @@ class AgentLoop:
             self.session_store.append(session, SessionMessageRecord(
                 role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name))
             record_tool_effects(tc.name, tc.arguments, result)
+            emit_legacy_section(tc.name, result)
 
         def native_tool(tc) -> str:
             _check_cancelled()
@@ -991,19 +1040,20 @@ class AgentLoop:
                 _check_cancelled()
                 api_rounds_used += 1
                 is_last_round = (_round == max_rounds - 1)
+                answer_only = write_reply or (is_last_round and streamable_reply)
+                request_tools = None if answer_only else tool_schemas
                 if _round:
-                    compact_context(in_turn=True, request_tools=tool_schemas)
+                    compact_context(in_turn=True, request_tools=request_tools)
                     _check_cancelled()
                 if health is not None:
                     health.enter("model")
-                phase = "evidence" if tool_calls_log else "model"
+                phase = "compose" if answer_only else "evidence" if tool_calls_log else "model"
                 self._emit("status", {"text": "思考中…", "phase": phase})
                 # A provider can send text before it identifies a tool call.
                 # The completed response decides whether that text is an answer.
                 stream_partial_answer = not buffer_report and not (
-                    show_turn_activity and tool_schemas
+                    show_turn_activity and request_tools
                 )
-                streamed_answer = False
 
                 def _on_delta(chunk: str) -> None:
                     nonlocal final_text
@@ -1014,8 +1064,9 @@ class AgentLoop:
                 try:
                     with llm_tool_choice("none" if is_last_round else None):
                         completion = client.stream_complete(
-                            messages,
-                            tools=tool_schemas,
+                            [*messages, ChatMessage(role="user", content=_REPLY_INSTRUCTION)]
+                            if answer_only else messages,
+                            tools=request_tools,
                             on_delta=_on_delta,
                             is_cancelled=is_cancelled,
                         )
@@ -1024,12 +1075,14 @@ class AgentLoop:
                     break
                 _check_cancelled()
                 effective_tool_calls = completion.tool_calls
-                if not effective_tool_calls and completion.content and not is_last_round:
+                if not effective_tool_calls and completion.content and not is_last_round and not answer_only:
                     cleaned, dsml_calls = _parse_dsml_tool_calls(completion.content)
                     valid_names = {
                         s.get("function", s).get("name", "")
                         for s in self._tools.schemas
                     }
+                    if streamable_reply:
+                        valid_names.add(_PREPARE_REPLY)
                     dsml_calls = [c for c in dsml_calls if c.name in valid_names]
                     if dsml_calls:
                         effective_tool_calls = dsml_calls
@@ -1041,7 +1094,14 @@ class AgentLoop:
                             **({"reasoning_content": completion.reasoning_content}
                                if getattr(completion, "reasoning_content", "") else {}),
                         )
-                if effective_tool_calls and not is_last_round:
+                if streamable_reply and not answer_only and not is_last_round:
+                    reply_calls = [tc for tc in effective_tool_calls if tc.name == _PREPARE_REPLY]
+                    effective_tool_calls = [tc for tc in effective_tool_calls if tc.name != _PREPARE_REPLY]
+                    if reply_calls and not effective_tool_calls:
+                        sections = prepare_reply_sections(reply_calls[0].arguments)
+                        write_reply = True
+                        continue
+                if effective_tool_calls and not is_last_round and not answer_only:
                     effective_tool_calls = [_bind_order_identity(tc) for tc in effective_tool_calls]
                     assistant_tool_calls = [
                         {
@@ -1113,9 +1173,10 @@ class AgentLoop:
                             ),
                         )
                         record_tool_effects(tc.name, tc.arguments, result)
+                        emit_legacy_section(tc.name, result)
                     continue
 
-                if is_last_round and effective_tool_calls:
+                if (is_last_round or answer_only) and effective_tool_calls:
                     incomplete_reason = "达到分析轮次上限，最后一轮请求的工具未执行。"
                     if show_turn_activity:
                         final_text = ""
@@ -1136,7 +1197,6 @@ class AgentLoop:
                     health.enter("summary")
                 self._emit("status", {"text": "整理已有工具结果…", "phase": "summary"})
                 stream_partial_answer = not buffer_report and not (show_turn_activity and (native or tool_schemas))
-                streamed_answer = False
                 force_prompt = ChatMessage(
                     role="user",
                     content=(
@@ -1254,6 +1314,8 @@ class AgentLoop:
                 final_text = short_stock_report_text(final_text)
             if health is not None:
                 health.enter("publication")
+            if show_turn_activity:
+                self._emit("status", {"phase": "saving"})
             period_status, period_finding, period_draft = None, None, None
             if self.review_period is not None:
                 from trade_compass_agent.runtime.report_contract import Finding
@@ -1287,7 +1349,9 @@ class AgentLoop:
             )
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
-            final_text = publication.text + self.report_appendix + _build_provenance_footer(tool_calls_log)
+            final_text = publication.text + self.report_appendix + _build_provenance_footer(
+                tool_calls_log, include_tool_names=not show_turn_activity,
+            )
             verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
                             if self.initial_portfolio is not None else [])
@@ -1353,6 +1417,8 @@ class AgentLoop:
             section_payload = [_section_to_dict(s) for s in sections]
             _check_cancelled()
             check_execution_active()
+            saved_activity = activity_receipt("partial" if quality.degraded else "done",
+                                              verification.get("data") == "insufficient")
             self.session_store.append(
                 session,
                 SessionMessageRecord(
@@ -1363,11 +1429,15 @@ class AgentLoop:
                     verification=verification or None,
                     reasoning_content=final_reasoning,
                     turn_id=turn_id,
-                    activity=activity_receipt("partial" if quality.degraded else "done",
-                                              verification.get("data") == "insufficient"),
+                    activity=saved_activity,
                 ),
             )
-            if buffer_report or (show_turn_activity and not streamed_answer):
+            if show_turn_activity:
+                if not streamed_answer:
+                    self._emit("delta", {"text": final_text, "final": True})
+                self._emit("reply_saved", {"summary": final_text, "sections": section_payload,
+                                           "activity": saved_activity})
+            elif buffer_report:
                 self._emit("delta", {"text": final_text})
             response = TurnResponse(
                 session_id=session.session_id,
@@ -1392,6 +1462,9 @@ class AgentLoop:
                     session.messages[context_start:] if fresh_context
                     else self.session_store.load_context(session)))
             if not quality.degraded:
+                if (show_turn_activity and self.config.agent.learning_enabled and self.config.allow_external_llm_memory
+                        and verification.get("artifact_id")):
+                    self._emit("status", {"phase": "learning"})
                 from trade_compass_agent.llm.providers import llm_request_deadline
                 try:
                     with llm_request_deadline(time.monotonic() + self.config.llm.timeout,
@@ -1439,6 +1512,8 @@ class AgentLoop:
                         role="assistant", content="任务已超时或停止，已有记录已保留。", timestamp=datetime.now(),
                         turn_id=turn_id, activity=activity_receipt("failed")))
                 raise
+            if show_turn_activity and published_response is None:
+                sections = []
             section_payload = [_section_to_dict(s) for s in sections]
             if published_response is not None:
                 # The main answer already exists in history and its native cursor.
@@ -1518,12 +1593,14 @@ def _section_to_dict(section: TurnSection) -> dict:
     }
     if section.forecast_data:
         d["forecast_data"] = section.forecast_data
+    if section.chart_data:
+        d["chart_data"] = section.chart_data
     return d
 
 
-def _section_from_tool(tool_name: str, result: str) -> TurnSection | None:
+def _section_from_tool(tool_name: str, result: str, *, chart_data: bool = False) -> TurnSection | None:
     if tool_name == "get_bars":
-        return _compact_bars_summary(result)
+        return _compact_bars_summary(result, chart_data=chart_data)
     if tool_name == "get_market_pulse":
         return _compact_pulse_summary(result)
     if tool_name == "kline_forecast":
@@ -1531,29 +1608,37 @@ def _section_from_tool(tool_name: str, result: str) -> TurnSection | None:
     return None
 
 
-def _compact_bars_summary(result: str) -> TurnSection | None:
+def _compact_bars_summary(result: str, *, chart_data: bool = False) -> TurnSection | None:
     try:
         payload = json.loads(result)
     except json.JSONDecodeError:
         return None
-    if isinstance(payload, dict) and payload.get("error"):
+    if not isinstance(payload, dict) or payload.get("error"):
         return None
     symbol = str(payload.get("symbol") or "")
     timeframe = str(payload.get("timeframe") or "1d")
     count = payload.get("count")
     bars = payload.get("bars") or []
-    if not bars:
+    if not isinstance(bars, list) or not bars or not isinstance(bars[-1], dict):
         return None
     latest = bars[-1]
     close = latest.get("close")
     if close is None:
         return None
     count_text = f"{count} 根" if isinstance(count, int) else f"{len(bars)} 根"
+    chart = None
+    if chart_data and all(
+        isinstance(bar, dict) and isinstance(bar.get("timestamp"), str)
+        and all(type(bar.get(field)) in (int, float) for field in ("open", "high", "low", "close", "volume"))
+        for bar in bars
+    ):
+        chart = {"timeframe": timeframe, "bars": bars}
     return TurnSection(
         title=f"{symbol} 行情" if symbol else "行情",
-        content=f"{symbol} {timeframe} {count_text}，最新收盘 {close}",
+        content=f"{symbol} {'日线' if timeframe == '1d' else timeframe} {count_text}，最新收盘 {close}",
         symbols=[symbol] if symbol else [],
         kind="summary",
+        chart_data=chart,
     )
 
 
@@ -1562,19 +1647,19 @@ def _compact_pulse_summary(result: str) -> TurnSection | None:
         payload = json.loads(result)
     except json.JSONDecodeError:
         return None
-    if isinstance(payload, dict) and payload.get("error"):
+    if not isinstance(payload, dict) or payload.get("error"):
         return None
     parts: list[str] = []
     limit_up = payload.get("limit_up") or {}
-    count = limit_up.get("count")
+    count = limit_up.get("count") if isinstance(limit_up, dict) else None
     if isinstance(count, int):
         parts.append(f"涨停 {count} 家")
     sectors = payload.get("sectors") or []
-    if sectors:
+    if isinstance(sectors, list) and sectors and isinstance(sectors[0], dict):
         top = sectors[0]
         name = top.get("name")
         change = top.get("change_pct")
-        if name is not None and change is not None:
+        if isinstance(name, str) and type(change) in (float, int):
             parts.append(f"领涨 {name} {change:+.2f}%")
     if not parts:
         return None
@@ -1586,14 +1671,16 @@ def _compact_forecast_summary(result: str) -> TurnSection | None:
         payload = json.loads(result)
     except json.JSONDecodeError:
         return None
-    if isinstance(payload, dict) and payload.get("error"):
+    if not isinstance(payload, dict) or payload.get("error"):
         return None
     symbol = str(payload.get("symbol") or "")
     if not symbol:
         return None
     summary = payload.get("forecast_summary") or {}
-    change_pct = summary.get("change_pct", 0)
-    direction = summary.get("direction", "sideways")
+    if not isinstance(summary, dict) or type(summary.get("change_pct")) not in (float, int):
+        return None
+    change_pct = summary["change_pct"]
+    direction = str(summary.get("direction") or "")
     direction_cn = {"up": "看涨", "down": "看跌", "sideways": "横盘"}.get(direction, direction)
     horizon = payload.get("horizon_bars", "?")
     content = f"{symbol} K线预测 {change_pct:+.2f}% {direction_cn}，预测 {horizon} 根"
@@ -1790,7 +1877,7 @@ def _extract_symbols_from_specialist_result(result: str) -> set[str]:
     return covered
 
 
-def _build_provenance_footer(tool_calls_log: list[tuple[str, str]]) -> str:
+def _build_provenance_footer(tool_calls_log: list[tuple[str, str]], *, include_tool_names: bool = True) -> str:
     """Build a data-provenance footer from tool calls made during this turn."""
     if not tool_calls_log:
         return ""
@@ -1830,5 +1917,6 @@ def _build_provenance_footer(tool_calls_log: list[tuple[str, str]]) -> str:
         parts.append(f"数据来源：{', '.join(sorted(providers))}")
     if latest_ts:
         parts.append(f"数据时间：{latest_ts[:16]}")
-    parts.append(f"工具：{', '.join(tools_used)}")
-    return "\n\n---\n" + " | ".join(parts)
+    if include_tool_names:
+        parts.append(f"工具：{', '.join(tools_used)}")
+    return "\n\n---\n" + " | ".join(parts) if parts else ""
