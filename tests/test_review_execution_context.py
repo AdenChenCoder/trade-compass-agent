@@ -424,6 +424,8 @@ def test_journal_preserves_observation_scope_from_reflection_to_publication(
                       if message.role == "user" and "今日交易日记" in message.content)
         assert "2026-11-24 核验时相对持仓成本的浮动盈亏率为 +10%" in prompt
         assert "2026-11-23 核验时原仓已平仓" in prompt
+        assert "正文只解释这些反思的意义与限制" in prompt
+        assert "成交日期与价格只来自成交回执" in prompt
         return ChatCompletion(content=draft)
 
     monkeypatch.setattr(loop, "create_chat_client", lambda _: SimpleNamespace(
@@ -972,7 +974,10 @@ def test_journal_writer_subdeadline_reuses_saved_receipts(tmp_path, monkeypatch)
             elapsed[0] = 121
             raise LLMExecutionCancelled("Journal writer subdeadline")
         assert kwargs["tools"] is None and messages[-1].name == "journal_final_sources"
-        assert len(json.loads(messages[-1].content)["receipts"]) == 2
+        sources = json.loads(messages[-1].content)
+        assert len(sources["receipts"]) == 2
+        assert "正文只解释这些反思的意义与限制" in sources["instruction"]
+        assert "成交日期与价格只来自成交回执" in sources["instruction"]
         return ChatCompletion(content=json.dumps({
             "review": "000001 持仓 100 股，当前行情未核实。",
             "lessons": "待核实：有效报价。",
@@ -1086,6 +1091,7 @@ def test_journal_checks_plain_close_and_reentry_fact_claims(tmp_path, mode):
     ("000001 原仓已于 2026-11-23 核验时确认平仓。", "2026-11-23", "2026-11-22", False),
     ("000001 原仓已于 2026-11-23 核验时确认平仓。", "2026-11-23", None, False),
     ("000001 在 2026-11-23 已平仓。", "2026-11-23", "2026-11-23", False),
+    ("000001 原仓已于 2026-11-23 核验时平仓。", "2026-11-23", "2026-11-23", False),
     ("000001 在 2026-11-23 核验时以11元卖出平仓。", "2026-11-23", "2026-11-23", False),
     ("000001 在 2026-11-21 以11元卖出平仓。", "2026-11-21", "2026-11-23", True),
 ])

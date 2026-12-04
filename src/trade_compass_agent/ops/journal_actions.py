@@ -38,13 +38,18 @@ _ACCOUNT_INSTRUCTION = (
 )
 _JOURNAL_REVIEW = "持仓与复盘"
 _JOURNAL_LESSONS = "教训与待核实"
+_JOURNAL_SOURCE_OWNERSHIP = (
+    "日记标题、当日成交及操作状态由程序生成。正文不要重复。"
+    "程序会原样附上「反思观测记录」里的核验日期、仓位状态、盈亏率、百分点和证据局限。"
+    "正文只解释这些反思的意义与限制，不改述核验日期、仓位状态或数值。"
+    "成交日期与价格只来自成交回执，复盘核验日期不能用于描述何时实际平仓。"
+)
 JOURNAL_WRITER_FORMAT = (
     f"只写两个 Markdown 小节「## {_JOURNAL_REVIEW}」和「## {_JOURNAL_LESSONS}」，"
     "各一小段，共约 200–400 字。第一节概括持仓、历史成交和已保存的反思，第二节写具体教训及尚未核实的资料。"
     "原仓平仓与重新建仓各写成交回执的日期和价格，正文省略自行推算的时间间隔或价格倍数。"
     "用「待核实：」起句列出尚待取得的资料。"
-
-    "日记标题、当日成交及操作状态由程序生成。"
+    + _JOURNAL_SOURCE_OWNERSHIP
 )
 _ACTIVITY_KINDS = ("fills", "orders", "take_profit_reviews", "stop_loss_adjustments", "overall_activity")
 _REVIEW_SECTIONS = ("review", "lessons")
@@ -318,8 +323,8 @@ def journal_terminal_messages(messages: list[ChatMessage]) -> list[ChatMessage]:
             "instruction": (
                 "读取阶段已结束。只根据这些回执和此前给出的记录撰写两节日记，新增资料缺口写为未核实。"
                 "用最后一份完整持仓回执核对估值。历史平仓与新仓分别写回执中的日期和价格，省略推算的间隔和倍数。"
-                "反思观测会单独附上，无须重算。"
-                "输出 JSON，review 是「持仓与复盘」的一段正文，lessons 是「教训与待核实」的一段正文，均不带标题。"
+                + _JOURNAL_SOURCE_OWNERSHIP
+                + "输出 JSON，review 是「持仓与复盘」的一段正文，lessons 是「教训与待核实」的一段正文，均不带标题。"
             ),
         }, ensure_ascii=False),
     ))
