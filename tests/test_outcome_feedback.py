@@ -472,6 +472,9 @@ class TestReflectionHook:
         from trade_compass_agent.domain import AccountKind, PaperTrade
         from trade_compass_agent.portfolio import JsonPaperPortfolio
 
+        config = replace(config, memory=replace(config.memory, governance=replace(
+            config.memory.governance, outcome_advisor_enabled=False,
+        )))
         reflection = JobReflection(config.memory_dir)
         mem_store = MemoryStore(config.memory_dir)
         mem_store._atomic_write(
