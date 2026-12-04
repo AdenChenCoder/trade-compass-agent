@@ -4,6 +4,7 @@ import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import date
+from os import sep
 from pathlib import Path
 
 
@@ -19,6 +20,13 @@ def _security_code_pattern(query: str) -> re.Pattern[str] | None:
     if re.fullmatch(r"[0-9]{6}", query):
         return re.compile(rf"(?<![0-9]){query}(?![0-9])")
     return None
+
+
+def _source_mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
 
 
 def _sanitize_fts5_query(raw: str) -> str:
@@ -111,7 +119,7 @@ class MemorySearchIndex:
             )
             conn.commit()
 
-    def search(self, query: str, *, limit: int = 8) -> list[MemorySearchHit]:
+    def search(self, query: str, *, limit: int = 8, exclude_tree: Path | None = None) -> list[MemorySearchHit]:
         q = query.strip()
         if not q:
             return []
@@ -125,10 +133,26 @@ class MemorySearchIndex:
                     # the same token. Check digit boundaries on the original text.
                     conn.create_function("contains_security_code", 1, lambda value: bool(code.search(value or "")),
                                          deterministic=True)
-                    rows = conn.execute(
-                        "SELECT scope, content, path FROM chunks_fts WHERE instr(content, ?) > 0 "
-                        "AND contains_security_code(content) ORDER BY rowid DESC LIMIT ?", (q, limit),
-                    ).fetchall()
+                    sql = ("SELECT scope, content, path FROM chunks_fts WHERE instr(content, ?) > 0 "
+                           "AND contains_security_code(content)")
+                    parameters = [q]
+                    order = "rowid DESC"
+                    if exclude_tree is not None:
+                        # For code lookups, tree Markdown is supplied by the durable scan.
+                        # Apply that exclusion before limiting so old projections cannot hide reflections.
+                        prefix = str(exclude_tree) + sep
+                        sql += " AND scope != 'knowledge' AND substr(path, 1, ?) != ?"
+                        parameters.extend((len(prefix), prefix))
+                        mtimes = {}
+
+                        def indexed_mtime(path: str) -> int:
+                            if path not in mtimes:
+                                mtimes[path] = _source_mtime(Path(path))
+                            return mtimes[path]
+
+                        conn.create_function("source_mtime", 1, indexed_mtime, deterministic=True)
+                        order = "source_mtime(path) DESC, rowid DESC"
+                    rows = conn.execute(f"{sql} ORDER BY {order} LIMIT ?", (*parameters, limit)).fetchall()
                     return [MemorySearchHit(row["scope"], row["content"], row["path"], 0.0) for row in rows]
                 # The default tokenizer does not split Chinese into bigrams.
                 # Keep an exact phrase ahead of unrelated broad OR matches.
@@ -195,11 +219,11 @@ class MemorySearchIndex:
 
 def search_memory_chunks(memory_dir: Path, query: str, *, limit: int = 8) -> list[MemorySearchHit]:
     index = MemorySearchIndex(memory_dir / "tree" / "chunks.db")
-    hits = [h for h in index.search(query, limit=limit * 2) if h.scope != "knowledge"]
     if _security_code_pattern(query.strip()) and limit > 0:
         durable = _fallback_scan(memory_dir, query, limit=limit)
-        durable_paths = {row.path for row in durable}
-        hits = [*durable, *(row for row in hits if row.path not in durable_paths)]
+        indexed = index.search(query, limit=limit, exclude_tree=memory_dir / "tree")
+        return sorted([*durable, *indexed], key=lambda hit: _source_mtime(Path(hit.path)), reverse=True)[:limit]
+    hits = [h for h in index.search(query, limit=limit * 2) if h.scope != "knowledge"]
     if hits:
         return hits[:limit]
     return _fallback_scan(memory_dir, query, limit=limit)
@@ -260,7 +284,7 @@ def _fallback_scan(memory_dir: Path, query: str, *, limit: int) -> list[MemorySe
     needle = query.strip().lower()
     code = _security_code_pattern(needle)
     results: list[MemorySearchHit] = []
-    for path in sorted(tree_root.rglob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(tree_root.rglob("*.md"), key=_source_mtime, reverse=True):
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:

@@ -1340,14 +1340,17 @@ async def curate_knowledge(ctx: StepContext) -> StepOutput:
 async def resolve_reflections(ctx: StepContext) -> StepOutput:
     """Resolve pending reflections from all built-in jobs."""
     from trade_compass_agent.ops.reflection import JobReflection
-    from trade_compass_agent.ops.reflection_resolver import BUILTIN_JOB_IDS, resolve_all_job_reflections
+    from trade_compass_agent.ops.reflection_resolver import (
+        BUILTIN_JOB_IDS, is_historical_reflection, resolve_all_job_reflections,
+    )
 
+    historical_cutoff = ctx.date.isoformat() if is_historical_reflection(ctx.config, ctx.date) else ""
     results = resolve_all_job_reflections(ctx.config.memory_dir, ctx.config, as_of=ctx.date)
     total = sum(len(v) for v in results.values())
     reflection = JobReflection(ctx.config.memory_dir)
     pending_by_reason: dict[str, int] = {}
     for job_id in BUILTIN_JOB_IDS:
-        for reason, count in reflection.pending_reasons(job_id).items():
+        for reason, count in reflection.pending_reasons(job_id, historical_cutoff=historical_cutoff).items():
             pending_by_reason[reason] = pending_by_reason.get(reason, 0) + count
     pending = sum(pending_by_reason.values())
     waiting = sum(pending_by_reason.get(reason, 0) for reason in ("stale_quote", "historical_quote_unavailable"))

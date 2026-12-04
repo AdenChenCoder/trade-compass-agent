@@ -794,6 +794,10 @@ operation timeouts, health observation and recovery for Agent tasks.
   the Loop can obtain one missing portfolio receipt and invoke the structured
   writer once. The writer uses the saved receipts and keeps unavailable facts
   explicit. User cancellation or expiration of the parent budget ends recovery.
+- Historical reflection retries use checkpoints and outcomes scoped to their
+  report cutoff. They can reuse confirmed observations from that cutoff and
+  publish dated history without replacing live observations or consuming a live
+  pending run. Only the live resolution applies outcome feedback.
 - Journals, close analyses, reflections and strategy reviews use distinct sessions
   per run while old sessions remain searchable. Current-fact claims need actual
   current-turn receipts. Serialize shared SQLite schema/WAL initialization for

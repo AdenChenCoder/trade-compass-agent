@@ -135,3 +135,29 @@ def test_chinese_keyword_retrieval_keeps_explicit_date_constraint(tmp_path):
     hits = json.loads(tool_search_memory(tmp_path, "2026-10-20 研究 资料不足"))["results"]
     assert old["path"] in {hit["path"] for hit in hits}
     assert current["path"] not in {hit["path"] for hit in hits}
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_security_code_lookup_keeps_recent_reflection_and_unindexed_note(tmp_path, rebuild):
+    import os
+    from datetime import date
+
+    from trade_compass_agent.ops.reflection import JobReflection
+
+    store = MemoryTreeStore(tmp_path)
+    notes = [store.write("insights", f"002415 旧归档 {index}") for index in range(12)]
+    for index, note in enumerate(notes):
+        stamp = 1_600_000_000 + index
+        os.utime(note.path, (stamp, stamp))
+    reflection = JobReflection(tmp_path)
+    reflection.store_pending("close", "new-outcome", run_date=date(2026, 11, 24),
+                             summary="002415 新近核验的反思记录")
+    reflection.resolve_pending("close")
+    if rebuild:
+        reindex_memory_vault(tmp_path)
+    current = store.write("insights", "002415 刚写入、尚未投影的新归档")
+    hits = json.loads(tool_search_memory(tmp_path, "002415", limit=2))["results"]
+    assert hits[0]["path"] == str(current.path)
+    assert "002415 新近核验的反思记录" in hits[1]["content"]
+    assert hits[1]["path"].endswith("/reflections/close/resolved.jsonl")
+    assert all(note.path.read_text() for note in notes)

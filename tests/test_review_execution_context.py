@@ -1210,3 +1210,34 @@ def test_journal_verifies_quantities_regardless_of_notation(stated, quantity, mo
     publish = quantity == 1200
     assert (claim in body) is publish
     assert [finding.code for finding in findings] == ([] if publish else ["journal_trade_fact_unsupported"])
+
+
+@pytest.mark.parametrize(("qualifier", "extracted_account", "published"), [
+    ("短线股票 ", None, True),
+    ("中线 ", "mid_term", True),
+    ("ETF 轮动 ", None, False),
+    ("短线股票 ", "mid_term", False),
+    ("", "short_stock", False),
+])
+def test_journal_uses_named_account_to_verify_an_otherwise_identical_fill(qualifier, extracted_account, published):
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    claim = qualifier + "000001 11月21日以11元买入1,200股。"
+    receipt = {"ledger_available": True, "ledger_date": day, "day_trade_count": 0, "journal_trade_facts": [
+        {"symbol": "000001", "account": account, "side": "buy", "role": "buy", "quantity": 1200, "price": 11,
+         "date": "2026-11-21", "trade_id": account + "-entry"} for account in ("short_stock", "mid_term")
+    ]}
+
+    def review(_system, message, _schema):
+        claims = [{"section": "review", "symbol": "000001", "account": extracted_account, "action": "buy",
+                   "date": "2026-11-21", "price": 11, "quantity": 1200, "quote": claim}] if extracted_account else []
+        return journal_review_response(payload=json.loads(message), numbers={"trade_facts": claims})
+
+    body, findings, _ = render_journal_body(
+        f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n按账户核对原始成交。",
+        [("analyze_portfolio", json.dumps(receipt))], day, timezone="Asia/Shanghai", actions={},
+        reflections={}, review_call=review,
+    )
+    assert (claim in body) is published
+    assert [finding.code for finding in findings] == ([] if published else ["journal_trade_fact_unsupported"])

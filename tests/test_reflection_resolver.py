@@ -162,7 +162,7 @@ def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monk
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.runtime.market_stack import MarketStack
 
-    cutoff = date(2026, 11, 25)
+    cutoff = date(2026, 11, 27 if variant == "missing" else 25)
     monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: date(2026, 12, 4))
     ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
     trades = [
@@ -211,7 +211,7 @@ def test_historical_reflection_never_uses_future_sale_or_live_quote(config, monk
     reflection.store_pending(pending.job_id, pending.run_id, predictions=pending.predictions,
                              summary=pending.summary, run_date=date.fromisoformat(pending.run_date))
     (committed,) = reflection.resolve_pending(
-        "close", lambda _: resolve_pending_with_market(pending, config, as_of=cutoff), as_of=cutoff,
+        "close", lambda _: resolve_pending_with_market(pending, config, as_of=cutoff), as_of=cutoff, historical=True,
     )
     (archived,) = JobReflection(config.memory_dir).resolved_on(("close",), cutoff, config.scheduler.timezone)
     assert archived == committed
@@ -272,14 +272,16 @@ def test_reflection_can_recover_same_cutoff_quote_after_midnight(config, monkeyp
     assert reflection.pending_reasons("close") == {"stale_quote": 1}
     clock = date(2026, 11, 25)
     reflection = JobReflection(config.memory_dir)
-    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
-    assert reflection.pending_reasons("close") == {"historical_quote_unavailable": 1}
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff, historical=True) == []
+    assert reflection.pending_reasons("close") == {"stale_quote": 1}
+    assert reflection.pending_reasons("close", historical_cutoff=cutoff.isoformat()) == {"historical_quote_unavailable": 1}
     assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
     market_ready = True
-    (resolved,) = reflection.resolve_pending("close", resolve, as_of=cutoff)
+    (resolved,) = reflection.resolve_pending("close", resolve, as_of=cutoff, historical=True)
     assert resolved.actuals["positions"][0]["actual_pnl_pct"] == 10
     assert resolved.actuals["positions"][0]["observed_on"] == cutoff.isoformat()
-    assert reflection.pending_count("close") == 0
+    assert reflection.pending_count("close") == 1
+    assert reflection.pending_reasons("close", historical_cutoff=cutoff.isoformat()) == {}
     assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == [resolved]
 
 
@@ -316,16 +318,85 @@ def test_unavailable_ledger_remains_pending_until_the_same_cutoff_can_be_verifie
         ledger.path.unlink()
     else:
         ledger.path.write_bytes(original_bytes + invalid_row.encode() + b"\n")
-    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
-    assert reflection.pending_reasons("close") == {"ledger_unavailable": 1}
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff, historical=historical) == []
+    assert reflection.pending_reasons(
+        "close", historical_cutoff=cutoff.isoformat() if historical else "",
+    ) == {"ledger_unavailable": 1}
     assert reflection.resolved_on(("close",), cutoff, config.scheduler.timezone) == []
     assert reflection.pending_count("close") == 1
     ledger.path.write_bytes(original_bytes)
     reflection = JobReflection(config.memory_dir)
-    (result,) = reflection.resolve_pending("close", resolve, as_of=cutoff)
+    (result,) = reflection.resolve_pending("close", resolve, as_of=cutoff, historical=historical)
     assert "2026-11-24 核验时原仓已平仓" in format_reflection_observations(result.actuals["positions"])
+    assert reflection.pending_count("close") == int(historical)
+    assert reflection.resolve_pending("close", resolve, as_of=cutoff, historical=historical) == []
+
+
+def test_history_retry_does_not_overwrite_or_consume_online_reflection(config, monkeypatch):
+    from types import SimpleNamespace
+    from trade_compass_agent.runtime.market_stack import MarketStack
+
+    live_day = date(2026, 11, 24)
+    historical_day = date(2026, 11, 22)
+    clock = live_day
+    live_prices = {"000001": 11}
+    dated_prices = {"000001": 10.5}
+    feedback = []
+    monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver._local_today", lambda _: clock)
+    monkeypatch.setattr(MarketStack, "from_config", lambda _: SimpleNamespace(provider=None))
+    monkeypatch.setattr("trade_compass_agent.ops.outcome_feedback.apply_outcome_feedback",
+                        lambda pending, actuals, *_: feedback.append((pending.run_id, actuals)))
+    monkeypatch.setattr("trade_compass_agent.portfolio.planning.dated_close_references",
+                        lambda _, symbols, day, **kwargs: {
+                            symbol: {"close": dated_prices[symbol]} for symbol in symbols if symbol in dated_prices
+                        } if day == historical_day else {})
+    monkeypatch.setattr(JsonPaperPortfolio, "positions_with_market_prices", lambda self, _: [
+        replace(row, last_price=live_prices[row.symbol], price_is_fresh=True) if row.symbol in live_prices else row
+        for row in self.positions()
+    ])
+    ledger = JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl")
+    symbols = ("000001", "000002")
+    for symbol in symbols:
+        ledger.record(PaperTrade(symbol, AccountKind.SHORT_STOCK, "buy", 100, 10,
+                                 datetime(2026, 11, 18, 10), "fixture", trade_id=symbol))
+    reflection = JobReflection(config.memory_dir)
+    reflection.store_pending("close", "same-run", run_date=date(2026, 11, 19), predictions={
+        "mark_to_market": {"positions": [{"symbol": symbol, "account": "short_stock", "pnl_pct": 0,
+                                             "entry_trade_ids": [symbol]} for symbol in symbols]},
+    })
+
+    def resolve(day):
+        return resolve_all_job_reflections(config.memory_dir, config, job_ids=("close",), as_of=day)
+
+    assert resolve(live_day) == {}
+    assert reflection.pending_reasons("close") == {"stale_quote": 1}
+    clock = date(2026, 11, 26)  # The live age is now over five days; the historical cutoff is still within the window.
+    assert resolve(historical_day) == {}
+    assert resolve(date(2026, 11, 21)) == {}
+    reflection = JobReflection(config.memory_dir)
+    assert reflection.pending_reasons("close", historical_cutoff=historical_day.isoformat()) == {
+        "historical_quote_unavailable": 1,
+    }
+    assert reflection.pending_reasons("close") == {"stale_quote": 1}
+    assert reflection.pending_count("close") == 1 and not feedback
+
+    dated_prices = {"000002": 12}  # The already verified first close cannot be fetched again.
+    (historical,) = resolve(historical_day)["close"]
+    assert historical.historical
+    assert [row["observed_on"] for row in historical.actuals["positions"]] == [historical_day.isoformat()] * 2
+    assert [row["actual_pnl_pct"] for row in historical.actuals["positions"]] == [5, 20]
+    assert reflection.pending_count("close") == 1 and not feedback
+    assert resolve(historical_day) == {}
+    assert reflection.pending_reasons("close") == {"stale_quote": 1}
+
+    live_prices = {"000002": 13}  # The first live quote cannot be fetched again either.
+    (live,) = resolve(clock)["close"]
+    assert not live.historical
+    assert [row["actual_pnl_pct"] for row in live.actuals["positions"]] == [10, 30]
+    assert [row["observed_on"] for row in live.actuals["positions"]] == [live_day.isoformat(), clock.isoformat()]
     assert reflection.pending_count("close") == 0
-    assert reflection.resolve_pending("close", resolve, as_of=cutoff) == []
+    assert feedback == [("same-run", live.actuals)]
+    assert reflection.resolved_on(("close",), historical_day, config.scheduler.timezone) == [historical]
 
 
 def test_historical_reflection_uses_effective_execution_days_across_timezones(config, monkeypatch):

@@ -78,7 +78,7 @@ class JobExecutor:
         # Resolve stale pending reflections, then inject past lessons
         if job.agent_session:
             from trade_compass_agent.memory.memory_store import MemoryStore
-            from trade_compass_agent.ops.reflection_resolver import make_market_resolve_fn
+            from trade_compass_agent.ops.reflection_resolver import is_historical_reflection, make_market_resolve_fn
 
             mem_store = MemoryStore(
                 self.config.memory_dir,
@@ -97,6 +97,7 @@ class JobExecutor:
                     self.reflection.resolve_pending(
                         job.id, resolve_fn=make_market_resolve_fn(self.config, as_of=as_of),
                         mem_store=mem_store, config=self.config, as_of=as_of,
+                        historical=is_historical_reflection(self.config, as_of),
                     )
 
             def bounded_reflections():

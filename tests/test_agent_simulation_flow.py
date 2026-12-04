@@ -200,3 +200,59 @@ def test_cancel_after_fill_keeps_receipt_and_stops_next_order(tmp_path, monkeypa
     followup = reopened.run_turn("只核对上一轮的回执。", session_id=result.session_id)
     assert "一笔成交" in followup.summary
     assert len(JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades) == 1
+
+
+def test_parallel_cancellation_preserves_completed_receipt_and_undispatched_order(tmp_path, monkeypatch):
+    from concurrent.futures import wait
+    from threading import Event
+    from types import SimpleNamespace
+    from trade_compass_agent.llm.providers import LLMExecutionCancelled
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    stopped = Event()
+    calls = [
+        ToolCall("interrupted-read", "get_bars", '{"symbol":"000001"}'),
+        ToolCall("completed-read", "eastmoney_news", '{"symbol":"000002"}'),
+        ToolCall("undispatched-order", "place_paper_trade", '{"symbol":"000001","side":"buy"}'),
+    ]
+    executed = []
+
+    def execute(_registry, name, _args):
+        executed.append(name)
+        if name == "get_bars":
+            stopped.set()
+            raise LLMExecutionCancelled("tool noticed cancellation")
+        assert name == "eastmoney_news"
+        return '{"headline":"kept after cancellation"}'
+
+    def cancelled_first(futures):
+        ready, pending = wait(futures, timeout=2)
+        assert len(ready) == 2 and not pending
+        return iter(futures)  # Visit the cancelled read first, even when a sibling already succeeded.
+
+    monkeypatch.setattr("concurrent.futures.as_completed", cancelled_first)
+    monkeypatch.setattr(loop_module, "run_with_timeout", lambda operation, *_a, **_kw: operation())
+    monkeypatch.setattr(ToolRegistry, "execute", execute)
+    monkeypatch.setattr(loop_module, "create_chat_client", lambda _: SimpleNamespace(
+        stream_complete=lambda *args, **kwargs: ChatCompletion(content=None, tool_calls=calls),
+    ))
+    loop = loop_module.AgentLoop.from_config(config)
+    response = loop.run_turn("核对候选资料后执行。", session_id="parallel-stop", is_cancelled=stopped.is_set)
+    assert response.interrupted and set(executed) == {"get_bars", "eastmoney_news"}
+    store = SessionStore(config.data_dir / "agent_sessions")
+    receipt = {m.tool_call_id: json.loads(m.content) for m in store.load("parallel-stop").messages if m.role == "tool"}
+    assert receipt["completed-read"]["headline"] == "kept after cancellation"
+    assert receipt["undispatched-order"]["error_type"] == "cancelled_before_dispatch"
+
+    def inspect_history(messages, **kwargs):
+        history = {m.tool_call_id: m.content for m in messages if m.role == "tool"}
+        assert "调用未完成" in history["interrupted-read"]
+        assert json.loads(history["completed-read"]) == receipt["completed-read"]
+        assert json.loads(history["undispatched-order"]) == receipt["undispatched-order"]
+        return ChatCompletion(content="保留已获取资料，模拟委托未提交。")
+
+    monkeypatch.setattr(loop_module, "create_chat_client", lambda _: SimpleNamespace(stream_complete=inspect_history))
+    monkeypatch.setattr(loop_module.AgentLoop, "_maybe_background_review", lambda *a, **kw: None)
+    reopened = loop_module.AgentLoop.from_config(config)
+    assert "模拟委托未提交" in reopened.run_turn("核对前一轮。", session_id="parallel-stop").summary
+    assert not JsonPaperPortfolio(config.data_dir / "paper_trades.jsonl").trades

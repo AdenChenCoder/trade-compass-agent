@@ -758,11 +758,19 @@ def _share_amount(token: str) -> int | None:
     return total + group + (digit or 0)
 
 
+def _trade_account_labels(text: str) -> set[str]:
+    normalized = "".join(text.split())
+    return {account for account, label in _ACCOUNTS.items()
+            if account in normalized or "".join(label.split()) in normalized
+            or (account == "short_stock" and "短线账户" in normalized)}
+
+
 def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict]:
     """Bind explicit execution phrases to a named security or exact ledger ID."""
     actions = {"买入": "buy", "建仓": "buy", "开仓": "buy", "卖出": "sell", **dict.fromkeys(_CLOSE_VERBS, "close")}
     claims = []
     for section, text in _asserted_trade_sentences(parts):
+        boundaries = list(_TRADE_CLAUSE_BREAK.finditer(text))
         for match in chain(_priced_executions(text), _LABELED_TRADE_PRICE.finditer(text),
                            _LITERAL_EXECUTION_QUANTITY.finditer(text)):
             fields = match.groupdict()
@@ -770,6 +778,10 @@ def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict
                 continue  # The wording alone does not specify an execution side.
             symbols = _TRADE_SYMBOL.findall(text[:match.start()])
             quote = match[0].strip()
+            left = max((part.end() for part in boundaries if part.end() <= match.start()), default=0)
+            right = next((part.start() for part in boundaries if part.start() >= match.end()), len(text))
+            accounts = _trade_account_labels(text[left:right])
+            account = next(iter(accounts)) if len(accounts) == 1 else None
             trade_id = _TRADE_ID.search(quote)
             if fields.get("symbol"):
                 symbol = fields["symbol"]
@@ -784,7 +796,7 @@ def _literal_trade_claims(parts: dict[str, str], facts: list[dict]) -> list[dict
             if fields.get("price") is None and quantity is None:
                 continue
             claims.append({
-                "section": section, "quote": quote, "symbol": symbol,
+                "section": section, "quote": quote, "symbol": symbol, "account": account,
                 "action": actions.get(fields.get("label") or fields.get("operation"), "reentry"), "date": fields.get("date"),
                 **({"price": float(fields["price"])} if fields.get("price") is not None else {}),
                 **({"quantity": quantity} if quantity is not None else {}),
@@ -844,7 +856,7 @@ def _trade_fact_findings(
             continue
         (fill,) = matches
         visible_symbols = set(_TRADE_SYMBOL.findall(_TRADE_ID.sub("", row["quote"])))
-        visible_accounts = {account for account, label in _ACCOUNTS.items() if label in row["quote"]}
+        visible_accounts = _trade_account_labels(row["quote"])
         if ((visible_symbols and visible_symbols != {fill["symbol"]})
                 or (visible_accounts and visible_accounts != {fill["account"]})
                 or (re.search(r"平(?:掉原)?仓|清仓", row["quote"]) and fill["role"] != "close")
@@ -872,7 +884,7 @@ def _trade_fact_findings(
     for section, text in _asserted_trade_sentences(parts):
         for clause, dates, prices, trade_ids, observation_dates in _explicit_trade_fragments(text, day):
             symbols = set(_TRADE_SYMBOL.findall(_TRADE_ID.sub("", clause)))
-            accounts = {account for account, label in _ACCOUNTS.items() if label in clause}
+            accounts = _trade_account_labels(clause)
             if observation_dates:
                 recorded_dates = {row["observed_on"] for row in position_observations
                                   if row.get("status") == "closed" and symbols == {row.get("symbol")}

@@ -89,6 +89,10 @@ def _local_today(zone: ZoneInfo) -> date:
     return datetime.now(zone).date()
 
 
+def is_historical_reflection(config: AppConfig, as_of: date | None) -> bool:
+    return as_of is not None and as_of < _local_today(ZoneInfo(config.scheduler.timezone))
+
+
 def resolve_pending_with_market(
     pending: PendingReflection,
     config: AppConfig,
@@ -185,7 +189,10 @@ def resolve_pending_with_market(
                                "observation_cutoff": today.isoformat()}
     # A replay reconstructs its own position observations. A checkpoint from
     # a later day cannot establish a past fact or past lot identity.
-    observations = {} if historical else dict(pending.deferred.get("observations", {}))
+    observations = dict(pending.deferred.get("observations", {}))
+    if historical:
+        observations = {key: row for key, row in observations.items()
+                        if row.get("position", {}).get("observed_on") == today.isoformat()}
 
     for key, snap in eligible_snapshots:
         if key in observations:
@@ -270,7 +277,7 @@ def resolve_pending_with_market(
             comparisons.append(comparison)
 
     waiting_reason = "historical_quote_unavailable" if historical else "stale_quote"
-    if (local_today - run_date).days <= 5:
+    if (today - run_date).days <= 5:
         reasons = {row["reason"] for row in unresolved}
         for reason in ("ledger_unavailable", waiting_reason):
             if reason in reasons:
@@ -323,7 +330,7 @@ def resolve_all_job_reflections(
             resolve_fn=resolve_fn,
             mem_store=mem_store,
             config=config,
-            as_of=as_of,
+            as_of=as_of, historical=is_historical_reflection(config, as_of),
         )
         if resolved:
             results[job_id] = resolved

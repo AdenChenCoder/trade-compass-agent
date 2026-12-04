@@ -269,24 +269,36 @@ def _execute_tool_calls(
             result = json.dumps({"error": str(exc), "timed_out": True, **scope}, ensure_ascii=False)
         return started, result
 
+    interrupted = None
+
+    def accept_parallel(tc, result_from):
+        nonlocal interrupted
+        try:
+            started, result = result_from()
+        except (LLMExecutionCancelled, TurnInterruptedError) as exc:
+            if interrupted is None:
+                interrupted = exc
+        else:
+            accept_result(tc, started, result)
+
     if len(parallel) > 1:
         workers = min(_MAX_PARALLEL_WORKERS, len(parallel))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tool_par") as pool:
             futures = {pool.submit(copy_context().run, _run_parallel, tc): tc for _, tc in parallel}
             for future in as_completed(futures):
                 if not future.cancelled():
-                    accept_result(futures[future], *future.result())
-                if is_cancelled and is_cancelled():
+                    accept_parallel(futures[future], future.result)
+                if interrupted is not None or (is_cancelled and is_cancelled()):
                     for pending in futures:
                         pending.cancel()
     else:
         for _, tc in parallel:
             if is_cancelled and is_cancelled():
                 break
-            accept_result(tc, *_run_parallel(tc))
+            accept_parallel(tc, lambda: _run_parallel(tc))
 
     for _, tc in sequential:
-        if is_cancelled and is_cancelled():
+        if interrupted is not None or (is_cancelled and is_cancelled()):
             break
         started = start(tc)
         execution_arguments = tc.arguments
@@ -355,6 +367,8 @@ def _execute_tool_calls(
         else:
             results[tc.id] = json.dumps({"error": "cancelled"}, ensure_ascii=False)
 
+    if interrupted is not None:
+        raise interrupted
     return results
 
 
