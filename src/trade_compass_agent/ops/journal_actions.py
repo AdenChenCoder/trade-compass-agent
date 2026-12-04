@@ -902,6 +902,47 @@ def _activity_schema(sentences: dict[str, list[str]]) -> dict:
     }
 
 
+def _matches_activity_scope(record: dict, claim: dict, fields: set[str]) -> bool:
+    return all(
+        claim[key] in (record.get(key), _ACCOUNTS.get(record.get(key))) if key == "account"
+        else claim[key] == record.get(key) for key in fields
+    )
+
+
+def _fill_count_supported(row: dict, sentence: str, trade_count: int | None, records: list[dict], matches: list[dict]) -> bool:
+    if trade_count is None:
+        return False
+    scope = row.keys() - {"kind", "count"}
+    if not scope:
+        return row["count"] == trade_count
+
+    account_codes = {label: code for code, label in _ACCOUNTS.items()}
+    symbol, side, account = (row.get(key) for key in ("symbol", "side", "account"))
+    account = account_codes.get(account, account)
+    if (scope - {"symbol", "side", "account"} or (symbol is not None and not _SYMBOL.fullmatch(symbol))
+            or (side is not None and side not in _SIDES) or (account is not None and account not in _ACCOUNTS)):
+        return False
+
+    # A complete empty ledger proves zero for every valid sub-scope. Recent fills
+    # can establish a nonempty day's scoped count only when they cover the whole day.
+    if trade_count == 0:
+        return row["count"] == 0
+    if len(records) != trade_count:
+        return False
+
+    compact = "".join(sentence.split())
+    visible_scope = {
+        key for key, visible in (
+            ("symbol", symbol in _TRADE_SYMBOL.findall(sentence)),
+            ("side", side is not None and _SIDES[side] in compact),
+            ("account", account is not None and (account in compact or "".join(_ACCOUNTS[account].split()) in compact)),
+        ) if visible
+    }
+    # A scope implicit in the extraction may not change the total visible in the sentence.
+    visible_count = sum(_matches_activity_scope(record, row, visible_scope) for record in records)
+    return row["count"] == len(matches) == visible_count
+
+
 def _activity_findings(
     claims: dict, sentences: dict[str, list[str]], trade_count: int | None, day_fills: list[dict], actions: dict,
 ) -> dict[str, dict | None] | None:
@@ -927,12 +968,9 @@ def _activity_findings(
                 kind = row["kind"]
                 records = day_fills if kind == "fills" else actions.get(kind, [])
                 fields = row.keys() - {"kind", "count"}
-                matches = [record for record in records if all(
-                    row[key] in (record.get(key), _ACCOUNTS.get(record.get(key))) if key == "account"
-                    else row[key] == record.get(key) for key in fields
-                )]
-                if kind == "fills" and not fields and "count" in row:
-                    supported = trade_count is not None and row["count"] == trade_count
+                matches = [record for record in records if _matches_activity_scope(record, row, fields)]
+                if kind == "fills" and "count" in row:
+                    supported = _fill_count_supported(row, sentence, trade_count, records, matches)
                 else:
                     # Positive matching records do not establish the completeness of an audit stream.
                     supported = (kind != "overall_activity" and bool(fields) and bool(matches)

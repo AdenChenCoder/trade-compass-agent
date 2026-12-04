@@ -1117,6 +1117,42 @@ def test_journal_checks_observed_close_and_execution_dates_against_their_own_rec
     assert [finding.code for finding in findings] == ([] if supported else ["journal_trade_fact_unsupported"])
 
 
+@pytest.mark.parametrize(("claim", "scope", "total", "shown", "count", "supported"), [
+    ("当日无新增成交（day_trade_count=0）[analyze_portfolio]。", {"account": "short_stock"}, 0, 0, 0, True),
+    ("当日无新增成交（day_trade_count=0）[analyze_portfolio]。", {"account": "short_stock"}, 2, 2, 0, False),
+    ("当日无新增成交（day_trade_count=0）[analyze_portfolio]。", {"account": "short_stock"}, None, 0, 0, False),
+    ("短线股票今日没有成交。", {"account": "short_stock"}, 2, 2, 0, True),
+    ("短线股票今日没有成交。", {"account": "short_stock"}, 2, 1, 0, False),
+    ("中线 000001 今日买入一笔。", {"account": "mid_term", "symbol": "000001", "side": "buy"}, 2, 2, 1, True),
+    ("000001 今日买入一笔。", {"account": "mid_term", "symbol": "000001", "side": "buy"}, 2, 2, 1, True),
+    ("今日买入一笔。", {"account": "mid_term", "symbol": "000001", "side": "buy"}, 2, 2, 1, False),
+    ("未知账户今日没有成交。", {"account": "unknown"}, 0, 0, 0, False),
+])
+def test_journal_verifies_scoped_fill_counts_only_from_complete_day(claim, scope, total, shown, count, supported):
+    from trade_compass_agent.ops.journal_actions import render_journal_body
+
+    day = "2026-11-24"
+    fills = [
+        {"symbol": symbol, "account": "mid_term", "side": "buy",
+         "timestamp": day + "T10:00:00", "trade_id": "fill-" + symbol}
+        for symbol in ("000001", "000002")
+    ]
+    receipt = {"ledger_available": total is not None, "ledger_date": day,
+               "day_trade_count": total, "recent_trades": fills[:shown]}
+
+    def review(_system, message, _schema):
+        return journal_review_response({"kind": "fills", "quote": claim, "count": count, **scope},
+                                       payload=json.loads(message))
+
+    body, findings, _ = render_journal_body(
+        f"## 持仓与复盘\n{claim}\n\n## 教训与待核实\n各账户标记范围。",
+        [("analyze_portfolio", json.dumps(receipt))], day, timezone="Asia/Shanghai",
+        actions={}, reflections={}, review_call=review,
+    )
+    assert (claim in body) is supported
+    assert ("journal_activity_unsupported" in {finding.code for finding in findings}) is not supported
+
+
 def test_ledger_only_journal_rejects_placeholder_pnl_even_without_model_extraction():
     from trade_compass_agent.ops.journal_actions import render_journal_body
 
