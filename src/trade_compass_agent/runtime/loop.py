@@ -76,9 +76,14 @@ _CHART_OPTION = {
         "description": "是否把本次预测图附在最终答复中。用户要求只给文字或不要图时传 false。",
     },
 }
+_CHART_REPLY_INSTRUCTION = (
+    "已请求的图表由工具结果随最终答复附上。正文用文字解释结果和限制，"
+    "不要在正文中生成 Markdown 或 HTML 图片，也不要编码或输出图像字节。"
+)
 _REPLY_INSTRUCTION = (
     "资料收集完成。直接用已有工具结果和原任务要求撰写发给用户的最终答复。"
     "如有缺口请如实说明。此阶段没有可用工具，也不要在正文里写出工具调用。"
+    + _CHART_REPLY_INSTRUCTION
 )
 
 TOOL_ROUND_LIMIT_MESSAGE = "已达到分析轮次上限，基于已获取数据总结如下：请查看上方工具输出。"
@@ -653,6 +658,8 @@ class AgentLoop:
             previous_reply=next((m.content for m in reversed(history) if m.role == "assistant" and m.content), ""),
         )
         model_request = enriched
+        if deliver_tool_charts:
+            model_request += "\n\n" + _CHART_REPLY_INSTRUCTION
         if streamable_reply:
             model_request += ("\n\n[回复方式] 查询现况或最新行情时先取得本轮工具回执，"
                               "历史对话里的数值不能当成本轮结果。资料足够时单独调用 "
