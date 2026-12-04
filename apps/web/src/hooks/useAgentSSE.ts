@@ -11,6 +11,7 @@ export type SSEStatus = "disconnected" | "connected" | "reconnecting";
 
 const AGENT_SSE_EVENTS = [
   "turn_started",
+  "activity",
   "tool_start",
   "tool_end",
   "section",
@@ -71,6 +72,7 @@ export function useAgentSSE(config?: SSEConfig) {
   );
 
   const setStatus = useCallback((s: SSEStatus) => {
+    if (statusRef.current === s) return;
     statusRef.current = s;
     onStatusChangeRef.current?.(s);
   }, []);
@@ -102,6 +104,7 @@ export function useAgentSSE(config?: SSEConfig) {
     sourceRef.current = source;
 
     source.onopen = () => {
+      if (closedRef.current || sourceRef.current !== source) return;
       retryCountRef.current = 0;
       setStatus("connected");
     };
@@ -111,8 +114,8 @@ export function useAgentSSE(config?: SSEConfig) {
       // EventSource also dispatches a data-less `error` for connection loss.
       // Its retry policy belongs to onerror, not the agent's failure handler.
       if (typeof raw.data !== "string") return;
-      if (raw.lastEventId) lastEventIdRef.current = raw.lastEventId;
       if (raw.lastEventId && trackEventId(raw.lastEventId)) return;
+      if (raw.lastEventId) lastEventIdRef.current = raw.lastEventId;
 
       let parsed: Record<string, unknown>;
       try {
@@ -138,7 +141,7 @@ export function useAgentSSE(config?: SSEConfig) {
     source.onmessage = (e) => handleRaw("message", e);
 
     source.onerror = () => {
-      if (closedRef.current) return;
+      if (closedRef.current || sourceRef.current !== source) return;
       source.close();
       sourceRef.current = null;
       scheduleReconnect();
@@ -178,7 +181,7 @@ export function useAgentSSE(config?: SSEConfig) {
     setStatus("disconnected");
   }, [setStatus]);
 
-  const onStatusChange = useCallback((cb: (s: SSEStatus) => void) => {
+  const onStatusChange = useCallback((cb: ((s: SSEStatus) => void) | null) => {
     onStatusChangeRef.current = cb;
   }, []);
 

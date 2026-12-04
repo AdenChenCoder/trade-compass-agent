@@ -30,6 +30,13 @@ class SessionMessageRecord:
     verification: dict | None = None
     reasoning_content: str = field(default="", repr=False)
     tool_result_at: str | None = None
+    turn_id: str | None = None
+    activity: dict | None = None
+    context_only: bool = False
+
+    @property
+    def displayable(self) -> bool:
+        return _displayable_message(self.role, self.name, self.context_only)
 
     def to_chat_message(self) -> ChatMessage:
         return ChatMessage(
@@ -83,6 +90,10 @@ def derive_session_title(message: str, max_len: int = 40) -> str:
     return text[: max_len - 1] + "…"
 
 
+def _displayable_message(role, name, context_only) -> bool:
+    return role in {"user", "assistant"} and name != "session_state" and context_only is not True
+
+
 class SessionStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -133,6 +144,12 @@ class SessionStore:
             record["image_paths"] = message.image_paths
         if message.verification:
             record["verification"] = message.verification
+        if message.turn_id:
+            record["turn_id"] = message.turn_id
+        if message.activity is not None:
+            record["activity"] = message.activity
+        if message.context_only:
+            record["context_only"] = True
         if include_reasoning and message.reasoning_content:
             record["reasoning_content"] = message.reasoning_content
         return record
@@ -203,6 +220,9 @@ class SessionStore:
                     autonomous_trading_enabled=raw.get("autonomous_trading_enabled") is True,
                     image_paths=raw.get("image_paths") or [],
                     verification=raw.get("verification") if isinstance(raw.get("verification"), dict) else None,
+                    turn_id=raw.get("turn_id") if isinstance(raw.get("turn_id"), str) else None,
+                    activity=raw.get("activity") if isinstance(raw.get("activity"), dict) else None,
+                    context_only=raw.get("context_only") is True,
                 )
             )
         return AgentSession(
@@ -249,7 +269,7 @@ class SessionStore:
                     if isinstance(meta_title, str) and meta_title.strip():
                         title = meta_title.strip()
                     continue
-                if raw.get("role") not in {"user", "assistant"} or raw.get("name") == "session_state":
+                if not _displayable_message(raw.get("role"), raw.get("name"), raw.get("context_only")):
                     continue
 
                 timestamp_raw = raw.get("timestamp")
@@ -274,6 +294,9 @@ class SessionStore:
                             autonomous_trading_enabled=raw.get("autonomous_trading_enabled") is True,
                             image_paths=raw.get("image_paths") or [],
                             verification=raw.get("verification") if isinstance(raw.get("verification"), dict) else None,
+                            turn_id=raw.get("turn_id") if isinstance(raw.get("turn_id"), str) else None,
+                            activity=raw.get("activity") if isinstance(raw.get("activity"), dict) else None,
+                            context_only=raw.get("context_only") is True,
                         )
                     )
                 total_messages += 1
@@ -324,6 +347,9 @@ class SessionStore:
                     autonomous_trading_enabled=raw.get("autonomous_trading_enabled") is True,
                     image_paths=raw.get("image_paths") or [],
                     verification=raw.get("verification") if isinstance(raw.get("verification"), dict) else None,
+                    turn_id=raw.get("turn_id") if isinstance(raw.get("turn_id"), str) else None,
+                    activity=raw.get("activity") if isinstance(raw.get("activity"), dict) else None,
+                    context_only=raw.get("context_only") is True,
                     reasoning_content=str(raw.get("reasoning_content") or ""),
                 )
             )
@@ -561,7 +587,7 @@ class SessionStore:
                 continue
             if before is not None and (session.updated_at.isoformat(), session_id) >= before:
                 continue
-            display_messages = [m for m in session.messages if m.role in {"user", "assistant"}]
+            display_messages = [m for m in session.messages if m.role in {"user", "assistant"} and not m.context_only]
             preview = next((m.content[:120] for m in display_messages if m.role == "user" and m.name != "session_state"), None)
             summaries.append(
                 SessionSummary(

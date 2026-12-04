@@ -204,9 +204,10 @@ def test_cancel_after_fill_keeps_receipt_and_stops_next_order(tmp_path, monkeypa
 
 def test_parallel_cancellation_preserves_completed_receipt_and_undispatched_order(tmp_path, monkeypatch):
     from concurrent.futures import wait
-    from threading import Event
+    from threading import Event, Lock
     from types import SimpleNamespace
     from trade_compass_agent.llm.providers import LLMExecutionCancelled
+    from trade_compass_agent.runtime.turn_activity import TurnActivity
 
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     stopped = Event()
@@ -234,15 +235,32 @@ def test_parallel_cancellation_preserves_completed_receipt_and_undispatched_orde
     monkeypatch.setattr(loop_module, "run_with_timeout", lambda operation, *_a, **_kw: operation())
     monkeypatch.setattr(ToolRegistry, "execute", execute)
     monkeypatch.setattr(loop_module, "create_chat_client", lambda _: SimpleNamespace(
-        stream_complete=lambda *args, **kwargs: ChatCompletion(content=None, tool_calls=calls),
+        stream_complete=lambda *args, **kwargs: ChatCompletion(content="工具阶段的文字", tool_calls=calls),
     ))
-    loop = loop_module.AgentLoop.from_config(config)
-    response = loop.run_turn("核对候选资料后执行。", session_id="parallel-stop", is_cancelled=stopped.is_set)
+    activity = TurnActivity("stop-turn")
+    activity_lock = Lock()
+
+    def record_activity(event):
+        with activity_lock:
+            activity.record(event)
+
+    loop = loop_module.AgentLoop.from_config(config, on_event=record_activity, activity_snapshot=activity.finish)
+    response = loop.run_turn("核对候选资料后执行。", session_id="parallel-stop", turn_id="stop-turn",
+                             is_cancelled=stopped.is_set)
     assert response.interrupted and set(executed) == {"get_bars", "eastmoney_news"}
     store = SessionStore(config.data_dir / "agent_sessions")
-    receipt = {m.tool_call_id: json.loads(m.content) for m in store.load("parallel-stop").messages if m.role == "tool"}
+    session = store.load("parallel-stop")
+    receipt = {m.tool_call_id: json.loads(m.content) for m in session.messages if m.role == "tool"}
     assert receipt["completed-read"]["headline"] == "kept after cancellation"
     assert receipt["undispatched-order"]["error_type"] == "cancelled_before_dispatch"
+    assert any(message.context_only and not message.displayable and message.content == "工具阶段的文字"
+               for message in store.load_context(session))
+    saved_activity = session.messages[-1].activity
+    assert saved_activity == activity.snapshot()
+    assert saved_activity["outcome"] == "stopped"
+    assert {entry["label"].split(" · ")[-1]: entry["status"] for entry in saved_activity["entries"]} == {
+        "000001": "unknown", "000002": "ok",
+    }
 
     def inspect_history(messages, **kwargs):
         history = {m.tool_call_id: m.content for m in messages if m.role == "tool"}

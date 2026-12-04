@@ -860,6 +860,11 @@ Regression entry points:
 - SSE transport errors belong to reconnect handling, independently of Agent
   execution failures. Close streams on completed, interrupted and failed terminal
   events. Verify cancellation before the first delta in the actual UI.
+- Interactive session progress comes from the executing turn and its tool receipts.
+  Scope stream replay and cancellation to that turn. Keep text from tool-enabled
+  responses private until it is identified as the answer. Tool-round text remains
+  available to model context and is excluded from the display projection for new
+  records. Reopening a session shows the same delivered reply and terminal progress.
 - Development instructions do not belong in workbench replies. User-facing states
   preserve drafts, authorization and current work across updates; unresolved
   startup state must not masquerade as confirmed empty or signed-out state.

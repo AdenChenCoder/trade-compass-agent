@@ -17,7 +17,6 @@ import { ActivityTimeline } from "@/components/agent/ActivityTimeline";
 import { ChatMessage } from "@/components/agent/ChatMessage";
 import { SessionSidebar, SessionSidebarToggle } from "@/components/agent/SessionSidebar";
 import { SkillSlashMenu, type SkillSlashMenuHandle } from "@/components/agent/SkillSlashMenu";
-import { ToolTrace } from "@/components/agent/ToolTrace";
 import { Button } from "@/components/ui/button";
 import {
   agentStreamUrl,
@@ -46,17 +45,9 @@ import {
 } from "@/lib/agent-session-storage";
 import type {
   ChatMessage as ChatMessageType,
-  ToolTraceEntry,
-  TurnResponse,
+  TurnActivity,
   TurnSection,
 } from "@/lib/types";
-import {
-  appendActivity,
-  completeActivity,
-  getActivityDisplayMode,
-  markStatusDone,
-  nextTraceId,
-} from "@/lib/activity-trace";
 import { filterVisibleSections } from "@/lib/sections";
 import {
   createTurnOutcomeRefs,
@@ -70,12 +61,16 @@ import {
   stripErrorsAfterLastUser,
   type TurnOutcomeRefs,
 } from "@/lib/turn-outcome";
-import { useAgentSSE } from "@/hooks/useAgentSSE";
+import { useAgentSSE, type SSEStatus } from "@/hooks/useAgentSSE";
 import { cn } from "@/lib/utils";
 import { fillHistoryGap } from "../../../shared/session-history";
 
 function nextId(): string {
-  return nextTraceId();
+  return globalThis.crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+}
+
+function messageKey(message: ChatMessageType): string {
+  return message.turnId ? `${message.role}-${message.turnId}` : message.id;
 }
 
 const URL_RE = /https?:\/\/[^\s<>"']+/gi;
@@ -132,51 +127,22 @@ function messagesFromSession(
       content: message.content,
       sections: sections.length > 0 ? sections : undefined,
       toolCalls,
+      turnId: message.turn_id ?? undefined,
+      activity: message.activity ?? undefined,
       timestamp: message.timestamp ? Date.parse(message.timestamp) : Date.now(),
     });
   }
   return result;
 }
 
-function appendAssistantMessage(
-  setMessages: Dispatch<SetStateAction<ChatMessageType[]>>,
-  summary: string,
-  sections: TurnSection[] | undefined,
-) {
-  const visibleSections = sections ? filterVisibleSections(sections) : [];
-  if (!hasAssistantPayload(summary, visibleSections)) {
-    return;
-  }
-  setMessages((prev) => [
-    ...stripErrorsAfterLastUser(prev),
-    {
-      id: nextId(),
-      role: "assistant",
-      content: summary,
-      sections: visibleSections.length > 0 ? visibleSections : undefined,
-      timestamp: Date.now(),
-    },
-  ]);
-}
-
-function applyTurnResponse(
-  response: TurnResponse,
-  setMessages: Dispatch<SetStateAction<ChatMessageType[]>>,
-) {
-  appendAssistantMessage(setMessages, response.summary, response.sections);
-}
-
-function hasToolErrors(entries: ToolTraceEntry[]): boolean {
-  return entries.some((entry) => entry.status === "error");
-}
-
 function appendTurnError(
   setMessages: Dispatch<SetStateAction<ChatMessageType[]>>,
   message: string,
+  activity?: TurnActivity,
 ) {
   setMessages((prev) => [
     ...prev,
-    { id: nextId(), role: "error", content: message, timestamp: Date.now() },
+    { id: nextId(), role: "error", content: message, activity, turnId: activity?.turn_id, timestamp: Date.now() },
   ]);
 }
 
@@ -212,8 +178,10 @@ export function AgentPage() {
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
   const [streaming, setStreaming] = useState(false);
   const [remoteBusy, setRemoteBusy] = useState(false);
-  const [toolTrace, setToolTrace] = useState<ToolTraceEntry[]>([]);
+  const [activity, setActivity] = useState<TurnActivity | null>(null);
+  const activityRef = useRef<TurnActivity | null>(null);
   const [pendingSections, setPendingSections] = useState<TurnSection[]>([]);
+  const pendingSectionsRef = useRef<TurnSection[]>([]);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [readingAttachments, setReadingAttachments] = useState(false);
   const attachmentReadRef = useRef(false);
@@ -221,56 +189,82 @@ export function AgentPage() {
   const [nextBefore, setNextBefore] = useState<number | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [showNewMessages, setShowNewMessages] = useState(false);
+  const [streamStatus, setStreamStatus] = useState<SSEStatus>("disconnected");
+  const [stopStatus, setStopStatus] = useState<"requesting" | "stopping" | null>(null);
+  const [resumeStream, setResumeStream] = useState<{ sid: string; turnId?: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const slashMenuRef = useRef<SkillSlashMenuHandle>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const sseSessionRef = useRef<string | null>(null);
+  const messageContentRef = useRef<HTMLDivElement>(null);
+  const sseUrlRef = useRef<string | null>(null);
   const turnOutcomeRef = useRef<TurnOutcomeRefs>(createTurnOutcomeRefs());
   const streamingIdRef = useRef<string | null>(null);
   const streamingContentRef = useRef("");
   const turnIdRef = useRef<string | null>(null);
   const abortTurnRef = useRef<AbortController | null>(null);
   const historyPageAbortRef = useRef<AbortController | null>(null);
-  const stopRequestedRef = useRef(false);
+  const streamKeyRef = useRef<string | null>(null);
+  const stopRequestRef = useRef<symbol | null>(null);
+  const followFrameRef = useRef<number | null>(null);
   const resumeWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const sseEventReceivedRef = useRef(false);
   const turnEndedRef = useRef(false);
   const loadingOlderRef = useRef(false);
   const initialScrollPendingRef = useRef(false);
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const isNearBottomRef = useRef(true);
+  const previousScrollTopRef = useRef(0);
   const [streamingMessage, setStreamingMessage] = useState<ChatMessageType | null>(null);
   const { connect, disconnect, onStatusChange } = useAgentSSE();
-  const finalAnswerStarted = streamingMessage !== null;
-  const activityDisplayMode = getActivityDisplayMode(
-    streaming,
-    finalAnswerStarted,
-    toolTrace.length > 0,
-  );
+  const activeTurnId = activity?.turn_id ?? resumeStream?.turnId;
+  const activeReplySaved = activeTurnId != null && messages.some(message => message.turnId === activeTurnId);
+  const stopLabel = stopStatus === "requesting" ? "正在请求停止…" : stopStatus === "stopping" ? "正在停止…" : null;
+  const composerStatus = stopLabel ?? (streaming && streamStatus === "reconnecting" ? "连接中断，正在重连…" : null);
+  const submitLabel = streaming ? stopLabel ?? "停止" : readingAttachments ? "正在读取附件" : "发送";
 
   const messageVirtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement: () => listRef.current,
     estimateSize: () => 180,
     overscan: 6,
-    getItemKey: (index) => messages[index]?.id ?? index,
+    getItemKey: (index) => messages[index] ? messageKey(messages[index]) : index,
   });
   const virtualMessages = messageVirtualizer.getVirtualItems();
 
   const scrollToBottom = useCallback((force = false) => {
-    if (!force && !isNearBottomRef.current) {
-      setShowNewMessages(true);
-      return;
-    }
-    requestAnimationFrame(() => {
-      if (listRef.current) {
-        listRef.current.scrollTop = listRef.current.scrollHeight;
-        isNearBottomRef.current = true;
+    if (force) isNearBottomRef.current = true;
+    if (followFrameRef.current !== null) return;
+    followFrameRef.current = requestAnimationFrame(() => {
+      followFrameRef.current = null;
+      if (!isNearBottomRef.current) {
+        setShowNewMessages(true);
+        return;
+      }
+      const element = listRef.current;
+      if (element) {
+        element.scrollTop = element.scrollHeight;
         setShowNewMessages(false);
       }
     });
   }, []);
+
+  const cancelFollowFrame = useCallback(() => {
+    if (followFrameRef.current !== null) cancelAnimationFrame(followFrameRef.current);
+    followFrameRef.current = null;
+  }, []);
+
+  useLayoutEffect(() => {
+    const content = messageContentRef.current;
+    const scrollport = listRef.current;
+    if (!content || !scrollport || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      // Streaming Markdown and virtual rows can grow after the event handler's frame.
+      if (isNearBottomRef.current) scrollToBottom();
+    });
+    observer.observe(content);
+    observer.observe(scrollport);
+    return () => observer.disconnect();
+  }, [scrollToBottom]);
 
   useLayoutEffect(() => {
     const element = listRef.current;
@@ -323,18 +317,13 @@ export function AgentPage() {
   }, [refreshSessions]);
 
   useEffect(() => {
-    onStatusChange((status) => {
-      if (status === "reconnecting" && !turnEndedRef.current) {
-        toast.warning("连接断开，正在重连…");
-      }
-      if (status === "connected") {
-        turnEndedRef.current = false;
-        toast.dismiss();
-      }
-    });
-  }, [onStatusChange]);
-
-  useEffect(() => () => disconnect(), [disconnect]);
+    onStatusChange(setStreamStatus);
+    return () => {
+      onStatusChange(null);
+      disconnect();
+      cancelFollowFrame();
+    };
+  }, [cancelFollowFrame, disconnect, onStatusChange]);
 
   const clearMissingStoredSession = useCallback(() => {
     clearStoredSessionId();
@@ -343,8 +332,6 @@ export function AgentPage() {
     setNextBefore(null);
     setLoadingHistory(false);
   }, []);
-
-  const [resumeStreamSessionId, setResumeStreamSessionId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!sessionId || streaming || loadingHistory || loadingOlder) return;
@@ -364,6 +351,12 @@ export function AgentPage() {
             controller.signal);
           if (cancelled) return;
           setRemoteBusy(!!detail.has_active_turn);
+          if (detail.has_active_turn) {
+            turnEndedRef.current = false;
+            resetTurnOutcomeRefs(turnOutcomeRef.current);
+            setStreaming(true);
+            setResumeStream({ sid: detail.session_id, turnId: detail.active_turn_id ?? undefined });
+          }
           const prefix = messagesRef.current.filter(message => {
               const index = /^history-(\d+)$/.exec(message.id);
               return index !== null && Number(index[1]) < detail.page.start_index;
@@ -371,7 +364,9 @@ export function AgentPage() {
           const merged = [...prefix, ...messagesFromSession(detail.messages, detail.page.start_index)];
           setMessages(previous => {
             // Failed submissions are local UI state, not part of the transcript.
-            const withErrors = [...merged, ...previous.filter(message => message.role === "error")];
+            const persistedTurns = new Set(merged.map(message => message.turnId).filter(Boolean));
+            const withErrors = [...merged, ...previous.filter(message =>
+              message.role === "error" && !persistedTurns.has(message.turnId))];
             return JSON.stringify(previous) === JSON.stringify(withErrors) ? previous : withErrors;
           });
           if (prefix.length === 0) setNextBefore(detail.page.next_before);
@@ -410,8 +405,9 @@ export function AgentPage() {
         setMessages(messagesFromSession(detail.messages, detail.page.start_index));
         setNextBefore(detail.page.next_before);
         if (detail.has_active_turn) {
+          setRemoteBusy(true);
           setStreaming(true);
-          setResumeStreamSessionId(detail.session_id);
+          setResumeStream({ sid: detail.session_id, turnId: detail.active_turn_id ?? undefined });
         }
       } catch (err) {
         if (cancelled) return;
@@ -454,269 +450,197 @@ export function AgentPage() {
     }
   }, []);
 
-  const setupSSE = useCallback(
-    (sid: string) => {
-      if (sseSessionRef.current === sid) return;
-      disconnect();
-      sseSessionRef.current = sid;
+  const clearLiveTurn = useCallback(() => {
+    activityRef.current = null;
+    stopRequestRef.current = null;
+    setStopStatus(null);
+    pendingSectionsRef.current = [];
+    streamingIdRef.current = null;
+    streamingContentRef.current = "";
+    setActivity(null);
+    setPendingSections([]);
+    setStreamingMessage(null);
+  }, []);
 
-      connect(agentStreamUrl(sid), {
-        status: (d) => {
-          sseEventReceivedRef.current = true;
-          setToolTrace((prev) => appendActivity(prev, "status", d));
-          scrollToBottom();
-        },
-        tool_start: (d) => {
-          sseEventReceivedRef.current = true;
-          setToolTrace((prev) => appendActivity(prev, "tool_start", d));
-          scrollToBottom();
-        },
-        tool_end: (d) => {
-          setToolTrace((prev) => completeActivity(prev, "tool_end", d));
-        },
-        skill_loaded: (d) => {
-          setToolTrace((prev) => appendActivity(prev, "skill_loaded", d));
-        },
-        turn_started: (d) => {
-          sseEventReceivedRef.current = true;
-          if (typeof d.turn_id === "string") {
-            turnIdRef.current = d.turn_id;
-          }
-        },
-        delta: (d) => {
-          sseEventReceivedRef.current = true;
-          const chunk = typeof d.text === "string" ? d.text : "";
-          if (!chunk) return;
-          streamingContentRef.current += chunk;
-          // A blank or whitespace-only delta is not the reply. Painting it
-          // opens an empty assistant bubble and collapses the tool trace.
-          if (!hasVisibleAnswerText(streamingContentRef.current)) return;
-          if (!streamingIdRef.current) {
-            streamingIdRef.current = nextId();
-            markAssistantDelivered(turnOutcomeRef.current);
-            setStreamingMessage({
-              id: streamingIdRef.current,
-              role: "assistant",
-              content: streamingContentRef.current,
-              timestamp: Date.now(),
-              streaming: true,
-            });
-          } else {
-            const content = streamingContentRef.current;
-            const id = streamingIdRef.current;
-            setStreamingMessage((prev) =>
-              prev
-                ? { ...prev, content }
-                : {
-                    id,
-                    role: "assistant",
-                    content,
-                    timestamp: Date.now(),
-                    streaming: true,
-                  },
-            );
-          }
-          scrollToBottom();
-        },
-        specialist_started: (d) => {
-          setToolTrace((prev) => appendActivity(prev, "specialist_started", d));
-          scrollToBottom();
-        },
-        specialist_done: (d) => {
-          setToolTrace((prev) => completeActivity(prev, "specialist_done", d));
-        },
-        section: (d) => {
-          const section = parseSectionFromEvent(d);
-          if (section && filterVisibleSections([section]).length > 0) {
-            setPendingSections((prev) => [...prev, section]);
-          }
-          scrollToBottom();
-        },
-        done: (d) => {
-          sseEventReceivedRef.current = true;
-          markTurnSucceeded(turnOutcomeRef.current);
-          const { ok, summary, sections } = parseDonePayload(d);
-          const visibleSections = sections ? filterVisibleSections(sections) : undefined;
-          setPendingSections((pending) => {
-            const visiblePending = filterVisibleSections(pending);
-            const mergedSections =
-              visibleSections && visibleSections.length > 0
-                ? visibleSections
-                : visiblePending.length > 0
-                  ? visiblePending
-                  : undefined;
-
-            if (hasAssistantPayload(summary, mergedSections)) {
-              if (!turnOutcomeRef.current.assistantDelivered) {
-                markAssistantDelivered(turnOutcomeRef.current);
-                appendAssistantMessage(setMessages, summary, mergedSections);
-              } else if (streamingIdRef.current) {
-                const draftId = streamingIdRef.current;
-                const draftContent = streamingContentRef.current;
-                setMessages((prev) => [
-                  ...stripErrorsAfterLastUser(prev.filter((m) => m.id !== draftId)),
-                  {
-                    id: draftId,
-                    role: "assistant",
-                    content: summary || draftContent,
-                    sections:
-                      mergedSections && mergedSections.length > 0
-                        ? mergedSections
-                        : undefined,
-                    timestamp: Date.now(),
-                    streaming: false,
-                  },
-                ]);
-                streamingIdRef.current = null;
-                streamingContentRef.current = "";
-                setStreamingMessage(null);
-              } else {
-                setMessages((prev) => stripErrorsAfterLastUser(prev));
-              }
-            } else if (
-              shouldShowGlobalFailure(turnOutcomeRef.current, "done", {
-                ok,
-                summary,
-                sections: mergedSections,
-              })
-            ) {
-              appendTurnError(setMessages, "Agent 执行失败");
-            }
-
-            return [];
-          });
-          setToolTrace((prev) => {
-            const next = markStatusDone(prev);
-            if (turnOutcomeRef.current.succeeded && hasToolErrors(next)) {
-              toast.warning("部分工具失败，回复基于可用数据生成");
-            }
-            return next;
-          });
-          setStreaming(false);
-          turnEndedRef.current = true;
-          scrollToBottom();
-        },
-        interrupted: (d) => {
-          markTurnSucceeded(turnOutcomeRef.current);
-          const { summary, sections } = parseDonePayload(d);
-          const visibleSections = sections ? filterVisibleSections(sections) : undefined;
-          setPendingSections((pending) => {
-            const visiblePending = filterVisibleSections(pending);
-            const mergedSections =
-              visibleSections && visibleSections.length > 0
-                ? visibleSections
-                : visiblePending.length > 0
-                  ? visiblePending
-                  : undefined;
-
-            if (hasAssistantPayload(summary, mergedSections)) {
-              if (!turnOutcomeRef.current.assistantDelivered) {
-                markAssistantDelivered(turnOutcomeRef.current);
-                appendAssistantMessage(setMessages, summary, mergedSections);
-              } else if (streamingIdRef.current) {
-                const draftId = streamingIdRef.current;
-                const draftContent = streamingContentRef.current;
-                setMessages((prev) => [
-                  ...stripErrorsAfterLastUser(prev.filter((m) => m.id !== draftId)),
-                  {
-                    id: draftId,
-                    role: "assistant",
-                    content: summary || draftContent,
-                    sections:
-                      mergedSections && mergedSections.length > 0
-                        ? mergedSections
-                        : undefined,
-                    timestamp: Date.now(),
-                    streaming: false,
-                  },
-                ]);
-                streamingIdRef.current = null;
-                streamingContentRef.current = "";
-                setStreamingMessage(null);
-              }
-            }
-
-            return [];
-          });
-          setToolTrace((prev) => markStatusDone(prev));
-          setStreaming(false);
-          turnEndedRef.current = true;
-          toast.message("已停止");
-          scrollToBottom();
-        },
-        error: (d) => {
-          if (
-            !shouldShowGlobalFailure(turnOutcomeRef.current, "sse_error", {
-              ok: d.ok === false ? false : undefined,
-              summary: typeof d.summary === "string" ? d.summary : undefined,
-              sections: Array.isArray(d.sections) ? d.sections : undefined,
-            })
-          ) {
-            setStreaming(false);
-            turnEndedRef.current = true;
-            return;
-          }
-          const msg = String(d.message ?? d.detail ?? "Agent 执行失败");
-          appendTurnError(setMessages, msg);
-          setStreaming(false);
-          turnEndedRef.current = true;
-          setToolTrace([]);
-        },
+  const settleTurn = useCallback((
+    data: Record<string, unknown>,
+    interrupted = false,
+    receipt?: TurnActivity | null,
+  ) => {
+    if (turnEndedRef.current) return;
+    turnEndedRef.current = true;
+    const { ok, summary, sections } = parseDonePayload(data);
+    const turnId = typeof data.turn_id === "string" ? data.turn_id : turnIdRef.current ?? undefined;
+    const latest = receipt ?? activityRef.current;
+    const completedActivity = latest && latest.outcome !== "running" ? latest : undefined;
+    const content = summary || streamingContentRef.current;
+    const visible = filterVisibleSections(sections ?? pendingSectionsRef.current);
+    if (hasAssistantPayload(content, visible)) {
+      markAssistantDelivered(turnOutcomeRef.current);
+      if (ok) markTurnSucceeded(turnOutcomeRef.current);
+      const message: ChatMessageType = {
+        id: streamingIdRef.current ?? nextId(),
+        turnId,
+        role: "assistant",
+        content,
+        sections: visible.length ? visible : undefined,
+        activity: completedActivity,
+        timestamp: Date.now(),
+      };
+      setMessages(previous => {
+        const messages = stripErrorsAfterLastUser(previous);
+        return turnId && messages.some(saved => saved.turnId === turnId) ? messages : [...messages, message];
       });
-    },
-    [connect, disconnect, scrollToBottom],
-  );
+    } else if (shouldShowGlobalFailure(turnOutcomeRef.current, "done", { ok, summary, sections })) {
+      appendTurnError(setMessages, "Agent 执行失败", completedActivity);
+    }
+    if (interrupted) {
+      markTurnSucceeded(turnOutcomeRef.current);
+      toast.message("已停止");
+    }
+    sseUrlRef.current = null;
+    clearLiveTurn();
+    setStreaming(false);
+    setRemoteBusy(false);
+    setResumeStream(null);
+    scrollToBottom();
+  }, [clearLiveTurn, scrollToBottom]);
+
+  const setupSSE = useCallback((sid: string, identity: { streamKey?: string; turnId?: string }) => {
+    const url = agentStreamUrl(sid, identity);
+    if (url === sseUrlRef.current) return;
+    sseUrlRef.current = url;
+
+    connect(url, {
+      turn_started: (data) => {
+        if (typeof data.turn_id === "string") turnIdRef.current = data.turn_id;
+      },
+      activity: (data) => {
+        if (typeof data.turn_id !== "string" || typeof data.revision !== "number" || !Array.isArray(data.entries)) return;
+        const snapshot = data as unknown as TurnActivity;
+        const previous = activityRef.current;
+        if (previous?.turn_id === snapshot.turn_id && previous.revision >= snapshot.revision) return;
+        turnIdRef.current = snapshot.turn_id;
+        activityRef.current = snapshot;
+        setActivity(snapshot);
+        scrollToBottom();
+      },
+      delta: (d) => {
+        const chunk = typeof d.text === "string" ? d.text : "";
+        if (!chunk) return;
+        streamingContentRef.current += chunk;
+        if (!hasVisibleAnswerText(streamingContentRef.current)) return;
+        if (!streamingIdRef.current) streamingIdRef.current = nextId();
+        markAssistantDelivered(turnOutcomeRef.current);
+        setStreamingMessage({
+          id: streamingIdRef.current,
+          role: "assistant",
+          content: streamingContentRef.current,
+          timestamp: Date.now(),
+          streaming: true,
+        });
+        scrollToBottom();
+      },
+      section: (d) => {
+        const section = parseSectionFromEvent(d);
+        if (section && filterVisibleSections([section]).length > 0) {
+          pendingSectionsRef.current = [...pendingSectionsRef.current, section];
+          setPendingSections(pendingSectionsRef.current);
+        }
+        scrollToBottom();
+      },
+      done: (data) => settleTurn(data),
+      interrupted: (data) => settleTurn(data, true),
+      error: (data) => {
+        if (shouldShowGlobalFailure(turnOutcomeRef.current, "sse_error", data)) {
+          appendTurnError(setMessages, String(data.message ?? data.detail ?? "Agent 执行失败"),
+            activityRef.current ?? undefined);
+        }
+        turnEndedRef.current = true;
+        sseUrlRef.current = null;
+        clearLiveTurn();
+        setStreaming(false);
+        setRemoteBusy(false);
+        setResumeStream(null);
+      },
+    });
+  }, [clearLiveTurn, connect, scrollToBottom, settleTurn]);
 
   useEffect(() => {
-    if (!resumeStreamSessionId) return;
-    const sid = resumeStreamSessionId;
-    sseEventReceivedRef.current = false;
-    setupSSE(sid);
-    setResumeStreamSessionId(null);
-
-    if (resumeWatchdogRef.current) clearTimeout(resumeWatchdogRef.current);
-    resumeWatchdogRef.current = setTimeout(async () => {
-      resumeWatchdogRef.current = null;
-      if (sseEventReceivedRef.current) return;
+    if (!resumeStream) return;
+    const { sid, turnId } = resumeStream;
+    turnIdRef.current = turnId ?? null;
+    streamKeyRef.current = null;
+    setupSSE(sid, { turnId });
+    const controller = new AbortController();
+    const checkHistory = async () => {
       try {
         const detail = await fetchAgentSessionMessagePage(sid, {
           limit: MESSAGE_PAGE_SIZE,
+          signal: controller.signal,
         });
-        if (!detail.has_active_turn) {
-          initialScrollPendingRef.current = true;
-          setMessages(messagesFromSession(detail.messages, detail.page.start_index));
-          setNextBefore(detail.page.next_before);
+        if (controller.signal.aborted) return;
+        const stillFollowing = detail.has_active_turn && (!turnId || detail.active_turn_id === turnId);
+        if (!stillFollowing) {
+          setMessages(previous => {
+            const earlier = previous.filter(message => {
+              const index = /^history-(\d+)$/.exec(message.id);
+              return index !== null && Number(index[1]) < detail.page.start_index;
+            });
+            return [...earlier, ...messagesFromSession(detail.messages, detail.page.start_index)];
+          });
+          if (detail.has_active_turn && detail.active_turn_id) {
+            clearLiveTurn();
+            turnEndedRef.current = false;
+            resetTurnOutcomeRefs(turnOutcomeRef.current);
+            setResumeStream({ sid, turnId: detail.active_turn_id });
+            return;
+          }
+          sseUrlRef.current = null;
+          disconnect();
           setStreaming(false);
-          setToolTrace([]);
+          setRemoteBusy(false);
+          clearLiveTurn();
+          setResumeStream(null);
+          return;
         }
-      } catch {
-        setStreaming(false);
-      }
-    }, 8000);
+      } catch { /* The stream can still recover independently of this read. */ }
+      if (!controller.signal.aborted) resumeWatchdogRef.current = setTimeout(() => void checkHistory(), 8000);
+    };
+    resumeWatchdogRef.current = setTimeout(() => void checkHistory(), 8000);
 
     return () => {
+      controller.abort();
       if (resumeWatchdogRef.current) {
         clearTimeout(resumeWatchdogRef.current);
         resumeWatchdogRef.current = null;
       }
     };
-  }, [resumeStreamSessionId, setupSSE]);
+  }, [clearLiveTurn, disconnect, resumeStream, setupSSE]);
 
   const handleStop = useCallback(async () => {
-    if (!streaming) return;
-    const sid = sessionId;
-    if (!sid) return;
-    stopRequestedRef.current = true;
+    if (!streaming || !sessionId || stopRequestRef.current) return;
+    const turnId = turnIdRef.current;
+    const streamKey = streamKeyRef.current;
+    if (!turnId && !streamKey) return;
+    const request = Symbol();
+    stopRequestRef.current = request;
+    setStopStatus("requesting");
     try {
       await postAgentControl({
-        session_id: sid,
+        session_id: sessionId,
         action: "interrupt",
-        turn_id: turnIdRef.current ?? undefined,
+        turn_id: turnId ?? undefined,
+        stream_key: streamKey ?? undefined,
       });
+      if (stopRequestRef.current === request) setStopStatus("stopping");
     } catch {
-      // Turn may have already finished.
+      if (stopRequestRef.current === request) {
+        stopRequestRef.current = null;
+        setStopStatus(null);
+        toast.warning("暂未确认停止，仍在接收本轮状态");
+      }
     }
-    abortTurnRef.current?.abort();
   }, [sessionId, streaming]);
 
   const handleSubmit = async (e: FormEvent) => {
@@ -751,15 +675,10 @@ export function AgentPage() {
       { id: nextId(), role: "user", content: text, timestamp: Date.now() },
     ]);
     setStreaming(true);
-    setToolTrace([]);
-    setPendingSections([]);
+    clearLiveTurn();
     resetTurnOutcomeRefs(turnOutcomeRef.current);
     turnEndedRef.current = false;
-    stopRequestedRef.current = false;
     turnIdRef.current = null;
-    streamingIdRef.current = null;
-    streamingContentRef.current = "";
-    setStreamingMessage(null);
     const abortController = new AbortController();
     abortTurnRef.current = abortController;
     scrollToBottom(true);
@@ -768,23 +687,26 @@ export function AgentPage() {
       let sid = sessionId;
       if (!sid) {
         const created = await createAgentSession();
-        if (abortController.signal.aborted) return;
+        if (abortController.signal.aborted || abortTurnRef.current !== abortController) return;
         sid = created.session_id;
         setSessionId(sid);
         setStoredSessionId(sid);
       }
-      setupSSE(sid);
+      const streamKey = nextId();
+      streamKeyRef.current = streamKey;
+      setupSSE(sid, { streamKey });
 
       const response = await postAgentTurn(
         {
           message: text,
           session_id: sid,
           attachments: turnAttachments,
+          stream_key: streamKey,
         },
         { signal: abortController.signal },
       );
 
-      if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted || abortTurnRef.current !== abortController) return;
 
       setSessionId(response.session_id);
       setStoredSessionId(response.session_id);
@@ -793,43 +715,18 @@ export function AgentPage() {
       }
       void refreshSessions();
 
-      const visibleSections = filterVisibleSections(response.sections);
-      if (hasAssistantPayload(response.summary, visibleSections)) {
-        markTurnSucceeded(turnOutcomeRef.current);
-        if (!turnOutcomeRef.current.assistantDelivered) {
-          markAssistantDelivered(turnOutcomeRef.current);
-          applyTurnResponse(response, setMessages);
-        } else {
-          setMessages((prev) => stripErrorsAfterLastUser(prev));
-        }
-        setToolTrace((prev) => {
-          const next = markStatusDone(prev);
-          if (hasToolErrors(next)) {
-            toast.warning("部分工具失败，回复基于可用数据生成");
-          }
-          return next;
-        });
-      } else if (response.interrupted) {
-        markTurnSucceeded(turnOutcomeRef.current);
-        toast.message("已停止");
-      }
-      setStreaming(false);
+      settleTurn({ ...response, ok: true }, response.interrupted, response.activity);
+      disconnect();
     } catch (err) {
-      if (abortController.signal.aborted && !stopRequestedRef.current) return;
-      if (stopRequestedRef.current) {
-        setStreaming(false);
-        setToolTrace((prev) => markStatusDone(prev));
-        return;
-      }
-      if (!shouldShowGlobalFailure(turnOutcomeRef.current, "http")) {
-        setStreaming(false);
-        setMessages((prev) => stripErrorsAfterLastUser(prev));
-        return;
-      }
+      if (abortController.signal.aborted || abortTurnRef.current !== abortController) return;
+      if (!shouldShowGlobalFailure(turnOutcomeRef.current, "http")) return;
       setInput(current => current.trim() ? current : originalInput);
       setAttachments(current => current.length ? current : attachments);
       setStreaming(false);
-      setToolTrace([]);
+      sseUrlRef.current = null;
+      disconnect();
+      const failedActivity = activityRef.current?.outcome === "failed" ? activityRef.current : undefined;
+      clearLiveTurn();
       const msg =
         err instanceof ApiError
           ? err.status === 503
@@ -843,7 +740,7 @@ export function AgentPage() {
             ? err.message
             : "发送失败";
       toast.error(msg);
-      appendTurnError(setMessages, msg);
+      if (!turnEndedRef.current) appendTurnError(setMessages, msg, failedActivity);
     }
   };
 
@@ -862,15 +759,17 @@ export function AgentPage() {
 
   const resetChatState = useCallback(() => {
     disconnect();
-    sseSessionRef.current = null;
+    cancelFollowFrame();
+    sseUrlRef.current = null;
+    streamKeyRef.current = null;
+    setResumeStream(null);
     setMessages([]);
     setInput("");
     setAttachments([]);
     attachmentGenerationRef.current++;
     attachmentReadRef.current = false;
     setReadingAttachments(false);
-    setToolTrace([]);
-    setPendingSections([]);
+    clearLiveTurn();
     setStreaming(false);
     setRemoteBusy(false);
     setNextBefore(null);
@@ -882,11 +781,11 @@ export function AgentPage() {
     initialScrollPendingRef.current = false;
     prependAnchorRef.current = null;
     isNearBottomRef.current = true;
-    streamingIdRef.current = null;
-    streamingContentRef.current = "";
-    setStreamingMessage(null);
+    previousScrollTopRef.current = 0;
+    resetTurnOutcomeRefs(turnOutcomeRef.current);
+    turnIdRef.current = null;
     setLoadingHistory(false);
-  }, [disconnect]);
+  }, [cancelFollowFrame, clearLiveTurn, disconnect]);
 
   const handleNewChat = () => {
     abortTurnRef.current?.abort();
@@ -912,12 +811,20 @@ export function AgentPage() {
         limit: MESSAGE_PAGE_SIZE,
         signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       initialScrollPendingRef.current = true;
       setSessionId(detail.session_id);
       setStoredSessionId(detail.session_id);
       setMessages(messagesFromSession(detail.messages, detail.page.start_index));
       setNextBefore(detail.page.next_before);
+      if (detail.has_active_turn) {
+        setRemoteBusy(true);
+        turnEndedRef.current = false;
+        setStreaming(true);
+        setResumeStream({ sid: detail.session_id, turnId: detail.active_turn_id ?? undefined });
+      }
     } catch (err) {
+      if (controller.signal.aborted) return;
       if (isSessionNotFoundError(err)) {
         clearMissingStoredSession();
         void refreshSessions();
@@ -930,8 +837,8 @@ export function AgentPage() {
     } finally {
       if (historyPageAbortRef.current === controller) {
         historyPageAbortRef.current = null;
+        setLoadingHistory(false);
       }
-      setLoadingHistory(false);
     }
   };
 
@@ -959,28 +866,35 @@ export function AgentPage() {
       setMessages((current) => prependUniqueMessages(current, older));
       setNextBefore(detail.page.next_before);
     } catch (err) {
-      if (!(err instanceof DOMException && err.name === "AbortError")) {
+      if (!controller.signal.aborted) {
         toast.error(err instanceof ApiError ? err.message : "加载更早消息失败");
       }
     } finally {
       if (historyPageAbortRef.current === controller) {
         historyPageAbortRef.current = null;
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
       }
-      loadingOlderRef.current = false;
-      setLoadingOlder(false);
     }
   }, [nextBefore, sessionId]);
 
   const handleMessageScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
       const element = event.currentTarget;
+      const movedUp = element.scrollTop < previousScrollTopRef.current - 1;
+      previousScrollTopRef.current = element.scrollTop;
       const nearBottom = isNearMessageListBottom(
         element.scrollHeight,
         element.scrollTop,
         element.clientHeight,
       );
-      isNearBottomRef.current = nearBottom;
-      if (nearBottom) setShowNewMessages(false);
+      if (nearBottom) {
+        isNearBottomRef.current = true;
+        setShowNewMessages(false);
+      } else if (movedUp) {
+        // A resize can increase the distance to the bottom without a reader scroll.
+        isNearBottomRef.current = false;
+      }
       if (element.scrollTop <= 120) {
         void loadOlderMessages();
       }
@@ -1040,10 +954,15 @@ export function AgentPage() {
       <div
         ref={listRef}
         data-testid="agent-message-list"
+        aria-label="对话消息"
+        tabIndex={0}
         onScroll={handleMessageScroll}
-        className="agent-message-scroll min-h-0 flex-1 overflow-y-auto"
+        onWheel={event => {
+          if (event.deltaY < 0 && event.currentTarget.scrollTop > 0) isNearBottomRef.current = false;
+        }}
+        className="agent-message-scroll min-h-0 flex-1 overflow-y-auto focus-visible:outline focus-visible:-outline-offset-2 focus-visible:outline-ring"
       >
-        <div className="mx-auto flex max-w-3xl flex-col gap-4">
+        <div ref={messageContentRef} className="mx-auto flex max-w-3xl flex-col gap-4">
           <div className="flex justify-end md:hidden">
             <SessionSidebarToggle
               onClick={() => setSidebarOpen(true)}
@@ -1081,13 +1000,14 @@ export function AgentPage() {
                 if (!message) return null;
                 return (
                   <div
-                    key={message.id}
+                    key={messageKey(message)}
                     ref={messageVirtualizer.measureElement}
                     data-index={virtualMessage.index}
                     data-message-index={virtualMessage.index}
                     className="absolute left-0 top-0 w-full pb-4"
                     style={{ transform: `translateY(${virtualMessage.start}px)` }}
                   >
+                    {message.activity ? <ActivityTimeline activity={message.activity} /> : null}
                     <ChatMessage message={message} />
                   </div>
                 );
@@ -1095,37 +1015,21 @@ export function AgentPage() {
             </div>
           ) : null}
 
-          {streamingMessage &&
-          !messages.some((m) => m.id === streamingMessage.id) ? (
-            <ChatMessage message={streamingMessage} />
-          ) : null}
-
-          {streaming ? (
+          {streaming && !activeReplySaved ? (
             <div className="space-y-3">
-              {activityDisplayMode === "expanded" ? (
-                <ActivityTimeline entries={toolTrace} />
-              ) : null}
+              <ActivityTimeline activity={activity} running answering={streamingMessage !== null} />
+              {streamingMessage ? <ChatMessage message={streamingMessage} /> : null}
               {filterVisibleSections(pendingSections).map((section, i) => (
                 <div key={`pending-${i}`} className="opacity-80">
-                  <ChatMessage
-                    message={{
-                      id: `section-${i}`,
-                      role: "assistant",
-                      content: "",
-                      sections: [section],
-                      timestamp: Date.now(),
-                    }}
-                  />
+                  <ChatMessage message={{
+                    id: `section-${i}`,
+                    role: "assistant",
+                    content: "",
+                    sections: [section],
+                    timestamp: Date.now(),
+                  }} />
                 </div>
               ))}
-            </div>
-          ) : null}
-
-          {activityDisplayMode === "collapsed" ? (
-            <div className="flex justify-start">
-              <div className="w-fit max-w-[85%]">
-                <ToolTrace entries={toolTrace} />
-              </div>
             </div>
           ) : null}
 
@@ -1136,9 +1040,12 @@ export function AgentPage() {
                 size="sm"
                 variant="secondary"
                 className="rounded-full shadow-md"
-                onClick={() => scrollToBottom(true)}
+                onClick={() => {
+                  listRef.current?.focus({ preventScroll: true });
+                  scrollToBottom(true);
+                }}
               >
-                <ChevronDown className="mr-1 h-4 w-4" /> 查看新消息
+                <ChevronDown aria-hidden="true" className="mr-1 h-4 w-4" /> {streaming ? "查看最新进展" : "查看新消息"}
               </Button>
             </div>
           ) : null}
@@ -1215,6 +1122,7 @@ export function AgentPage() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
+                submitOnEnter={!remoteBusy}
                 onPaste={(e) => {
                   const items = e.clipboardData?.items;
                   if (!items) return;
@@ -1225,8 +1133,10 @@ export function AgentPage() {
                   }
                 }}
                 aria-label="消息"
-                placeholder={remoteBusy ? "电脑正在回复另一端发起的消息，你可以先写好下一条…" : "输入问题，可粘贴链接或添加附件…"}
-                disabled={streaming}
+                name="message"
+                autoComplete="off"
+                placeholder={remoteBusy ? "本轮仍在进行，可以先写下一条…" : "输入问题，可粘贴链接或添加附件…"}
+                disabled={streaming && !remoteBusy}
                 className={cn(
                   "max-h-40 min-h-[2.5rem] flex-1 resize-none bg-transparent px-1 py-2 text-sm",
                   "placeholder:text-muted-foreground focus-visible:outline-none",
@@ -1237,20 +1147,28 @@ export function AgentPage() {
               <Button
                 type={streaming ? "button" : "submit"}
                 size="icon"
-                className="composer-submit shrink-0"
+                className="composer-submit shrink-0 aria-disabled:cursor-wait"
                 disabled={!streaming && (!input.trim() || remoteBusy || readingAttachments)}
-                title={streaming ? "停止" : readingAttachments ? "正在读取附件" : remoteBusy ? "等待本轮回复完成" : "发送"}
+                aria-disabled={stopStatus !== null || undefined}
+                aria-label={submitLabel}
+                title={submitLabel}
                 onClick={streaming ? () => void handleStop() : undefined}
               >
-                {streaming ? (
-                  <Square className="h-4 w-4 fill-current" />
+                {stopStatus ? (
+                  <Loader2 aria-hidden="true" className="h-4 w-4 motion-safe:animate-spin" />
+                ) : streaming ? (
+                  <Square aria-hidden="true" className="h-4 w-4 fill-current" />
                 ) : (
                   <Send className="h-4 w-4" />
                 )}
               </Button>
             </div>
           </div>
-          <p className="composer-hint">{attachments.length > 0 && !input.trim() ? "请填写你希望如何分析附件" : composerShortcut} · / 选择技能</p>
+          <div className="composer-hint">
+            <span role="status">{composerStatus}</span>
+            {!composerStatus ? (remoteBusy ? "本轮结束后可发送草稿" : attachments.length > 0 && !input.trim()
+              ? "请填写你希望如何分析附件" : `${composerShortcut} · / 选择技能`) : null}
+          </div>
         </div>
       </form>
       </div>

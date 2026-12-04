@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/) and records user-visible changes here.
 
+## [0.5.24] - 2026-12-04
+
+- Show live tool progress in Web Agent conversations and keep the final status
+  alongside the saved reply. Refreshing or reconnecting restores the active turn.
+- Preserve drafts and reading position during updates. Keep tool-round text in
+  model context and show the same final answer in the live view and history.
+- Label unavailable data and unconfirmed tool results separately. Stopping a
+  turn retains completed tool results and prevents late results from updating it.
+- Fix false workflow-schema errors in installed packages.
+
 ## [0.5.23] - 2026-12-04
 
 - Remove the overall Agent task timeout so long-running work can finish. Model

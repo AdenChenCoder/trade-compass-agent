@@ -6,8 +6,9 @@ export function isImeEvent(event: KeyboardEvent) {
   return event.nativeEvent.isComposing || event.keyCode === 229;
 }
 
-export function ComposerTextarea({ ref, onKeyDown, value, style, ...props }: Omit<ComponentProps<"textarea">, "ref"> & {
+export function ComposerTextarea({ ref, onKeyDown, value, style, submitOnEnter = true, ...props }: Omit<ComponentProps<"textarea">, "ref"> & {
   ref?: RefObject<HTMLTextAreaElement | null>;
+  submitOnEnter?: boolean;
   onKeyDown?: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
 }) {
   const fallbackRef = useRef<HTMLTextAreaElement>(null);
@@ -37,7 +38,7 @@ export function ComposerTextarea({ ref, onKeyDown, value, style, ...props }: Omi
     onKeyDown={event => {
       if (isImeEvent(event) || (event.key === "Enter" && event.shiftKey)) return;
       onKeyDown?.(event);
-      if (!event.defaultPrevented && event.key === "Enter" && !event.shiftKey) {
+      if (submitOnEnter && !event.defaultPrevented && event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
         event.currentTarget.form?.requestSubmit();
       }
