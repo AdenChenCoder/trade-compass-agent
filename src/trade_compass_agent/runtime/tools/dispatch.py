@@ -10,7 +10,6 @@ from uuid import uuid4
 from trade_compass_agent.config import AppConfig
 from trade_compass_agent.llm.providers import LLMExecutionCancelled, check_execution_active, is_local_model_provider
 from trade_compass_agent.runtime.exceptions import TurnInterruptedError
-from trade_compass_agent.runtime.activity_events import specialist_result_preview
 from trade_compass_agent.runtime.types import TurnEvent
 from trade_compass_agent.runtime.tool_receipts import capture_receipts
 from trade_compass_agent.runtime.market_stack import MarketStack
@@ -111,7 +110,7 @@ def _run_sequential(
                     event="specialist_done",
                     data={
                         **activity,
-                        "preview": specialist_result_preview(output),
+                        "preview": output[:500],
                         "status": status,
                     },
                 )
@@ -166,7 +165,7 @@ def _run_parallel(
                 event="specialist_done",
                 data={
                     **activity,
-                    "preview": specialist_result_preview(output),
+                    "preview": output[:500],
                     "status": status,
                 },
             )

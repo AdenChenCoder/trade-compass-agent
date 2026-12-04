@@ -75,7 +75,7 @@ class TurnActivity:
                 self.phase = None
             elif key in self.entries:
                 entry = self.entries[key]
-                status = data.get("status")
+                status = data.get("activity_status", data.get("status"))
                 entry["status"] = status if status in {"ok", "error", "partial", "stopped", "unknown"} else "unknown"
                 duration = data.get("duration_ms")
                 if isinstance(duration, int) and duration >= 0:

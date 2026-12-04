@@ -93,59 +93,40 @@ def summarize_tool_label(name: str, args: dict[str, Any]) -> str:
     return f"{name}()"
 
 
-def tool_result_status(result: str, *, name: str = "") -> str:
+def _result_fields(result: str) -> dict[str, Any]:
     try:
-        payload = json.loads(result)
+        parsed = json.loads(result)
     except json.JSONDecodeError:
-        return "ok"
-    if isinstance(payload, dict):
-        if payload.get("execution_unconfirmed"):
-            return "unknown"
-        if payload.get("error") == "cancelled" and payload.get("execution_started") is False:
-            return "stopped"
-        if payload.get("error"):
-            return "error"
-        if payload.get("incomplete_reason") or payload.get("status") in ("partial", "degraded"):
-            return "partial"
-        if name in {"batch_get_bars", "batch_search_news"} and payload.get("errors"):
-            return "partial" if payload.get("results") else "error"
-        if name == "batch_get_fundamentals" and isinstance(payload.get("results"), dict):
-            available = [row.get("has_real_fundamentals") for row in payload["results"].values()
-                         if isinstance(row, dict)]
-            if False in available:
-                return "partial" if True in available else "error"
-        if name == "batch_paper_trades":
-            total, executed = payload.get("total"), payload.get("executed")
-            if type(total) is int and type(executed) is int and 0 <= executed < total:
-                return "partial" if executed else "error"
-    return "ok"
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
-def specialist_result_preview(result: str) -> str:
-    """Show research text and its limitations, not the structured wire envelope."""
-    try:
-        payload = json.loads(result)
-    except (ValueError, TypeError):
-        return result[:500]
-    if isinstance(payload, dict):
-        reason = str(payload.get("incomplete_reason") or payload.get("error") or "")
-        report = payload.get("report_markdown")
-        if isinstance(report, str):
-            return "\n\n".join(value for value in (reason, report) if value)[:500]
-        if reason:
-            return reason[:500]
-    return result[:500]
+def tool_result_status(result: str | dict[str, Any]) -> str:
+    fields = _result_fields(result) if isinstance(result, str) else result
+    return "error" if fields.get("error") else "ok"
 
 
-def _dispatch_preview(result: str) -> str:
-    try:
-        payload = json.loads(result)
-        parts = [str(payload.get("incomplete_reason") or payload.get("error") or "")]
-        for item in payload.get("results", []):
-            parts.append(specialist_result_preview(item.get("output") or item.get("error") or ""))
-        return "\n\n".join(part for part in parts if part)[:500]
-    except (ValueError, TypeError, AttributeError):
-        return result[:500]
+def _activity_result_status(name: str, fields: dict[str, Any], status: str) -> str:
+    if fields.get("execution_unconfirmed") is True:
+        return "unknown"
+    if fields.get("error") == "cancelled" and fields.get("execution_started") is False:
+        return "stopped"
+    if status == "error":
+        return status
+    if fields.get("incomplete_reason") or fields.get("status") in ("partial", "degraded"):
+        return "partial"
+    if name in {"batch_get_bars", "batch_search_news"} and fields.get("errors"):
+        return "partial" if fields.get("results") else "error"
+    if name == "batch_get_fundamentals" and isinstance(fields.get("results"), dict):
+        available = [row.get("has_real_fundamentals") for row in fields["results"].values()
+                     if isinstance(row, dict)]
+        if False in available:
+            return "partial" if True in available else "error"
+    if name == "batch_paper_trades":
+        total, executed = fields.get("total"), fields.get("executed")
+        if type(total) is int and type(executed) is int and 0 <= executed < total:
+            return "partial" if executed else "error"
+    return status
 
 
 def build_tool_start_payload(name: str, arguments: str | dict | None) -> dict[str, Any]:
@@ -160,11 +141,18 @@ def build_tool_start_payload(name: str, arguments: str | dict | None) -> dict[st
 
 def build_tool_end_payload(name: str, start_monotonic: float, result: str) -> dict[str, Any]:
     duration_ms = max(0, int((time.monotonic() - start_monotonic) * 1000))
-    return {
+    fields = _result_fields(result)
+    status = tool_result_status(fields)
+    activity_status = _activity_result_status(name, fields, status)
+    payload = {
         "tool": name,
-        "preview": _dispatch_preview(result) if name == "dispatch_specialists" else result[:500],
-        "status": tool_result_status(result, name=name),
+        "preview": result[:500],
+        "status": status,
         "duration_ms": duration_ms,
         "kind": tool_kind(name),
         "label": summarize_tool_label(name, {}),
     }
+    if activity_status != status:
+        # Existing event consumers still use the tool's binary outcome.
+        payload["activity_status"] = activity_status
+    return payload
