@@ -1,0 +1,113 @@
+"""Public activity shown alongside one Agent reply."""
+
+from __future__ import annotations
+
+import re
+
+from trade_compass_agent.runtime.types import TurnEvent
+
+_PHASES = {
+    "model": "正在分析请求",
+    "evidence": "正在根据工具结果继续分析",
+    "summary": "正在整理已有结果",
+    "context": "正在整理对话上下文",
+}
+_TOOL_LABELS = {
+    "get_bars": "查询历史行情",
+    "batch_get_bars": "查询多只股票的历史行情",
+    "get_market_pulse": "查看市场概况",
+    "sina_realtime_quote": "查询实时行情",
+    "get_fundamentals": "查询公司基本面",
+    "batch_get_fundamentals": "查询多只股票的基本面",
+    "get_events": "查阅公司公告与事件",
+    "web_search": "搜索公开资料",
+    "fetch_url": "查阅网页资料",
+    "load_skill": "读取研究指引",
+    "analyze_portfolio": "分析持仓",
+    "dispatch_specialists": "委派研究任务",
+    "place_paper_trade": "处理模拟交易请求",
+    "batch_paper_trades": "处理批量模拟交易请求",
+}
+_IDENTIFIER = re.compile(r"[a-zA-Z0-9_.-]{1,80}")
+
+
+def _tool_label(data: dict) -> str:
+    name = data["tool"]
+    label = _TOOL_LABELS.get(name)
+    if label is None:
+        label = f"调用 {name}" if _IDENTIFIER.fullmatch(name) else "调用工具"
+    arguments = data.get("arguments", {})
+    symbol = arguments.get("symbol") if isinstance(arguments, dict) else None
+    if isinstance(symbol, str) and re.fullmatch(r"(?:(?:sh|sz|bj))?\d{6}(?:\.(?:SH|SZ|BJ))?", symbol):
+        return f"{label} · {symbol}"
+    return label
+
+
+class TurnActivity:
+    def __init__(self, turn_id: str) -> None:
+        self.turn_id = turn_id
+        self.revision = 0
+        self.entries: dict[str, dict] = {}
+        self.phase: str | None = None
+        self._outcome: str | None = None
+        self._data_insufficient = False
+
+    def record(self, event: TurnEvent) -> bool:
+        if self._outcome is not None:
+            return False
+        data = event.data
+        if event.event == "status" and (label := _PHASES.get(data.get("phase"))):
+            self.phase = label
+        elif event.event == "delta" and self.phase:
+            self.phase = None
+        elif event.event in {"tool_start", "tool_end", "specialist_started", "specialist_done"}:
+            activity_id = data.get("activity_id")
+            if not isinstance(activity_id, str) or not activity_id:
+                return False
+            key = f"{'specialist' if event.event.startswith('specialist') else 'tool'}:{activity_id}"
+            if event.event in {"tool_start", "specialist_started"}:
+                if key in self.entries:
+                    return False
+                specialist = data.get("specialist", "")
+                label = (f"研究任务 · {specialist}" if isinstance(specialist, str) and _IDENTIFIER.fullmatch(specialist)
+                         else "研究任务") if event.event == "specialist_started" else _tool_label(data)
+                self.entries[key] = {"id": key, "label": label, "status": "running"}
+                self.phase = None
+            elif key in self.entries:
+                entry = self.entries[key]
+                status = data.get("activity_status", data.get("status"))
+                entry["status"] = status if status in {"ok", "error", "partial", "stopped", "unknown"} else "unknown"
+                duration = data.get("duration_ms")
+                if isinstance(duration, int) and duration >= 0:
+                    entry["duration_ms"] = duration
+            else:
+                return False
+        else:
+            return False
+        self.revision += 1
+        return True
+
+    def finish(self, outcome: str, data_insufficient: bool = False) -> dict | None:
+        if self._outcome is None:
+            self._outcome = outcome
+            self._data_insufficient = data_insufficient
+            self.revision += 1
+        return self.snapshot()
+
+    def snapshot(self) -> dict | None:
+        outcome = self._outcome or "running"
+        if outcome != "running" and not self.entries and outcome == "done":
+            return None
+        entries = [dict(entry) for entry in self.entries.values()]
+        if outcome != "running":
+            for entry in entries:
+                if entry["status"] == "running":
+                    entry["status"] = "unknown"
+        return {
+            "turn_id": self.turn_id,
+            "revision": self.revision,
+            "entries": entries,
+            "phase": self.phase if outcome == "running" else None,
+            "outcome": outcome,
+            "data_insufficient": self._data_insufficient,
+        }
