@@ -1,4 +1,4 @@
-import { readSkillMessage } from "../../../../shared/skill-message";
+import { inlineSkillMessage, readSkillMessage } from "../../../../shared/skill-message";
 import { lazy, Suspense, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Wrench } from "lucide-react";
@@ -89,7 +89,8 @@ export function ChatMessage({
   message: ChatMessageType;
 }) {
   const isUser = message.role === "user";
-  const userMessage = isUser ? readSkillMessage(message.content) : null;
+  const inlineSkills = isUser ? inlineSkillMessage(message.content) : null;
+  const userMessage = isUser && !inlineSkills ? readSkillMessage(message.content) : null;
   const isError = message.role === "error";
   const isStreaming = message.streaming === true;
   const visibleText = hasVisibleAnswerText(message.content);
@@ -177,7 +178,9 @@ export function ChatMessage({
         ) : (
           <div className={cn(!isUser && "prose prose-sm max-w-none dark:prose-invert")}>
             {isUser ? (
-              <>
+              inlineSkills ? <p className="m-0 whitespace-pre-wrap">{inlineSkills.map((part, index) =>
+                part.name ? <span key={index} className="rounded bg-current/10 px-1 underline decoration-current/50 underline-offset-2">/skill {part.name}</span> : part.text,
+              )}</p> : <>
                 {userMessage?.skill ? <span className={cn("inline-block rounded-full border border-current px-2 py-0.5 text-xs", userMessage.text && "mb-1.5")}>技能 · {userMessage.skill}</span> : null}
                 {userMessage?.text ? <p className="whitespace-pre-wrap m-0">{userMessage.text}</p> : null}
               </>

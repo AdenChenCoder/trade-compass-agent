@@ -465,6 +465,9 @@ html[data-theme="glacier"] { --status-success: oklch(0.79 0.12 155); --status-wa
 }
 
 .message-skill { display: inline-block; margin-bottom: 6px; border: 1px solid currentColor; border-radius: 999px; padding: 2px 8px; font-size: 12px; }
+.inline-skill-message { margin: 0; white-space: pre-wrap; }
+.inline-skill-message span { background: color-mix(in srgb, currentColor 12%, transparent); border-radius: 4px; padding-inline: 4px; text-decoration: underline; text-underline-offset: 2px; }
+
 .confirm-action button:not(.confirm-action-submit) { background: oklch(var(--card)); color: oklch(var(--foreground)); }
 .app-update-deferred { justify-content: flex-end; padding-block: 0; border-color: transparent; background: transparent; }
 .app-update button:last-child { background: transparent; color: var(--muted-text); font-weight: 500; }
