@@ -1,4 +1,4 @@
-import { readSkillMessage } from "../../shared/skill-message";
+import { inlineSkillMessage, readSkillMessage } from "../../shared/skill-message";
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Markdown } from './Markdown';
@@ -586,5 +586,9 @@ function InstallGuide() {
 
 function UserMessage({ content }: { content: string }) {
   const { skill, text } = readSkillMessage(content);
+  const inlineSkills = inlineSkillMessage(skill ? text : content);
+  if (inlineSkills) return <p className="inline-skill-message">{skill ? <><span>/skill {skill}</span>{" "}</> : null}{inlineSkills.map((part, index) =>
+    part.name ? <span key={index}>/skill {part.name}</span> : part.text,
+  )}</p>;
   return <>{skill ? <span className="message-skill">技能 · {skill}</span> : null}{text ? <Markdown text={text} /> : null}</>;
 }

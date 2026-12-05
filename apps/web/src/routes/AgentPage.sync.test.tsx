@@ -554,3 +554,24 @@ it("sends only a committed Enter and leaves composition and Shift + Enter to the
   expect((await press({})).defaultPrevented).toBe(true);
   expect(sent).toEqual(['分析一下贵州茅台']);
 });
+
+it("sends every inline skill in context and restores the highlighted draft after a failed request", async () => {
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  const existingFetch = fetch;
+  const requests: { message: string }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, options?: RequestInit) => {
+    if (path.endsWith("/turn") && options?.method === "POST") {
+      requests.push(JSON.parse(options.body as string));
+      return new Response("Unavailable", { status: 503 });
+    }
+    return existingFetch(path, options);
+  }));
+  const input = "先用 /skill strategy-research 梳理问题，再用 /skill intraday-tech 核对，最后用 /skill strategy-research 汇总。";
+  await draft(input);
+  expect([...element.querySelectorAll(".skill-composer-highlights mark")].map(item => item.textContent))
+    .toEqual(["/skill strategy-research", "/skill intraday-tech", "/skill strategy-research"]);
+  await submit();
+  expect(requests[0].message).toBe("先用 [请使用 strategy-research 技能] 梳理问题，再用 [请使用 intraday-tech 技能] 核对，最后用 [请使用 strategy-research 技能] 汇总。");
+  expect(element.querySelector("textarea")?.value).toBe(input);
+  expect(element.querySelectorAll(".skill-composer-highlights mark")).toHaveLength(3);
+});

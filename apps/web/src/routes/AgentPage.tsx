@@ -16,7 +16,9 @@ import { toast } from "sonner";
 import { ActivityTimeline } from "@/components/agent/ActivityTimeline";
 import { ChatMessage } from "@/components/agent/ChatMessage";
 import { SessionSidebar, SessionSidebarToggle } from "@/components/agent/SessionSidebar";
-import { SkillSlashMenu, type SkillSlashMenuHandle } from "@/components/agent/SkillSlashMenu";
+import { useSkillSlashMenu } from "@/components/agent/SkillSlashMenu";
+import { ComposerHighlights } from "../../../shared/ComposerHighlights";
+import { sendSkillMessage } from "../../../shared/skill-message";
 import { Button } from "@/components/ui/button";
 import {
   agentStreamUrl,
@@ -167,7 +169,7 @@ export function AgentPage() {
   const [resumeStream, setResumeStream] = useState<{ sid: string; turnId?: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const slashMenuRef = useRef<SkillSlashMenuHandle>(null);
+  const skillPicker = useSkillSlashMenu(input, textareaRef, setInput);
   const listRef = useRef<HTMLDivElement>(null);
   const messageContentRef = useRef<HTMLDivElement>(null);
   const sseUrlRef = useRef<string | null>(null);
@@ -635,17 +637,8 @@ export function AgentPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const originalInput = input.trim();
-    let text = originalInput;
-    if (!text || streaming || remoteBusy || attachmentReadRef.current) return;
-
-    const skillMatch = text.match(/^\/skill\s+([\w-]+)\s*(.*)/s);
-    if (skillMatch) {
-      const [, skillName, rest] = skillMatch;
-      const userMsg = rest.trim();
-      text = userMsg
-        ? `[请使用 ${skillName} 技能] ${userMsg}`
-        : `请加载并使用 ${skillName} 技能`;
-    }
+    if (!originalInput || streaming || remoteBusy || attachmentReadRef.current) return;
+    const text = sendSkillMessage(originalInput);
 
     const urlAttachments = extractUrls(text).map((url) => ({ type: "url" as const, url }));
     const existingUrls = new Set(
@@ -732,19 +725,6 @@ export function AgentPage() {
       if (!turnEndedRef.current) appendTurnError(setMessages, msg, failedActivity);
     }
   };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    slashMenuRef.current?.handleKey(e);
-  };
-
-  const handleSkillSelect = useCallback((skillName: string) => {
-    if (!skillName) {
-      setInput("");
-      return;
-    }
-    setInput(`/skill ${skillName} `);
-    textareaRef.current?.focus();
-  }, []);
 
   const resetChatState = useCallback(() => {
     disconnect();
@@ -1040,11 +1020,7 @@ export function AgentPage() {
               "composer-surface relative",
             )}
           >
-            <SkillSlashMenu
-              ref={slashMenuRef}
-              input={input}
-              onSelect={handleSkillSelect}
-            />
+            {skillPicker.menu}
             {readingAttachments ? <p role="status" className="px-3 pt-2 text-xs text-muted-foreground">正在读取附件…</p> : null}
             {attachments.length > 0 ? (
               <ul className="flex flex-wrap gap-2 border-b px-3 py-2">
@@ -1095,32 +1071,38 @@ export function AgentPage() {
                 <Paperclip className="h-4 w-4" /><span>附件</span>
               </Button>
 
-              <ComposerTextarea
-                ref={textareaRef}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKeyDown}
-                submitOnEnter={!remoteBusy}
-                onPaste={(e) => {
-                  const items = e.clipboardData?.items;
-                  if (!items) return;
-                  const files = Array.from(items).flatMap(item => item.kind === "file" ? [item.getAsFile()].filter((file): file is File => file !== null) : []);
-                  if (files.length) {
-                    e.preventDefault();
-                    void addFileAttachments(files);
-                  }
-                }}
-                aria-label="消息"
-                name="message"
-                autoComplete="off"
-                placeholder={remoteBusy ? "本轮仍在进行，可以先写下一条…" : "输入问题，可粘贴链接或添加附件…"}
-                disabled={streaming && !remoteBusy}
-                className={cn(
-                  "max-h-40 min-h-[2.5rem] flex-1 resize-none bg-transparent px-1 py-2 text-sm",
-                  "placeholder:text-muted-foreground focus-visible:outline-none",
-                  "disabled:cursor-not-allowed disabled:opacity-50",
-                )}
-              />
+              <div className="skill-composer-field">
+                <ComposerHighlights className="skill-composer-highlights" input={textareaRef} text={input} ranges={skillPicker.ranges} />
+                <ComposerTextarea
+                  {...skillPicker.inputProps}
+                  ref={textareaRef}
+                  value={input}
+                  onChange={(event) => {
+                    setInput(event.currentTarget.value);
+                    skillPicker.search(event.currentTarget);
+                  }}
+                  submitOnEnter={!remoteBusy}
+                  onPaste={(e) => {
+                    const items = e.clipboardData?.items;
+                    if (!items) return;
+                    const files = Array.from(items).flatMap(item => item.kind === "file" ? [item.getAsFile()].filter((file): file is File => file !== null) : []);
+                    if (files.length) {
+                      e.preventDefault();
+                      void addFileAttachments(files);
+                    }
+                  }}
+                  aria-label="消息"
+                  name="message"
+                  autoComplete="off"
+                  placeholder={remoteBusy ? "本轮仍在进行，可以先写下一条…" : "输入问题，可粘贴链接或添加附件…"}
+                  disabled={streaming && !remoteBusy}
+                  className={cn(
+                    "max-h-40 min-h-[2.5rem] flex-1 resize-none bg-transparent px-1 py-2 text-sm",
+                    "placeholder:text-muted-foreground focus-visible:outline-none",
+                    "disabled:cursor-not-allowed disabled:opacity-50",
+                  )}
+                />
+              </div>
 
               <Button
                 type={streaming ? "button" : "submit"}
