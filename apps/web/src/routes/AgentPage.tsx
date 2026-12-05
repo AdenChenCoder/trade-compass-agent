@@ -17,7 +17,7 @@ import { ActivityTimeline } from "@/components/agent/ActivityTimeline";
 import { ChatMessage } from "@/components/agent/ChatMessage";
 import { SessionSidebar, SessionSidebarToggle } from "@/components/agent/SessionSidebar";
 import { useSkillSlashMenu } from "@/components/agent/SkillSlashMenu";
-import { ComposerHighlights } from "../../../shared/ComposerHighlights";
+import { ComposerHighlights } from "@/components/ui/ComposerHighlights";
 import { sendSkillMessage } from "../../../shared/skill-message";
 import { Button } from "@/components/ui/button";
 import {
