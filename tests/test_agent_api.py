@@ -40,27 +40,51 @@ def test_agent_skills_lists_bundled_skills(client: TestClient) -> None:
     assert {"intraday-tech", "investment-masters"} <= names
 
 
-def test_agent_skills_returns_only_external(
+def test_agent_skill_references_follow_the_runtime_catalog(
     client: TestClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Settings API returns only external (project) skills, not self-evolved ones."""
-    config_path = tmp_path / "agent_skills.yaml"
-    config_path.write_text(
-        "enabled_skills:\n  - test-external\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        "trade_compass_agent.runtime.skills.AGENT_SKILLS_CONFIG_PATH",
-        config_path,
-    )
+    from trade_compass_agent.memory.skill_store import SkillStore
+    from trade_compass_agent.runtime.tools.skills import tool_load_skill
 
-    response = client.get("/api/agent/skills")
+    config_path = tmp_path / "agent_skills.yaml"
+    config_path.write_text("enabled_skills: [intraday-tech]\n", encoding="utf-8")
+    monkeypatch.setattr("trade_compass_agent.runtime.skills.AGENT_SKILLS_CONFIG_PATH", config_path)
+    memory_dir = tmp_path / "memory"
+    name = "learned.review-v2"
+    store = SkillStore(memory_dir / "skills")
+    assert store.create(
+        name,
+        "---\ndescription: Learned review checklist\n---\n\n## Steps\n1. Check inputs.\n2. Record the review.\n",
+        created_by="agent",
+    )["ok"]
+    store.mark_stale(name)
+    other_store = SkillStore(tmp_path / "other-memory" / "skills")
+    assert other_store.create(
+        "other-review",
+        "---\ndescription: Another project's review\n---\n\n## Steps\n1. Check inputs.\n",
+    )["ok"]
+
+    settings = client.get("/api/agent/skills")
+    assert settings.status_code == 200
+    assert [item["name"] for item in settings.json()["skills"]] == ["intraday-tech"]
+
+    response = client.get("/api/agent/skills?purpose=reference")
     assert response.status_code == 200
-    body = response.json()
-    sources = {item["source"] for item in body["skills"]}
-    assert "memory_vault" not in sources
+    candidates = {item["name"]: item for item in response.json()["skills"]}
+    assert candidates.keys() == {"intraday-tech", name}
+    assert candidates[name]["source"] == "memory_vault"
+    assert candidates[name]["description"] == "Learned review checklist"
+    assert candidates[name]["path"] is None
+    assert "Record the review" in tool_load_skill(memory_dir=memory_dir, name=name)
+
+    assert SkillStore(memory_dir / "skills").archive(name)["ok"]
+    reopened = TestClient(client.app)
+    archived = reopened.get("/api/agent/skills?purpose=reference")
+    assert archived.status_code == 200
+    assert [item["name"] for item in archived.json()["skills"]] == ["intraday-tech"]
+    assert json.loads(tool_load_skill(memory_dir=memory_dir, name=name))["disposition"] == "archived"
 
 
 def test_agent_commands_uses_canonical_catalog(client: TestClient) -> None:
