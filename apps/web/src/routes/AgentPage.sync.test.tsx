@@ -575,3 +575,36 @@ it("sends every inline skill in context and restores the highlighted draft after
   expect(element.querySelector("textarea")?.value).toBe(input);
   expect(element.querySelectorAll(".skill-composer-highlights mark")).toHaveLength(3);
 });
+
+it.each([
+  ["learned.review-v2", "/skill learned.review-v2"],
+  ["learned.review.", '/skill "learned.review."'],
+])("refreshes the slash menu and sends the full learned skill name %s", async (name, token) => {
+  vi.stubGlobal("EventSource", class { addEventListener() {} close() {} });
+  const existingFetch = fetch;
+  const requests: { message: string }[] = [];
+  let learned = false;
+  const fetchSpy = vi.fn(async (path: string, options?: RequestInit) => {
+    if (path === "/api/agent/skills?purpose=reference") {
+      return Response.json({ skills: learned ? [{ name, source: "memory_vault", description: "复盘检查" }] : [] });
+    }
+    if (path.endsWith("/turn") && options?.method === "POST") {
+      requests.push(JSON.parse(options.body as string));
+      return new Response("Unavailable", { status: 503 });
+    }
+    return existingFetch(path, options);
+  });
+  vi.stubGlobal("fetch", fetchSpy);
+  await draft("请用 /skill ");
+  expect(element.querySelector('[role="option"]')).toBeNull();
+  await draft("请用 ");
+  learned = true;
+  await draft("请用 /skill ");
+  const choice = [...element.querySelectorAll('[role="option"]')].find(option => option.textContent?.startsWith(name));
+  expect(choice?.textContent).toContain("复盘检查");
+  await act(async () => (choice as HTMLButtonElement).click());
+  expect(element.querySelector(".skill-composer-highlights mark")?.textContent).toBe(token);
+  await draft(`请用 ${token}检查今天的记录。`);
+  await submit();
+  expect(requests[0].message).toBe(`请用 [请使用 ${name} 技能]检查今天的记录。`);
+});

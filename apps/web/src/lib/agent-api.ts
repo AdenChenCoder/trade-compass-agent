@@ -127,6 +127,11 @@ export async function fetchAgentSkills(): Promise<AgentSkillsResponse> {
   return parseJson<AgentSkillsResponse>(res);
 }
 
+export async function fetchAgentSkillReferences(): Promise<AgentSkillsResponse> {
+  const res = await fetch("/api/agent/skills?purpose=reference", { cache: "no-store" });
+  return parseJson<AgentSkillsResponse>(res);
+}
+
 export async function fetchAgentMcp(): Promise<AgentMcpResponse> {
   const res = await fetch("/api/agent/mcp");
   return parseJson<AgentMcpResponse>(res);

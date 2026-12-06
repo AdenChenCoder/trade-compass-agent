@@ -25,7 +25,11 @@ from trade_compass_agent.runtime.market_stack import MarketStack
 from trade_compass_agent.runtime.session import SessionStore
 from trade_compass_agent.runtime.types import TurnEvent, TurnResponse
 from trade_compass_agent.runtime.mcp.loader import load_mcp_config
-from trade_compass_agent.runtime.skills import discover_external_skills, load_agent_skills_config
+from trade_compass_agent.runtime.skills import (
+    discover_external_skills,
+    discover_skills,
+    load_agent_skills_config,
+)
 from trade_compass_agent.runtime.run_trace import TurnTraceWriter, write_run_card
 from trade_compass_agent.runtime.stream_buffer import SessionStreamBuffer
 from trade_compass_agent.runtime.turn_activity import TurnActivity
@@ -725,17 +729,22 @@ def delete_agent_session(session_id: str) -> None:
 
 
 @router.get("/skills", response_model=SkillsResponse)
-def agent_skills() -> SkillsResponse:
-    """Return only external (project-level) skills for settings display.
-    Agent self-evolved skills are managed internally and not shown here."""
+def agent_skills(purpose: Literal["settings", "reference"] = "settings") -> SkillsResponse:
+    """Return project extensions for settings or the loadable Agent catalog."""
     skills_cfg = load_agent_skills_config()
-    skills = discover_external_skills(skills_config=skills_cfg)
+    if purpose == "reference":
+        skills = discover_skills(memory_dir=load_app_config().memory_dir, skills_config=skills_cfg)
+    else:
+        skills = discover_external_skills(skills_config=skills_cfg)
     return SkillsResponse(
         skills=[
             SkillPayload(
                 name=s.name,
-                description=skills_cfg.default_summaries.get(s.name, s.description),
-                path=str(s.path),
+                description=(
+                    skills_cfg.default_summaries.get(s.name, s.description)
+                    if s.source == "project" else s.description
+                ),
+                path=str(s.path) if purpose == "settings" else None,
                 source=s.source,
                 enabled=True,
             )

@@ -1,11 +1,11 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { Sparkles } from "lucide-react";
-import { fetchAgentSkills } from "@/lib/agent-api";
+import { fetchAgentSkillReferences } from "@/lib/agent-api";
 import type { AgentSkill } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { draftSkillRanges } from "../../../../shared/skill-message";
+import { draftSkillRanges, formatDraftSkill } from "../../../../shared/skill-message";
 
-type Query = { start: number; end: number; term: string };
+type Query = { start: number; end: number; raw: string; term: string };
 
 export function useSkillSlashMenu(text: string, input: RefObject<HTMLTextAreaElement | null>, edit: (value: string) => void) {
   const [skills, setSkills] = useState<AgentSkill[]>([]);
@@ -17,20 +17,23 @@ export function useSkillSlashMenu(text: string, input: RefObject<HTMLTextAreaEle
   const restoreAt = useRef<{ text: string; caret: number } | null>(null);
   const composing = useRef(false);
 
+  const searching = query !== null;
   useEffect(() => {
+    if (!searching) return;
     let active = true;
-    void fetchAgentSkills()
+    setSkills([]);
+    void fetchAgentSkillReferences()
       .then(response => { if (active) setSkills(response.skills ?? []); })
       .catch(() => {});
     return () => { active = false; };
-  }, []);
+  }, [searching]);
 
   const ranges = draftSkillRanges(text);
   const filtered = query ? skills.filter(skill =>
     skill.name.toLowerCase().includes(query.term) || (skill.description ?? "").toLowerCase().includes(query.term),
   ) : [];
   const active = Math.min(selected, filtered.length - 1);
-  const visible = !!query && text.slice(query.start, query.end).toLowerCase() === `/${query.term}` && filtered.length > 0;
+  const visible = !!query && text.slice(query.start, query.end) === query.raw && filtered.length > 0;
 
   useEffect(() => {
     if (visible) menuRef.current?.querySelector("[aria-selected='true']")?.scrollIntoView?.({ block: "nearest" });
@@ -48,11 +51,12 @@ export function useSkillSlashMenu(text: string, input: RefObject<HTMLTextAreaEle
     const value = field.value;
     if (dismissAt.current?.text === value && dismissAt.current.caret === end) return;
     dismissAt.current = null;
-    const match = end === field.selectionEnd ? /(?:^|[^\w/.:-])\/([^\s/，。！？；、：,.!?;:()（）]*)$/u.exec(value.slice(0, end)) : null;
+    const match = end === field.selectionEnd ? /(?:^|[^\w/.:-])\/(skill[ \t]*|[^\s/，。！？；、：,.!?;:()（）]*)$/iu.exec(value.slice(0, end)) : null;
     const start = match ? end - match[1].length - 1 : end;
-    const next = match && !draftSkillRanges(value).some(range => start < range.end && end > range.start)
-      ? { start, end, term: match[1].toLowerCase() } : null;
-    if (query?.start === next?.start && query?.end === next?.end && query?.term === next?.term) return;
+    const term = match?.[1].toLowerCase().trimEnd();
+    const next = term !== undefined && !draftSkillRanges(value).some(range => start < range.end && end > range.start)
+      ? { start, end, raw: value.slice(start, end), term: term === "skill" ? "" : term } : null;
+    if (query?.start === next?.start && query?.end === next?.end && query?.raw === next?.raw) return;
     setSelected(0);
     setQuery(next);
   }
@@ -74,7 +78,7 @@ export function useSkillSlashMenu(text: string, input: RefObject<HTMLTextAreaEle
     const field = input.current;
     if (!field || !query) return;
     const suffix = field.value.slice(query.end);
-    const replacement = `/skill ${skill.name}${/^[\s，。！？；、：,.!?;:）)]/u.test(suffix) ? "" : " "}`;
+    const replacement = `${formatDraftSkill(skill.name)}${/^[\s，。！？；、：,.!?;:）)]/u.test(suffix) ? "" : " "}`;
     insert(field.value.slice(0, query.start) + replacement + suffix, query.start + replacement.length);
   }
 
