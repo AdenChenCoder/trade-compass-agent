@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Clock, Loader2, Pause, Play, Plus, Save, Settings2, Trash2 } from "lucide-react";
@@ -277,6 +278,9 @@ function RunRow({
               </div>
 
               {/* Full message */}
+              {!currentRun.job_id.startsWith("custom:") ? (
+                <Link className="text-xs text-primary hover:underline" to={`/jobs/${encodeURIComponent(currentRun.job_id)}/workspace?run=${encodeURIComponent(currentRun.id)}`}>查看本次流程</Link>
+              ) : null}
               {currentRun.message && (
                 <div className="text-xs">
                   <p className="font-medium text-muted-foreground mb-1">消息</p>
@@ -624,7 +628,7 @@ export function JobsPage() {
                   <TableBody>
                     {jobs.map((job) => (
                       <TableRow key={job.id}>
-                        <TableCell className="font-medium">{job.name}</TableCell>
+                        <TableCell className="font-medium"><Link to={`/jobs/${encodeURIComponent(job.id)}/workspace`}>{job.name}</Link></TableCell>
                         <TableCell className="font-mono text-xs">{job.id}</TableCell>
                         <TableCell>{job.cadence === "trading_session 30m" ? "交易日盘中 8 轮" : job.cadence}</TableCell>
                         <TableCell>
