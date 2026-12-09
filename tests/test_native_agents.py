@@ -11,14 +11,14 @@ import pytest
 from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.llm.native import NativeAgentClient
 from trade_compass_agent.llm.providers import ChatMessage, create_chat_client, create_llm_provider
-from trade_compass_agent.runtime.exceptions import AgentUnavailableError, TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import AgentUnavailableError, ModelRateLimited, TurnInterruptedError
 from trade_compass_agent.runtime.loop import AgentLoop
 
 
 # A real child process exercises framing, callbacks, cancellation and cleanup.
 # No vendor login or inference is used in these regression tests.
 FAKE_CODEX = r'''
-import json, os, sys, uuid
+import json, os, sys, time, uuid
 def emit(v):
     print(json.dumps(v), flush=True)
 def request_tool():
@@ -39,6 +39,10 @@ for line in sys.stdin:
         emit({'id':msg['id'],'result':{'userAgent':'codex/0.163.0'}})
     elif method == 'config/read':
         emit({'id':msg['id'],'result':{'config':{'mcp_servers':{'unrelated':{'enabled':True}}}}})
+    elif method == 'account/rateLimits/read':
+        emit({'id':msg['id'],'result':{'rateLimits':{
+            'primary':{'usedPercent': 100, 'resetsAt': int(time.time()) + 120 if os.environ.get('FAKE_QUOTA_RESET') else None},
+            'secondary':{'usedPercent': 30, 'resetsAt': int(time.time()) + 600}}}})
     elif method == 'model/list':
         emit({'id':msg['id'],'result':{'data':[{'id':os.environ.get('FAKE_IMAGE_MODEL','test-vision'),
             'model':os.environ.get('FAKE_IMAGE_MODEL','test-vision'),
@@ -74,6 +78,10 @@ for line in sys.stdin:
                 'willRetry':False,'error':{'message':'stale error'}}})
             emit({'method':'turn/completed','params':{'threadId':msg['params']['threadId'],
                 'turn':{'id':'previous-turn','status':'failed'}}})
+        if os.environ.get('FAKE_QUOTA_FAIL'):
+            emit({'method':'turn/completed','params':{'turn':{'id':'turn-test','status':'failed',
+                'error':{'codexErrorInfo':'usageLimitExceeded','message':'provider details'}}}})
+            continue
         if os.environ.get('FAKE_STALL') or (tools and os.environ.get('FAKE_STALL_TOOLS')):
             continue
         if tools and not os.environ.get('FAKE_SKIP_TOOLS'):
@@ -122,6 +130,22 @@ def test_native_ignores_stale_turn_error_and_completion(native_config, monkeypat
     monkeypatch.setenv("FAKE_STALE_TERMINAL_EVENTS", "1")
     client = NativeAgentClient(native_config)
     assert client.complete([ChatMessage(role="user", content="你好")]).content == "原生回答"
+
+
+@pytest.mark.parametrize("known_reset", [False, True])
+def test_native_quota_wait_requires_the_accounts_exhausted_window(native_config, monkeypatch, known_reset):
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("FAKE_QUOTA_FAIL", "1")
+    if known_reset:
+        monkeypatch.setenv("FAKE_QUOTA_RESET", "1")
+    client = NativeAgentClient(native_config)
+    with pytest.raises(ModelRateLimited if known_reset else AgentUnavailableError) as caught:
+        client.complete([ChatMessage(role="user", content="你好")])
+    assert "provider details" not in str(caught.value)
+    if known_reset:
+        assert caught.value.provider == "codex"
+        assert 110 < (caught.value.until - datetime.now(timezone.utc)).total_seconds() <= 120
 
 
 def test_native_codex_child_uses_system_proxy_with_only_no_proxy_exported(native_config, monkeypatch):

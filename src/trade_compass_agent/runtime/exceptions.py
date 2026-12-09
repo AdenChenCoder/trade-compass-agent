@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 
 class AgentUnavailableError(Exception):
     """Raised when the agent runtime cannot run because LLM is required but unavailable."""
@@ -19,6 +21,17 @@ class AgentTurnError(Exception):
     def __init__(self, message: str, *, status_code: int = 502) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class ModelRateLimited(AgentTurnError):
+    """The model service supplied a future recovery time."""
+
+    def __init__(self, until: datetime, *, provider: str, model: str = "") -> None:
+        super().__init__("模型额度暂时受限，等待恢复。")
+        self.until = until
+        self.provider = provider
+        self.model = model
+
 
 
 class LLMIncompleteResponseError(AgentTurnError):

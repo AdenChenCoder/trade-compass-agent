@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import time
 from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 
 from trade_compass_agent import __version__
@@ -19,7 +20,7 @@ from trade_compass_agent.llm.providers import (
     _remaining_request_time, llm_request_deadline, LLMExecutionCancelled,
 )
 from trade_compass_agent.llm.usage import LLMCallAudit, ProviderTokenUsage
-from trade_compass_agent.runtime.exceptions import AgentUnavailableError, TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import AgentUnavailableError, ModelRateLimited, TurnInterruptedError
 
 
 class _ToolBudgetExhausted(Exception):
@@ -42,6 +43,32 @@ def _usage_difference(total, baseline):
         cached_tokens=total["cachedInputTokens"] - baseline["cachedInputTokens"],
         total_tokens=total["totalTokens"] - baseline["totalTokens"],
     )
+
+
+def _codex_model_limit(rpc, error):
+    if not isinstance(error, dict) or error.get("codexErrorInfo") not in ("usageLimitExceeded", "rateLimitExceeded"):
+        return None
+    try:
+        result = rpc.call("account/rateLimits/read", {})
+    except AgentUnavailableError:
+        return None
+    snapshot = result.get("rateLimits") if isinstance(result, dict) else None
+    if not isinstance(snapshot, dict):
+        return None
+    at = datetime.now(timezone.utc)
+    resets = []
+    for name in ("primary", "secondary"):
+        window = snapshot.get(name)
+        if (not isinstance(window, dict) or type(window.get("usedPercent")) is not int
+                or window["usedPercent"] < 100 or type(window.get("resetsAt")) is not int):
+            continue
+        try:
+            until = datetime.fromtimestamp(window["resetsAt"], timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            continue
+        if until > at:
+            resets.append(until)
+    return ModelRateLimited(max(resets), provider="codex") if resets else None
 
 
 def executable(provider: str, cli_path: str = "") -> str:
@@ -325,6 +352,8 @@ class NativeAgentClient:
                         if params.get("threadId", thread) != thread or state.get("id", turn) != turn:
                             continue
                         if state.get("status") != "completed":
+                            if limited := _codex_model_limit(rpc, state.get("error")):
+                                raise limited
                             raise AgentUnavailableError("Codex 本轮未完成，请检查登录、模型可用性和额度后重试。")
                         if conversation and usage_total is not None:
                             conversation.set_usage_total(usage_total)
@@ -332,6 +361,8 @@ class NativeAgentClient:
                     elif method == "error" and not params.get("willRetry", False):
                         if params.get("threadId", thread) != thread or params.get("turnId", turn) != turn:
                             continue
+                        if limited := _codex_model_limit(rpc, params.get("error")):
+                            raise limited
                         raise AgentUnavailableError("Codex 请求失败，请检查登录、网络和模型可用性。")
             except BaseException:
                 try:
