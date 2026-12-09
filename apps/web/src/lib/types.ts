@@ -173,6 +173,7 @@ export interface PortfolioResponse {
 export interface PaperTradeCreate {
   symbol: string;
   account: AccountKind;
+  expected_account_id?: string;
   side: TradeSide;
   quantity: number;
   price: number;
@@ -199,6 +200,7 @@ export interface RuleEntry {
 
 export interface RulesResponse {
   content: string;
+  document?: string;
   entries: RuleEntry[];
   chars_used: number;
   limit: number;
@@ -240,6 +242,12 @@ export interface MemoryEntry {
   needs_review: boolean;
   change_kind?: "" | "deduplicated" | "merged" | "replaced";
   review_method?: "" | "ai";
+  reviews?: {
+    reviewed_at: string;
+    version: number;
+    outcome: "adopted" | "retained" | "capacity_pending" | "retired" | "merged" | "unrecorded";
+    reason: string;
+  }[];
   successors?: { entry_id: string; version: number; text: string; status: string }[];
   lineage_status?: "complete" | "unavailable" | "ambiguous" | "cycle";
   text: string;

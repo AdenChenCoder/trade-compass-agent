@@ -118,6 +118,12 @@ export async function updateAutonomousTrading(enabled: boolean): Promise<Autonom
   }));
 }
 
+export async function fetchBuyQuantityStep(symbol: string, signal?: AbortSignal) {
+  const params = new URLSearchParams({ symbol });
+  const res = await fetch(`/api/portfolio/buy-quantity-step?${params}`, { signal });
+  return parseJson<{ minimum: number; step: number }>(res);
+}
+
 export async function postTrade(body: PaperTradeCreate): Promise<PortfolioResponse> {
   const res = await fetch("/api/portfolio/trades", {
     method: "POST",
@@ -253,11 +259,11 @@ export async function addRuleEntry(text: string): Promise<RulesResponse> {
   return parseJson<RulesResponse>(res);
 }
 
-export async function updateRuleEntry(id: string, text: string): Promise<RulesResponse> {
+export async function updateRuleEntry(id: string, change: { text: string } | { enabled: boolean }): Promise<RulesResponse> {
   const res = await fetch(`/api/rules/entries/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify(change),
   });
   return parseJson<RulesResponse>(res);
 }
@@ -396,7 +402,7 @@ export async function createCustomJob(body: {
 export async function updateCustomJob(
   jobId: string,
   patch: Partial<CustomJob>,
-): Promise<{ id: string; name: string; enabled: boolean }> {
+): Promise<Pick<CustomJob, "id" | "name" | "enabled" | "delivery_channels">> {
   const res = await fetch(`/api/jobs/custom/${encodeURIComponent(jobId)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
