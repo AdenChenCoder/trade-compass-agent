@@ -146,7 +146,7 @@ def _akshare_period(timeframe: str) -> str:
     return str(_timeframe_minutes(timeframe))
 
 
-def _dataframe_to_bars(symbol: str, df, limit: int, *, adjusted: bool = True) -> list[Bar]:
+def _dataframe_to_bars(symbol: str, df, limit: int, *, source: str, adjusted: bool) -> list[Bar]:
     if df is None or getattr(df, "empty", True):
         raise ProviderError(f"no bars for {symbol}")
 
@@ -181,6 +181,7 @@ def _dataframe_to_bars(symbol: str, df, limit: int, *, adjusted: bool = True) ->
                 amount=float(amount_value),
                 adjusted=adjusted,
                 turnover_pct=turnover_pct,
+                source=source,
             )
         )
     if not bars:
@@ -466,7 +467,7 @@ class AkshareProvider:
         except Exception as exc:
             raise ProviderError(f"akshare failed for {symbol}: {short_error_message(exc)}") from exc
 
-        return _dataframe_to_bars(symbol, df, limit, adjusted=timeframe == "1d")
+        return _dataframe_to_bars(symbol, df, limit, source=self.name, adjusted=timeframe == "1d")
 
     def _minute_frame(self, symbol: str, timeframe: str, limit: int):
         """Request one instrument, without the SDK's full fund-code lookup/retries."""
@@ -543,7 +544,7 @@ class SinaMinuteProvider:
 
         try:
             df = run_with_timeout(fetch, self.timeout + 2, f"sina {symbol}")
-            return _dataframe_to_bars(symbol, df, limit, adjusted=False)
+            return _dataframe_to_bars(symbol, df, limit, source=self.name, adjusted=False)
         except Exception as exc:
             raise ProviderError(f"sina failed for {symbol}: {short_error_message(exc)}") from exc
 
@@ -626,21 +627,32 @@ class BaostockProvider:
     def get_bars(self, symbol: str, timeframe: str = "1d", limit: int = 120) -> list[Bar]:
         if timeframe != "1d":
             raise ProviderError("BaostockProvider only supports daily bars in this MVP")
-        import subprocess
-        import sys
-
         start_date, end_date = _baostock_date_window(limit)
         request = {
             "symbol": to_baostock_code(symbol), "start_date": start_date,
-            "end_date": end_date, "timeout": self.timeout,
+            "end_date": end_date,
         }
+        response = self._request(request, symbol)
+        try:
+            return _baostock_rows_to_bars(symbol, response["rows"], limit)
+        except (ValueError, TypeError, KeyError, ProviderError) as exc:
+            raise ProviderError(f"baostock failed for {symbol}: {short_error_message(exc)}") from exc
+
+    def get_sector_snapshot(self, codes: list[str], day: date) -> dict:
+        return self._request({"operation": "sector_snapshot", "symbols": codes,
+                              "day": day.isoformat()}, "industry snapshot")["positions"]
+
+    def _request(self, request, label):
+        import subprocess
+        import sys
+
         deadline = time.monotonic() + self.timeout
         if not _BAOSTOCK_SLOTS.acquire(timeout=self.timeout):
-            raise ProviderError(f"baostock {symbol} timed out waiting for an available connection")
+            raise ProviderError(f"baostock {label} timed out waiting for an available connection")
         try:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ProviderError(f"baostock {symbol} timed out waiting for an available connection")
+                raise ProviderError(f"baostock {label} timed out waiting for an available connection")
             request["timeout"] = remaining
             result = subprocess.run(
                 [sys.executable, str(Path(__file__).with_name("_baostock_worker.py"))],
@@ -650,11 +662,11 @@ class BaostockProvider:
             response = json.loads(result.stdout)
             if response.get("error"):
                 raise ProviderError(response["error"])
-            return _baostock_rows_to_bars(symbol, response["rows"], limit)
+            return response
         except subprocess.TimeoutExpired as exc:
-            raise ProviderError(f"baostock {symbol} timed out after {self.timeout:.1f}s") from exc
+            raise ProviderError(f"baostock {label} timed out after {self.timeout:.1f}s") from exc
         except Exception as exc:
-            raise ProviderError(f"baostock failed for {symbol}: {short_error_message(exc)}") from exc
+            raise ProviderError(f"baostock failed for {label}: {short_error_message(exc)}") from exc
         finally:
             _BAOSTOCK_SLOTS.release()
 
@@ -700,33 +712,7 @@ class LocalBarCacheProvider:
 
     def get_bars(self, symbol: str, timeframe: str = "1d", limit: int = 120) -> list[Bar]:
         path = self._path(symbol, timeframe)
-        if not path.exists():
-            raise ProviderError(f"no cache for {symbol} {timeframe}")
-        bars: list[Bar] = []
-        requested_limit = 0
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                raw = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ProviderError(f"invalid bar cache for {symbol} {timeframe}") from exc
-            requested_limit = max(requested_limit, int(raw.get("requested_limit", 0)))
-            bars.append(
-                Bar(
-                    symbol=str(raw["symbol"]),
-                    timestamp=datetime.fromisoformat(str(raw["timestamp"])),
-                    open=float(raw["open"]),
-                    high=float(raw["high"]),
-                    low=float(raw["low"]),
-                    close=float(raw["close"]),
-                    volume=float(raw["volume"]),
-                    amount=float(raw["amount"]) if raw.get("amount") is not None else None,
-                    adjusted=bool(raw.get("adjusted", False)),
-                    turnover_pct=raw.get("turnover_pct"),
-                    source=raw.get("source"),
-                )
-            )
+        bars, requested_limit = self._read_cached_bars(path, symbol, timeframe)
         if timeframe == "1d" and self.closed_daily_only:
             now = _market_now()
             last_closed = _prev_trading_date(now.date(), now.hour)
@@ -742,6 +728,52 @@ class LocalBarCacheProvider:
                 f"cache has {len(bars)} bars for {symbol} {timeframe}, need {limit}"
             )
         return bars[-limit:]
+
+    def read_closed_daily_history(self, symbol: str, through: date) -> list[Bar]:
+        """Read dated evidence without requiring newer sessions to be in the cache."""
+        bars, _ = self._read_cached_bars(self._path(symbol, "1d"), symbol, "1d", finalized_through=through)
+        return bars
+
+    @staticmethod
+    def _read_cached_bars(path: Path, symbol: str, timeframe: str, *, finalized_through: date | None = None):
+        try:
+            with path.open(encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+                written = datetime.fromtimestamp(os.fstat(handle.fileno()).st_mtime, ZoneInfo("Asia/Shanghai"))
+        except FileNotFoundError:
+            raise ProviderError(f"no cache for {symbol} {timeframe}")
+        bars: list[Bar] = []
+        requested_limit = 0
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ProviderError(f"invalid bar cache for {symbol} {timeframe}") from exc
+            timestamp = datetime.fromisoformat(str(raw["timestamp"]))
+            if finalized_through is not None:
+                date_written = datetime.fromisoformat(raw["daily_cached_at"]) if "daily_cached_at" in raw else written
+                close_time = datetime.combine(timestamp.date(), datetime.min.time(), written.tzinfo).replace(hour=15)
+                if timestamp.date() > finalized_through or date_written < close_time:
+                    continue
+            requested_limit = max(requested_limit, int(raw.get("requested_limit", 0)))
+            bars.append(
+                Bar(
+                    symbol=str(raw["symbol"]),
+                    timestamp=timestamp,
+                    open=float(raw["open"]),
+                    high=float(raw["high"]),
+                    low=float(raw["low"]),
+                    close=float(raw["close"]),
+                    volume=float(raw["volume"]),
+                    amount=float(raw["amount"]) if raw.get("amount") is not None else None,
+                    adjusted=bool(raw.get("adjusted", False)),
+                    turnover_pct=raw.get("turnover_pct"),
+                    source=raw.get("source"),
+                )
+            )
+        return bars, requested_limit
 
     def _is_fresh(self, bars: list[Bar], timeframe: str = "1d", path: Path | None = None) -> bool:
         if timeframe == "1d" and self.closed_daily_only:
@@ -763,10 +795,17 @@ class LocalBarCacheProvider:
             existing = {}
             if path.exists():
                 try:
-                    for line in path.read_text(encoding="utf-8").splitlines():
+                    with path.open(encoding="utf-8") as handle:
+                        previous_lines = handle.read().splitlines()
+                        previous_stamp = datetime.fromtimestamp(
+                            os.fstat(handle.fileno()).st_mtime, ZoneInfo("Asia/Shanghai"),
+                        ).isoformat()
+                    for line in previous_lines:
                         if line.strip():
                             row = json.loads(line)
                             key = row["timestamp"][:10] if timeframe == "1d" else row["timestamp"]
+                            if timeframe == "1d":
+                                row.setdefault("daily_cached_at", previous_stamp)
                             existing[key] = row
                 except (json.JSONDecodeError, KeyError, TypeError):
                     import shutil
@@ -782,6 +821,7 @@ class LocalBarCacheProvider:
                     if previous and float(previous["close"]) != bar.close:
                         existing.clear()
                         break
+            written = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat() if timeframe == "1d" else None
             for bar in bars:
                 key = bar.timestamp.date().isoformat() if timeframe == "1d" else bar.timestamp.isoformat()
                 existing[key] = {
@@ -792,6 +832,8 @@ class LocalBarCacheProvider:
                     "turnover_pct": bar.turnover_pct, "source": bar.source,
                     "requested_limit": requested_limit,
                 }
+                if written is not None:
+                    existing[key]["daily_cached_at"] = written
             rows = [existing[key] for key in sorted(existing)[-1000:]]
             # Readers must see either complete version, including while batch fetches run.
             import tempfile

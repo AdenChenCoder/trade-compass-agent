@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Callable
 
 from trade_compass_agent.config import AppConfig, load_app_config
 from trade_compass_agent.data import (
@@ -12,6 +13,7 @@ from trade_compass_agent.data import (
     create_market_pulse_provider,
 )
 from trade_compass_agent.data.cninfo import CninfoProvider
+from trade_compass_agent.data.suspensions import SuspensionListing, read_market_suspensions
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,7 @@ class MarketStack:
     market_pulse_provider: object
     cninfo_provider: CninfoProvider
     fundamentals_provider: FundamentalsProvider
+    suspension_reader: Callable[..., SuspensionListing] | None = None
 
     @classmethod
     def from_config(cls, config: AppConfig | None = None) -> MarketStack:
@@ -41,4 +44,5 @@ class MarketStack:
                 tushare_enabled=app_config.data.tushare_enabled,
                 tushare_token_env=app_config.data.tushare_token_env,
             ),
+            suspension_reader=read_market_suspensions if app_config.data_provider != "sample" else None,
         )

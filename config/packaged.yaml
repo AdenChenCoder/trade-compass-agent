@@ -8,6 +8,7 @@ data_provider: auto
 data:
   tushare_enabled: false
   tushare_token_env: TUSHARE_TOKEN
+  tushare_calendar_enabled: false
   cninfo_enabled: true
 trading_costs:
   commission_rate: 0.0003

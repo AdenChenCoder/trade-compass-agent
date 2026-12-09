@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from datetime import datetime, timedelta
+from unittest.mock import MagicMock, create_autospec, patch
+
+import pytest
 
 from trade_compass_agent.data.cninfo import (
     AkshareCninfoProvider,
@@ -35,8 +38,15 @@ def test_normalize_a_share_symbol_extracts_six_digits():
     assert _normalize_a_share_symbol("600519 短线怎么看") == "600519"
 
 
+def _legacy_notice(security, symbol="全部", begin_date=None, end_date=None): ...
+
+
+def _current_notice(symbol="300237", indicator="全部", start_date=None, end_date=None): ...
+
+
+@pytest.mark.parametrize("notice_api", [_legacy_notice, _current_notice])
 @patch("trade_compass_agent.data.cninfo.run_with_timeout")
-def test_akshare_cninfo_provider_parses_dataframe(mock_timeout: MagicMock):
+def test_akshare_cninfo_provider_parses_dataframe(mock_timeout: MagicMock, notice_api):
     import pandas as pd
 
     df = pd.DataFrame(
@@ -49,17 +59,19 @@ def test_akshare_cninfo_provider_parses_dataframe(mock_timeout: MagicMock):
     mock_timeout.side_effect = lambda func, _timeout, _label: func()
     provider = AkshareCninfoProvider()
     provider.ak = MagicMock()
-    provider.ak.stock_individual_notice_report = MagicMock(return_value=df)
+    provider.ak.stock_individual_notice_report = create_autospec(notice_api, return_value=df)
     provider.ak.stock_notice_report = MagicMock(side_effect=AssertionError("must not use market-wide notice API"))
 
     events = provider.get_events("600519", limit=2)
     provider.ak.stock_individual_notice_report.assert_called_once()
-    call_kwargs = provider.ak.stock_individual_notice_report.call_args.kwargs
-    assert call_kwargs["security"] == "600519"
-    assert call_kwargs["symbol"] == "全部"
+    symbol, indicator, start, end = provider.ak.stock_individual_notice_report.call_args.args
+    assert (symbol, indicator) == ("600519", "全部")
+    assert datetime.strptime(end, "%Y%m%d") - datetime.strptime(start, "%Y%m%d") == timedelta(days=365)
     assert len(events) == 2
     assert events[0].title == "2024 年度报告"
     assert events[0].source == "akshare/cninfo"
+    assert events[0].timestamp == datetime(2024, 4, 28)
+    assert events[0].payload["published_date"] == "2024-04-28"
 
 
 def test_events_api(client):

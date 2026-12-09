@@ -162,6 +162,7 @@ class DataConfig:
     tushare_enabled: bool = False
     tushare_token_env: str = "TUSHARE_TOKEN"
     cninfo_enabled: bool = True
+    tushare_calendar_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -369,6 +370,7 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             tushare_enabled=bool(data_raw.get("tushare_enabled", False)),
             tushare_token_env=str(data_raw.get("tushare_token_env", "TUSHARE_TOKEN")),
             cninfo_enabled=bool(data_raw.get("cninfo_enabled", True)),
+            tushare_calendar_enabled=data_raw.get("tushare_calendar_enabled") is True,
         ),
         trading_costs=TradingCostConfig(
             commission_rate=float(costs_raw.get("commission_rate", 0.0003)),
