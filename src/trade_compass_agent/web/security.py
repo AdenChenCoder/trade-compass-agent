@@ -88,7 +88,7 @@ class LocalOriginMiddleware(BaseHTTPMiddleware):
 class RequestSizeLimitMiddleware:
     """Reject HTTP request bodies above the configured local limit."""
 
-    def __init__(self, app: ASGIApp, limit: int | None = None) -> None:
+    def __init__(self, app: ASGIApp, limit: int | Callable[[Request], int] | None = None) -> None:
         self.app = app
         self.limit = limit
 
@@ -99,7 +99,9 @@ class RequestSizeLimitMiddleware:
 
         request = Request(scope)
         content_length = request.headers.get("content-length", "").strip()
-        limit = self.limit if self.limit is not None else max_request_bytes()
+        limit = self.limit(request) if callable(self.limit) else self.limit
+        if limit is None:
+            limit = max_request_bytes()
         if content_length:
             try:
                 declared_size = int(content_length)

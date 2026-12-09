@@ -21,8 +21,8 @@ MAX_REQUEST = 64 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 # No URL forwarding, cookies, headers, browser routes, or desktop administration.
 ROUTES = {
-    "GET": r"(?:info|sessions|sessions/[^/?]+/messages|notifications|pairing/status|turns/[\w-]+|push)",
-    "POST": r"(?:pairing/claim|pairing/verify|pairing/forget|sessions|turns|push/(?:subscription|unsubscribe|test|received|tasks))",
+    "GET": r"(?:bots(?:/notification/[a-f0-9]{32}|/[a-f0-9]+(?:/why|/labs(?:/[a-f0-9]+)?|/(?:artifacts|sources)/[a-f0-9]+|/attentions/[a-f0-9]+/quote)?)?|info|sessions|sessions/[^/?]+/messages|notifications|pairing/status|turns/[\w-]+|push)",
+    "POST": r"(?:bots/[a-f0-9]+/(?:messages|control|attentions/[a-f0-9]+/resolve|responsibilities/[a-f0-9]+/alerts)|pairing/claim|pairing/verify|pairing/forget|sessions|turns|push/(?:subscription|unsubscribe|test|received|tasks))",
 }
 
 

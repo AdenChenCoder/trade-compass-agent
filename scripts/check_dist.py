@@ -48,6 +48,7 @@ REQUIRED_WHEEL_FILES = {
     "trade_compass_agent/bots/orders.py",
     "trade_compass_agent/bots/scoped_tools.py",
     "trade_compass_agent/bots/evidence.py",
+    "trade_compass_agent/web/bots_api.py",
     "trade_compass_agent/builtin_skills/bot-notes-research/SKILL.md",
     "trade_compass_agent/builtin_skills/bot-chief-coordinator/SKILL.md",
     "trade_compass_agent/agent_skills.yaml",
