@@ -27,20 +27,21 @@ def test_real_business_tool_namespace_can_reference_its_receipt():
 @pytest.mark.parametrize("corrects", [True, False])
 def test_http_corrects_or_rejects_an_invented_tool_citation(client, monkeypatch, corrects):
     wrong = "乙方案174.20，费用差额45.45。[functions.exec 计算]"
-    right = "乙方案174.20，费用差额45.45。[用户提供的附件]"
     calls = []
 
-    def respond(*a, **kw):
+    def respond(messages, **kw):
+        from report_contract_helpers import report_reply
         calls.append(kw)
-        return ChatCompletion(content=wrong if len(calls) == 1 or not corrects else right)
+        reply = report_reply(messages, invalid_ref=not corrects)
+        return reply or ChatCompletion(content=wrong)
 
     monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client",
                         lambda _: SimpleNamespace(stream_complete=respond))
     response = client.post("/api/agent/turn", json={"session_id": "citation-case", "message": "根据附件比较费用。",
         "attachments": [{"type": "text", "content": "甲219.65；乙174.20"}]})
-    assert len(calls) == 2
+    assert len(calls) >= 3 and response.status_code == 200
+    assert "functions.exec" not in response.json()["summary"]
+    assert response.json()["degraded"] is not corrects
     if corrects:
-        assert response.status_code == 200 and right in response.json()["summary"]
-        assert "functions.exec" not in response.json()["summary"]
-    else:
-        assert response.status_code == 502
+        assert "甲219.65；乙174.20" in response.json()["summary"]
+        assert "用户陈述（未独立核实）" in response.json()["summary"]
