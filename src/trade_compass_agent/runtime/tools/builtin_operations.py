@@ -9,6 +9,7 @@ ScheduledAgentSession through the shared agent-session runner.
 
 from __future__ import annotations
 
+
 import asyncio
 import json
 import logging
@@ -22,6 +23,13 @@ from trade_compass_agent.ops.job_definition import StepContext, StepOutput
 from trade_compass_agent.runtime.tools.artifact_tracking import update_artifact_tracking
 
 logger = logging.getLogger(__name__)
+
+
+async def agent_research_check(ctx: StepContext) -> StepOutput:
+    from trade_compass_agent.ops.research_executor import run_research_agent
+    data = await asyncio.to_thread(run_research_agent, ctx.config, ctx.upstream["check"].data,
+                                   timeout=ctx.step_timeout_seconds or 3600)
+    return StepOutput(message=data["research_result"]["summary"], data=data)
 
 
 def _memory_llm_call(config, system_prompt: str, user_content: str) -> str:
@@ -84,21 +92,26 @@ async def scan_portfolio_exits(ctx: StepContext) -> StepOutput:
     _, positions = _load_portfolio_mtm(ctx.config)
     signal_map = _load_signal_map(ctx.config)
     alerts: list[str] = []
+    alert_records = []
     for p in positions:
-        alerts.extend(_exit_alerts_for_position(p, signal_map))
+        emitted = _exit_alerts_for_position(p, signal_map)
+        alerts.extend(emitted)
+        alert_records.extend({"symbol": p.symbol, "message": message} for message in emitted)
 
     positions_detail = []
     for p in positions:
         pnl_pct = _position_pnl_pct(p)
         positions_detail.append({
-            "symbol": p.symbol, "quantity": p.quantity,
+            "symbol": p.symbol, "account": p.account.value, "quantity": p.quantity,
             "avg_cost": p.avg_cost, "last_price": p.last_price,
             "pnl_pct": round(pnl_pct, 2),
+            "price_is_fresh": p.price_is_fresh, "price_source": p.price_source,
         })
 
     return StepOutput(
         message=f"{len(positions)}个持仓, {len(alerts)}条预警",
-        data={"positions": positions_detail, "alerts": alerts},
+        data={"positions": positions_detail, "position_count": len(positions_detail),
+              "alerts": alerts, "alert_records": alert_records},
     )
 
 
@@ -206,9 +219,21 @@ _GLOBAL_MARKET_TOOL_WHITELIST = {
 
 async def check_global_markets(ctx: StepContext) -> StepOutput:
     """Agent operation: analyze global market impact on A-shares."""
+    from trade_compass_agent.data.premarket_indices import US_INDEX_CLOSE_TOOL, read_us_index_closes
     from trade_compass_agent.runtime.tools.search import tool_sina_realtime_quote
 
-    snapshot = await asyncio.to_thread(tool_sina_realtime_quote, symbols="gb_dji,gb_ixic,gb_inx")
+    snapshot, closes = await asyncio.gather(
+        asyncio.to_thread(tool_sina_realtime_quote, symbols="gb_dji,gb_ixic,gb_inx"),
+        asyncio.to_thread(read_us_index_closes, ctx.date, ctx.config),
+    )
+    ctx.report_evidence.append(("sina_realtime_quote", snapshot))
+    if closes is not None:
+        ctx.report_evidence.append((US_INDEX_CLOSE_TOOL, json.dumps(closes, ensure_ascii=False)))
+    close_prompt = (
+        f"## 美股日线收盘回执\n{json.dumps(closes, ensure_ascii=False)}\n"
+        "按回执列本轮取得的美东交易日与收盘值。对 missing_indices 可另查对应日期的可信来源。"
+        "无法补齐时说明缺项及对判断的影响。\n\n"
+    ) if closes is not None else ""
     prompt = (
         f"今天是 {ctx.date.isoformat()}，请分析全球市场对今日 A 股的影响：\n"
         "1. 美股三大指数最近一个已完成交易日的收盘情况（注明美东交易日期）\n"
@@ -217,10 +242,11 @@ async def check_global_markets(ctx: StepContext) -> StepOutput:
         "4. 大宗商品（原油、黄金）走势\n"
         "5. 综合判断对 A 股今日开盘的影响（利好/利空/中性）\n"
         "请简洁输出，每项 1-2 句话。\n\n"
+        f"{close_prompt}"
         f"## 美股三大指数行情快照\n{snapshot}\n"
         "这是可能延迟的最新报价，不是已核实的收盘记录。按 market_date、market_time 和 as_of "
         "核对美东交易日期、夏令时、休市和提前收市；历史日期任务不能使用当前报价替代历史收盘。"
-        "若需要收盘价，请用新闻或交易所资料交叉核实；不能核实则明确写收盘数据缺口，"
+        "回执缺少收盘价时，请用新闻或交易所资料交叉核实；不能核实则明确写收盘数据缺口，"
         "可另列带时间的最新报价。prev_close 是快照对应的前一交易日收盘，不能当作本日收盘。"
         "逐项保留 errors 中的数据缺口，不用零值或其他市场替代。"
     )
@@ -229,30 +255,95 @@ async def check_global_markets(ctx: StepContext) -> StepOutput:
         tool_whitelist=_GLOBAL_MARKET_TOOL_WHITELIST,
     )
     output.data["us_index_snapshot"] = json.loads(snapshot)
+    if closes is not None:
+        output.data["us_index_closes"] = closes
     return output
+
+
+def _premarket_market_prompt(market: dict) -> str:
+    # The original checkpoints reach the publication verifier as upstream evidence.
+    snapshot = market.get("us_index_snapshot")
+    closes = market.get("us_index_closes")
+    if not isinstance(closes, dict):
+        return ("## 全球市场快照\n" + json.dumps(snapshot, ensure_ascii=False) + "\n\n"
+                "全球市场快照只按其品种、时间和实际报价口径使用；仅凭最新报价不能判定已经核实的收盘价。")
+
+    session_day = closes.get("market_date")
+    missing = "、".join(closes.get("missing_indices", []))
+    market_day = f"{session_day}（美东）" if session_day else "最近已收市交易日"
+    heading = f"## Tushare Pro {market_day}日线收盘"
+    lines = [heading]
+    rows = closes.get("rows", [])
+    for row in rows:
+        change = f"，涨跌幅 {row['change_pct']}%" if "change_pct" in row else ""
+        lines.append(f"- {row['name']} 收盘 {row['close']} 点{change}")
+    if missing:
+        lines.append(f"- 收盘待核对：{missing}")
+        closed = {row["symbol"] for row in rows}
+        quotes = snapshot.get("quotes", []) if isinstance(snapshot, dict) else []
+        for row in quotes:
+            if row["symbol"] in closed or (session_day is not None and row.get("market_date") != session_day):
+                continue
+            lines.append(f"- {row['name']} 最新报价 {row['price']} 点，报价时间 {row.get('market_time') or row.get('as_of')}")
+    return "\n".join(lines)
 
 
 async def agent_premarket_briefing(ctx: StepContext) -> StepOutput:
     """Agent operation: synthesize all premarket data into actionable briefing."""
+    from trade_compass_agent.data.corporate_calendar import read_corporate_calendar, render_corporate_calendar
+    from trade_compass_agent.llm.providers import check_execution_active
+
     portfolio = ctx.upstream.get("portfolio_scan", StepOutput.empty())
     news = ctx.upstream.get("overnight_news", StepOutput.empty())
     catalysts = ctx.upstream.get("catalyst_calendar", StepOutput.empty())
     global_mkt = ctx.upstream.get("global_market", StepOutput.empty())
+    watchlists = ctx.config.watchlists
+    symbols = dict.fromkeys([*(row["symbol"] for row in portfolio.data.get("positions", [])
+                              if isinstance(row, dict) and isinstance(row.get("symbol"), str)),
+                             *watchlists.stocks, *watchlists.etfs, *watchlists.mid_term])
+    calendar = await asyncio.to_thread(read_corporate_calendar, ctx.date, symbols,
+                                       sample=ctx.config.data_provider == "sample", data=ctx.config.data)
+    calendar_text = render_corporate_calendar(calendar)
+    ctx.premarket_report = True
+    ctx.report_evidence.append(("premarket_corporate_calendar", json.dumps(calendar, ensure_ascii=False)))
+    if calendar["late"]:
+        ctx.report_task = (
+            f"为 {ctx.date.isoformat()} 的盘前简报做带日期的补验。基于本轮可核验资料概括公司事项、持仓检查和风险。"
+            "说明缺口如何限制判断，只回顾已知情况，不给出已经过期的盘前操作建议。"
+        )
+    else:
+        position_count = portfolio.data.get("position_count")
+        if type(position_count) is int and position_count == 0 and portfolio.data.get("positions") == []:
+            position_task = "说明当前模拟持仓无需调整。"
+        else:
+            position_task = "基于本轮可核对的模拟持仓提出操作建议，允许给出附条件的观察。"
+        ctx.report_task = (
+            f"基于本轮记录写 {ctx.date.isoformat()} 的盘前研判，交付今日关注事项和风险提示。"
+            f"{position_task}如有实质资料缺口，说明对判断的影响。"
+        )
 
     prompt = (
-        f"报告交易日为 {ctx.date.isoformat()}，本次执行时间为 {datetime.now(ZoneInfo(ctx.config.scheduler.timezone)).isoformat()}。"
-        "请基于以下信息给出盘前操作建议。若实际执行或取数已超过目标日盘前，标题须标明补验，"
-        "不能把盘中或收盘数据当作目标日开盘前已知信息；旧新闻须保留事件日期，不能冒充当日板块行情。\n\n"
+        f"为 {ctx.date.isoformat()} 的盘前简报核对还缺哪些关键事实。"
+        f"本次执行时间为 {datetime.now(ZoneInfo(ctx.config.scheduler.timezone)).isoformat()}。\n"
+        "已有材料足够时直接结束。只有缺失事实会影响对本轮持仓、自选或市场的判断时，才调用已授权的只读工具补查。"
+        "按标的、日期和原始来源核对。旧新闻、带时点的快照、日历安排和原报告摘要各自保留原口径。"
+        "缺少回执时保留缺口，不从空列表推断无事项。结束时用两句话记录补查结果和仍缺的资料。\n\n"
+        f"{calendar_text}\n\n"
         f"{_reflection_section(ctx)}"
         f"## 持仓预警\n{json.dumps(portfolio.data.get('alerts', []), ensure_ascii=False)}\n"
         f"## 持仓详情\n{json.dumps(portfolio.data.get('positions', []), ensure_ascii=False)}\n\n"
-        f"## 隔夜新闻\n{news.data.get('analysis', '未获取')}\n\n"
-        f"## 催化剂日历\n{json.dumps(catalysts.data, ensure_ascii=False, indent=2)}\n\n"
+        f"## 持仓隔夜新闻\n{news.data.get('analysis') or news.message or '未取得'}\n\n"
+        f"## 既有催化资料\n{json.dumps(catalysts.data, ensure_ascii=False, indent=2)}\n\n"
         f"## 全球市场\n{global_mkt.data.get('analysis', '未获取')}\n\n"
-        "请输出：1) 今日关注事项 2) 持仓操作建议（加/减/持有/观望） 3) 风险提示"
+        f"{_premarket_market_prompt(global_mkt.data)}"
     )
-    return await run_agent_step(ctx, prompt, "premarket", step_id=f"agent_briefing-{ctx.run_id or uuid4().hex}",
-                                tool_whitelist=_REVIEW_TOOL_WHITELIST)
+    output = await run_agent_step(ctx, prompt, "premarket", step_id=f"agent_briefing-{ctx.run_id or uuid4().hex}",
+                                  tool_whitelist=_REVIEW_TOOL_WHITELIST)
+    check_execution_active()
+    output.data["corporate_calendar"] = calendar
+    if output.data.get("analysis"):
+        output.data["analysis"] = f"{calendar_text}\n\n{output.data['analysis']}"
+    return output
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -836,7 +927,9 @@ async def check_exit_signals(ctx: StepContext) -> StepOutput:
     positions = mtm.data.get("positions", [])
 
     alerts: list[str] = []
+    alert_records = []
     for p in positions:
+        before = len(alerts)
         symbol = p["symbol"]
         pnl_pct = p.get("pnl_pct", 0)
         quantity = p.get("quantity", 0)
@@ -849,9 +942,11 @@ async def check_exit_signals(ctx: StepContext) -> StepOutput:
         if lot_alert:
             alerts.append(lot_alert)
 
+        alert_records.extend({"symbol": symbol, "message": text} for text in alerts[before:])
+
     return StepOutput(
         message=f"{len(alerts)}条出场预警" if alerts else "无出场预警",
-        data={"alerts": alerts},
+        data={"alerts": alerts, "alert_records": alert_records},
     )
 
 
@@ -895,16 +990,18 @@ async def review_pnl(ctx: StepContext) -> StepOutput:
 
     alerts: list[str] = []
     detail = []
+    alert_records = []
     for p in positions:
         pnl_pct = _position_pnl_pct(p)
         detail.append({"symbol": p.symbol, "pnl_pct": round(pnl_pct, 2), "unrealized": round(p.unrealized_pnl, 2)})
         lot_alert = format_pnl_alert(p.symbol, p.quantity, pnl_pct)
         if lot_alert:
             alerts.append(lot_alert)
+            alert_records.append({"symbol": p.symbol, "message": lot_alert})
 
     return StepOutput(
         message=f"持仓{len(positions)}个, 总市值{total_value:.0f}, P&L {total_unrealized:.0f}",
-        data={"positions": detail, "alerts": alerts, "total_value": total_value, "total_unrealized": total_unrealized},
+        data={"positions": detail, "alerts": alerts, "alert_records": alert_records, "total_value": total_value, "total_unrealized": total_unrealized},
     )
 
 
@@ -1310,7 +1407,9 @@ def _review_execution_context(ctx: StepContext, *, days: int) -> dict:
 
 
 def _review_execution_section(ctx: StepContext, *, days: int) -> str:
-    return ("## 任务执行记录\n" + json.dumps(_review_execution_context(ctx, days=days), ensure_ascii=False) + "\n"
+    ledger = json.dumps(_review_execution_context(ctx, days=days), ensure_ascii=False)
+    ctx.report_evidence.append(("task_run_ledger", ledger))
+    return ("## 任务执行记录\n" + ledger + "\n"
             "任务总数及状态计数以 total_runs、status_counts、by_job 为准；recent_runs 仅是截取的最近明细，不是全部运行。"
             "按 by_trigger 区分定时调度 scheduler 与 cli/api 等手动重跑，不得把所有运行称为定时任务。"
             "具体失败原因以 error 为准，未取得的原因不能自行推定为超时。"
@@ -1402,16 +1501,32 @@ async def write_weekly_summary(ctx: StepContext) -> StepOutput:
 
 async def agent_strategy_review(ctx: StepContext) -> StepOutput:
     """Agent operation: weekly strategy review."""
+    from trade_compass_agent.runtime.weekly_strategy import LEDGER, ledger
+
     summary = ctx.upstream.get("weekly_summary", StepOutput.empty())
     artifacts = ctx.upstream.get("weekly_research_artifacts", StepOutput.empty())
+    ctx.weekly_strategy_report = True
+    basis = ledger(ctx.config, ctx.date)
+    current_window = json.dumps(basis, ensure_ascii=False)
+    ctx.report_evidence.append((LEDGER, current_window))
+    ctx.report_task = (
+        f"完成 {ctx.date.isoformat()} 周度策略回顾。按核对的账本期间，"
+        "比较本期和前一期的费用后 FIFO 结算胜率和盈亏比，分析期末行业暴露、当前主要风险和下周策略调整建议。"
+        "账本已核对但结算样本为零或比率没有有效分母时，如实说明不适用及不可比较，"
+        "这种情形已经交付了指标核对。不能把不适用写成 0%。"
+        "期末无持仓时说明持仓行业敞口为空；有持仓但无可用分类时说明资料缺口。"
+        "分别交付主要风险和有依据的下周策略调整。结合本轮已核对的账本、行业敞口及复核候选，"
+        "优先选择最相关的复核项。补充研判仅引用本轮查到的其他有效资料。"
+        "以现有证据做有条件的策略研判，不交付交易指令或自动触发条件。"
+    )
 
     prompt = (
-        f"本周策略回顾 {ctx.date.isoformat()}：\n\n"
+        f"{ctx.report_task}\n\n"
+        f"## 已核对的模拟账本\n{current_window}\n\n"
         f"{_reflection_section(ctx)}"
         f"## 本周摘要\n{json.dumps(summary.data, ensure_ascii=False, indent=2)}\n\n"
         f"## 研究资产追踪\n{json.dumps(artifacts.data, ensure_ascii=False, indent=2)}\n\n"
         f"{_review_execution_section(ctx, days=7)}"
-        "请深度分析：1) 本周胜率/盈亏比趋势 2) 行业暴露分析 3) 当前策略的主要风险 4) 下周策略调整建议"
     )
     return await run_agent_step(ctx, prompt, "weekly", step_id=f"agent_strategy_review-{ctx.run_id or uuid4().hex}",
                                 tool_whitelist=_REVIEW_TOOL_WHITELIST)

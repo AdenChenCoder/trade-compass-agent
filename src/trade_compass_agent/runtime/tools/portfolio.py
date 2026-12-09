@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime, time
+from collections.abc import Callable
+from datetime import date, datetime, time, timedelta
 import math
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from trade_compass_agent.domain import AccountKind, PaperTrade
+from trade_compass_agent.data.suspensions import SuspensionGap, SuspensionListing, stock_exchange, suspension_notice_at
+from trade_compass_agent.domain import AccountKind, Bar, PaperTrade
 from trade_compass_agent.portfolio import JsonPaperPortfolio
 from trade_compass_agent.portfolio.accounts import AccountStore
 from trade_compass_agent.portfolio.lot_sizing import (
@@ -23,6 +25,7 @@ from trade_compass_agent.portfolio.trading_policy import (
     AutonomousTradingStore,
     TradeRejected,
     account_balances,
+    account_capital_weight_pct,
     buying_power,
     require_single_account,
 )
@@ -201,11 +204,7 @@ def tool_analyze_portfolio(stack: MarketStack, *, planning_reference_date: date 
         else:
             account_capital = matching_accounts[0].capital
 
-        account_capital_pct = (
-            round(p.market_value / account_capital * 100, 2)
-            if account_capital is not None
-            else None
-        )
+        account_capital_pct = account_capital_weight_pct(p.market_value, account_capital)
         item = {
             "symbol": p.symbol,
             "account": p.account.value,
@@ -288,15 +287,16 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
         return json.dumps({"error": "缺少必要参数: symbol, side, quantity, price"}, ensure_ascii=False)
 
     price_as_of = None
+    suspensions = None
     price = requested_price
     if price_source == "market_quote":
         try:
-            price, price_as_of = _latest_execution_price(stack, symbol)
+            price, price_as_of, suspensions = read_execution_quote(stack, symbol)
         except TradeRejected as exc:
             return json.dumps(exc.payload, ensure_ascii=False)
         except Exception as exc:
             return json.dumps(
-                {"error": f"无法获取 {symbol} 的市场成交价: {exc}", "trade_rejected": True},
+                {"error": f"无法获取 {symbol} 的市场成交价: {exc}", "trade_rejected": True, "code": "quote_unavailable"},
                 ensure_ascii=False,
             )
     elif price <= 0:
@@ -373,7 +373,9 @@ def tool_place_paper_trade(stack: MarketStack, **kwargs: Any) -> str:
             raise TradeRejected("自主交易已关闭，本次交易未成交", "autonomous_trading_disabled")
         if price_source != "market_quote":
             return
-        _validate_quote_time(price_as_of, _market_now())
+        checked = _market_now()
+        _validate_quote_time(price_as_of, checked)
+        reject_active_suspension(suspensions, symbol, checked)
         if side == "buy":
             if quantity < rules.min_lot or (
                 rules.board not in ("科创板", "北交所") and quantity % rules.min_lot
@@ -671,10 +673,50 @@ def _sync_decision_journal(
 
 
 def _latest_execution_price(stack: MarketStack, symbol: str) -> tuple[float, datetime]:
+    latest = read_verified_minute_bar(stack, symbol)
+    return float(latest.close), latest.timestamp
+
+
+def read_execution_quote(stack: MarketStack, symbol: str) -> tuple[float, datetime, SuspensionListing | None]:
+    at = _market_now()
+    suspensions = None
+    venue = stock_exchange(symbol)
+    if (reader := getattr(stack, "suspension_reader", None)) is not None and venue is not None:
+        try:
+            _validate_quote_time(at, at)
+        except TradeRejected:
+            pass
+        else:
+            try:
+                since = at.date() - timedelta(days=30) if venue == "sz" else None
+                suspensions = reader(venue, at.date(), symbol=symbol, since=since)
+            except SuspensionGap:
+                # Partial coverage leaves the independent live quote requirement in force.
+                pass
+    reject_active_suspension(suspensions, symbol, _market_now())
+    price, stamp = _latest_execution_price(stack, symbol)
+    return price, stamp, suspensions
+
+
+def reject_active_suspension(suspensions: SuspensionListing | None, symbol: str, market_now: datetime) -> None:
+    if suspensions is None:
+        return
+    at = market_now.replace(tzinfo=ZoneInfo("Asia/Shanghai")) if market_now.tzinfo is None else market_now
+    state, notice = suspension_notice_at(suspensions, symbol, at)
+    if state == "in_effect" and notice is not None:
+        raise TradeRejected("交易所记录显示该证券目前停牌，本次模拟交易未成交", "security_suspended", suspension={
+            "symbol": symbol, "source_url": notice.source_url, "starts_at": notice.starts_at.isoformat(),
+            "ends_at": notice.ends_at.isoformat() if notice.ends_at else None, "checked_at": at.isoformat(),
+        })
+
+
+def read_verified_minute_bar(stack: MarketStack, symbol: str, *, market_now: Callable[[], datetime] | None = None) -> Bar:
     bars = stack.provider.get_bars(symbol, timeframe="1m", limit=1)
     if not bars:
         raise ValueError("行情源未返回数据")
     latest = max(bars, key=lambda bar: bar.timestamp)
+    if latest.symbol != symbol:
+        raise TradeRejected("行情证券与订单不一致，本次模拟交易未成交", "quote_symbol_mismatch")
     sources = {latest.source, getattr(stack.provider, "name", None),
                getattr(stack.provider, "last_resolved_provider", None)}
     if sources.intersection({"sample", "synthetic"}):
@@ -682,10 +724,10 @@ def _latest_execution_price(stack: MarketStack, symbol: str) -> tuple[float, dat
     price = float(latest.close)
     if not math.isfinite(price) or price <= 0:
         raise ValueError("行情价格无效")
-    _validate_quote_time(latest.timestamp, _market_now())
+    _validate_quote_time(latest.timestamp, (market_now or _market_now)())
     if not math.isfinite(float(latest.volume)) or latest.volume <= 0:
         raise TradeRejected("最新行情没有有效成交量，请重新获取行情后判断", "no_market_trades")
-    return price, latest.timestamp
+    return latest
 
 
 def _market_now() -> datetime:

@@ -10,12 +10,15 @@ Design principles:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from trade_compass_agent.config import AppConfig, load_app_config
 from trade_compass_agent.ops.delivery import DeliveryRouter
@@ -31,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 TICK_INTERVAL_SECONDS = 30
 GRACE_WINDOW_SECONDS = 300  # 5 minutes
+_MARKET_ZONE = ZoneInfo("Asia/Shanghai")
+_PREMARKET_SCHEDULE_KEY = "premarket:observed_schedule"
 
 
 class TickScheduler:
@@ -38,6 +43,7 @@ class TickScheduler:
 
     def __init__(self, config: AppConfig | None = None, *, reap_on_init: bool = False) -> None:
         self.config = config or load_app_config()
+        self._schedule_zone = _configured_zone(self.config)
         db_path = self.config.data_dir / "scheduler.db"
         self.run_store = SqliteRunStore(db_path)
         self.registry = JobRegistry()
@@ -49,6 +55,8 @@ class TickScheduler:
         self.prompt_executor = PromptJobExecutor(self.config, self.run_store)
         self.watch_plan_store = WatchPlanStore(self.config.data_dir / "watch_plans.json")
         self.watch_plan_monitor = WatchPlanMonitor(self.config, store=self.watch_plan_store)
+        self.watch_plan_file_version = None
+        self.paper_trade_file_version = None
 
         self._running = False
         self._thread: threading.Thread | None = None
@@ -64,7 +72,6 @@ class TickScheduler:
             self.run_store.reap_orphan_step_runs()
 
     def _init_state_table(self) -> None:
-        import sqlite3
         with sqlite3.connect(self._db_path) as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS scheduler_state "
@@ -72,7 +79,6 @@ class TickScheduler:
             )
 
     def _load_last_fired(self) -> dict[str, str]:
-        import sqlite3
         result: dict[str, str] = {}
         with sqlite3.connect(self._db_path) as conn:
             for row in conn.execute(
@@ -84,17 +90,88 @@ class TickScheduler:
 
     def _claim_slot(self, job_id: str, slot_key: str) -> bool:
         """Persist the slot before dispatch; competing instances cannot claim it."""
-        import sqlite3
         with sqlite3.connect(self._db_path) as conn:
-            changed = conn.execute(
-                "INSERT INTO scheduler_state (key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
-                "WHERE scheduler_state.value < excluded.value",
-                (f"last_fired:{job_id}", slot_key),
-            ).rowcount
-        if changed:
+            claimed = self._claim_slot_in(conn, job_id, slot_key)
+        if claimed:
             self._last_fired[job_id] = slot_key
-        return bool(changed)
+        return claimed
+
+    @staticmethod
+    def _claim_slot_in(conn: sqlite3.Connection, job_id: str, slot_key: str) -> bool:
+        return bool(conn.execute(
+            "INSERT INTO scheduler_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+            "WHERE scheduler_state.value < excluded.value",
+            (f"last_fired:{job_id}", slot_key),
+        ).rowcount)
+
+    def _observe_premarket_schedule(self, job: JobDefinition, at: datetime) -> str:
+        """A first poll after the window cannot establish a missed commitment."""
+        schedule = [job.schedule, self.config.scheduler.timezone]
+        with sqlite3.connect(self._db_path) as conn:
+            row = conn.execute("SELECT value FROM scheduler_state WHERE key=?", (_PREMARKET_SCHEDULE_KEY,)).fetchone()
+            if row and json.loads(row[0])["schedule"] == schedule:
+                return row[0]
+            state = json.dumps({"schedule": schedule, "observed_at": at.astimezone(timezone.utc).isoformat()})
+            conn.execute(
+                "INSERT INTO scheduler_state(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+                "WHERE json_extract(scheduler_state.value,'$.schedule') <> json_extract(excluded.value,'$.schedule')",
+                (_PREMARKET_SCHEDULE_KEY, state),
+            )
+            return conn.execute("SELECT value FROM scheduler_state WHERE key=?", (_PREMARKET_SCHEDULE_KEY,)).fetchone()[0]
+
+    def _record_missed_premarket(self, slot_key: str, slot: datetime, at: datetime, schedule_state: str) -> None:
+        from trade_compass_agent.bots import observations, premarket
+
+        observed_at = datetime.fromisoformat(json.loads(schedule_state)["observed_at"])
+        if observed_at > slot.astimezone(timezone.utc) + timedelta(seconds=GRACE_WINDOW_SECONDS):
+            return
+        planned, woke = slot.astimezone(_MARKET_ZONE), at.astimezone(_MARKET_ZONE)
+        if planned.date() != woke.date():
+            return
+        phase = observations._market_phase(woke)
+        if phase == "holiday_closed":
+            return
+        reason = f"自动盘前简报错过启动窗口。计划 {planned:%H:%M}，{woke:%H:%M} 发现未启动（上海时间）。"
+        with sqlite3.connect(self._db_path, timeout=10) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._claim_premarket_slot(conn, slot_key, schedule_state):
+                return
+            run_id = self.run_store.record_unstarted_skip(conn, "premarket", reason, woke)
+            premarket.record_missed_slot(conn, run_id, reason, planned, woke, phase)
+        self._last_fired["premarket"] = slot_key
+
+    def _claim_premarket_slot(self, conn: sqlite3.Connection, slot_key: str, schedule_state: str) -> bool:
+        row = conn.execute("SELECT value FROM scheduler_state WHERE key=?", (_PREMARKET_SCHEDULE_KEY,)).fetchone()
+        return bool(row and row[0] == schedule_state and self._claim_slot_in(conn, "premarket", slot_key))
+
+    async def _execute_premarket_slot(self, job: JobDefinition, slot: datetime, slot_key: str,
+                                      schedule_state: str) -> None:
+        local_slot = slot.replace(tzinfo=None)
+
+        def claim(conn: sqlite3.Connection) -> bool:
+            # A worker can start late or wait for the SQLite writer. Recheck after acquiring it.
+            now = datetime.now(slot.tzinfo).replace(tzinfo=None)
+            elapsed = (now - local_slot).total_seconds()
+            current = self.registry.get(job.id)
+            return (not self._stop.is_set() and now.date() == local_slot.date()
+                    and 0 <= elapsed <= GRACE_WINDOW_SECONDS
+                    and current is not None and current.enabled and current.schedule == job.schedule
+                    and self._schedule_zone == slot.tzinfo
+                    and self._claim_premarket_slot(conn, slot_key, schedule_state))
+
+        executor = self.executor
+        market_day = slot.astimezone(_MARKET_ZONE).date() if job.trading_day_only else None
+        run = executor.admit_scheduled_slot(job, claim, as_of=market_day)
+        if run is None:
+            return
+        self._last_fired[job.id] = slot_key
+        logger.info("Firing job %s for slot %s", job.id, slot_key)
+        if run.status == "running":
+            await executor.execute_admitted(job, run, as_of=market_day)
+        self.delivery.deliver(run, job.delivery)
 
     def _dispatch(self, name: str, execute) -> None:
         """Run admitted work without holding the scheduler's polling thread."""
@@ -173,6 +250,7 @@ class TickScheduler:
     def reload(self) -> None:
         """Reload config and re-register jobs."""
         self.config = load_app_config()
+        self._schedule_zone = _configured_zone(self.config)
         self.registry = JobRegistry()
         self.registry.from_config(self.config)
         self.hook_registry = create_default_registry()
@@ -226,18 +304,33 @@ class TickScheduler:
             self.watch_plan_monitor.tick(now)
         except Exception:
             logger.exception("Watch-plan monitor tick failed")
+        from trade_compass_agent.bots import job_run_events, paper_trade_events, watch_plan_events
+
+        self.watch_plan_file_version = watch_plan_events.synchronize(
+            self.config.data_dir, self.config.memory_dir, self.watch_plan_file_version,
+        )
+        self.paper_trade_file_version = paper_trade_events.synchronize(
+            self.config.data_dir, self.config.memory_dir, self.paper_trade_file_version,
+        )
+        job_run_events.synchronize(self.config)
         # Built-in jobs
         for job in self.list_jobs():
             if not job.enabled:
                 continue
             # Earlier workflows may take minutes; do not use their stale start time.
-            now = datetime.now()
             from trade_compass_agent.ops.autonomous_trading import JOB_ID, skip_reason
+            zone = self._schedule_zone
             if job.id == JOB_ID:
                 from trade_compass_agent.runtime.tools.portfolio import _market_now
+                zone = _MARKET_ZONE
                 now = _market_now()
                 if skip_reason(self.config.data_dir):
                     continue
+            else:
+                scheduled_now = datetime.now(zone)
+                now = scheduled_now.replace(tzinfo=None)
+            if job.id == "premarket":
+                schedule_state = self._observe_premarket_schedule(job, scheduled_now)
             slot = _compute_slot(job, now)
             if slot is None:
                 continue
@@ -245,11 +338,20 @@ class TickScheduler:
             if self._last_fired.get(job.id) == slot_key:
                 continue
             if (now - slot).total_seconds() > GRACE_WINDOW_SECONDS:
+                if job.id == "premarket":
+                    self._record_missed_premarket(slot_key, slot.replace(tzinfo=zone),
+                                                  scheduled_now, schedule_state)
+                continue
+            if job.id == "premarket":
+                self._dispatch(job.id, lambda job=job, slot=slot.replace(tzinfo=zone), key=slot_key, state=schedule_state:
+                               asyncio.run(self._execute_premarket_slot(job, slot, key, state)))
                 continue
             if not self._claim_slot(job.id, slot_key):
                 continue
             logger.info("Firing job %s for slot %s", job.id, slot_key)
-            self._dispatch(job.id, lambda job=job: asyncio.run(self._execute_and_deliver(job, trigger="scheduler")))
+            market_day = slot.replace(tzinfo=zone).astimezone(_MARKET_ZONE).date() if job.trading_day_only else None
+            self._dispatch(job.id, lambda job=job, as_of=market_day:
+                           asyncio.run(self._execute_and_deliver(job, trigger="scheduler", as_of=as_of)))
 
         # User-created prompt jobs
         for pjob in self.prompt_store.list_enabled():
@@ -271,8 +373,8 @@ class TickScheduler:
             executor = self.prompt_executor
             self._dispatch(pjob_key, lambda pjob=pjob, executor=executor: executor.execute(pjob, trigger="scheduler"))
 
-    async def _execute_and_deliver(self, job: JobDefinition, trigger: str = "scheduler") -> None:
-        run = await self.executor.execute(job, trigger=trigger)
+    async def _execute_and_deliver(self, job: JobDefinition, trigger: str = "scheduler", *, as_of: date | None = None) -> None:
+        run = await self.executor.execute(job, trigger=trigger, as_of=as_of)
         self.delivery.deliver(run, job.delivery)
 
 
@@ -483,6 +585,14 @@ def _compute_slot(job: JobDefinition, now: datetime) -> datetime | None:
 
 def _compute_prompt_slot(pjob: PromptJob, now: datetime) -> datetime | None:
     return _parse_schedule_slot(pjob.schedule, now)
+
+
+def _configured_zone(config: AppConfig) -> ZoneInfo | None:
+    try:
+        return ZoneInfo(config.scheduler.timezone)
+    except (ZoneInfoNotFoundError, ValueError):
+        logger.warning("Unrecognized scheduler time zone; using the host-local schedule")
+        return None
 
 
 _trading_day_cache: dict[str, bool] = {}

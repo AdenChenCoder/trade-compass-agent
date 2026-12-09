@@ -131,7 +131,12 @@ def _extract_analysis(value: Any) -> str | None:
 
 
 def _text_field(value: dict[str, Any]) -> str | None:
-    if value.get("error") and not (value.get("degraded_steps") and value.get("primary_output_failed") is False):
+    verification = value.get("verification")
+    has_verified_terminal = (isinstance(verification, dict) and verification.get("schema_version") == 1
+        and verification.get("status") in {"complete", "incomplete"}
+        and verification.get("execution") in {"completed", "incomplete", "unknown", "failed"}
+        and isinstance(verification.get("execution_records"), list) and bool(verification["execution_records"]))
+    if value.get("error") and not (has_verified_terminal or (value.get("degraded_steps") and value.get("primary_output_failed") is False)):
         return None
     for key in ("analysis", "text", "content"):
         text = value.get(key)

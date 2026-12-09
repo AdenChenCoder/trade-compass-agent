@@ -19,10 +19,8 @@ def tool_emit_signal(stack: MarketStack, **kwargs: object) -> str:
     tracking) and the audit log (for traceability).
     """
     symbol = str(kwargs.get("symbol") or "")
-    rating_raw = str(kwargs.get("rating") or "hold")
+    rating_raw = str(kwargs.get("rating") or "")
     confidence_raw = kwargs.get("confidence")
-    if confidence_raw is None:
-        confidence_raw = 0.5
     entry_price = kwargs.get("entry_price")
     stop_loss = kwargs.get("stop_loss")
     target_price = kwargs.get("target_price")
@@ -35,6 +33,8 @@ def tool_emit_signal(stack: MarketStack, **kwargs: object) -> str:
         return json.dumps({"error": "symbol is required"}, ensure_ascii=False)
     if not reasoning:
         return json.dumps({"error": "reasoning is required"}, ensure_ascii=False)
+    if not rating_raw or confidence_raw is None:
+        return json.dumps({"error": "explicit rating and confidence are required; an incomplete judgment is not hold"}, ensure_ascii=False)
 
     try:
         rating = SignalRating(rating_raw)

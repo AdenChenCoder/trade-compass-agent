@@ -1115,6 +1115,9 @@ def main() -> None:
 
     sub.add_parser("market-pulse", help=command_help("market-pulse"))
 
+    from trade_compass_agent.bots.cli import configure_parser as configure_bots
+    configure_bots(sub.add_parser("bot", help="Manage personal Bots"))
+
     p_research = sub.add_parser("research", help="Inspect strategy hypotheses and backtests")
     p_research_sub = p_research.add_subparsers(dest="research_command", required=True)
     for action in ("list", "save", "run", "show"):
@@ -1323,6 +1326,10 @@ def main() -> None:
     load_project_dotenv()
     setup_logging()
 
+    if args.command == "bot":
+        from trade_compass_agent.bots.cli import run as run_bots
+        run_bots(args)
+        return
     if args.command == "research":
         from trade_compass_agent.evaluation.research import ResearchRequest, ResearchStore, StrategyDefinition, run_strategy_research
         store = ResearchStore(load_app_config().data_dir)

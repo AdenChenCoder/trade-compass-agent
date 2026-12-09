@@ -210,7 +210,7 @@ def run_strategy_research(stack, request: ResearchRequest) -> dict:
     from trade_compass_agent.runtime.skills import discover_skills
     skills = {skill.name: skill for skill in discover_skills(memory_dir=stack.config.memory_dir)}
     snapshots = []
-    for name in dict.fromkeys(["strategy-research", "strategy-validation-review", *definition.knowledge_refs]):
+    for name in dict.fromkeys(definition.knowledge_refs):
         skill = skills.get(name)
         if skill is None:
             warnings.append(f"知识引用 {name} 未找到可读取的 Skill，未保存其内容快照。")

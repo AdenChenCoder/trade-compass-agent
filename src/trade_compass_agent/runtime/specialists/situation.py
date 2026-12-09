@@ -22,20 +22,20 @@ from trade_compass_agent.runtime.tools.portfolio import tool_analyze_portfolio
 logger = logging.getLogger(__name__)
 
 
-def build_situation_summary(stack: MarketStack) -> str:
+def build_research_context(stack: MarketStack) -> str:
+    """Market evidence only; account exposure and prior opinions belong to the PM."""
+    try:
+        return _format_market_pulse(json.loads(tool_get_market_pulse(stack)))
+    except Exception as exc:
+        return f"## 市场概况\n数据获取失败: {exc}"
+
+
+def build_situation_summary(stack: MarketStack, *, research_context: str | None = None) -> str:
     """Build a comprehensive situation summary for specialist context.
 
     Returns a markdown-formatted brief covering market state, portfolio, and signals.
     """
-    sections: list[str] = []
-
-    # Market pulse
-    try:
-        pulse_raw = tool_get_market_pulse(stack)
-        pulse = json.loads(pulse_raw)
-        sections.append(_format_market_pulse(pulse))
-    except Exception as exc:
-        sections.append(f"## 市场概况\n数据获取失败: {exc}")
+    sections = [build_research_context(stack) if research_context is None else research_context]
 
     # Portfolio overview
     try:
@@ -59,6 +59,15 @@ def build_situation_summary(stack: MarketStack) -> str:
 def _format_market_pulse(pulse: dict[str, Any]) -> str:
     """Format market pulse into brief."""
     lines = ["## 市场概况"]
+    meta = pulse.get("_meta") or {}
+    lines.append(f"- 来源: {pulse.get('provider_name') or meta.get('source') or '未知'}")
+    lines.append(f"- 观测时点: {meta.get('data_as_of') or '未提供；不能认定为指定时点行情'}")
+    if meta.get("retrieved_at"):
+        lines.append(f"- 获取时间: {meta['retrieved_at']}（不代表观测时点）")
+    if meta.get("is_sample") or pulse.get("provider_name") == "sample":
+        lines.append("- 样本数据，不能作为真实行情或成交依据。")
+    for warning in pulse.get("warnings") or []:
+        lines.append(f"- 数据限制: {warning}")
     if "error" in pulse:
         lines.append(f"- 数据状态: {pulse['error']}")
         return "\n".join(lines)
@@ -71,7 +80,9 @@ def _format_market_pulse(pulse: dict[str, Any]) -> str:
                 f"{s.get('name', '?')}({s.get('change_pct', 0):.1f}%)" for s in top3
             ))
 
-    if "limit_up_count" in pulse:
+    if isinstance(pulse.get("limit_up"), dict):
+        lines.append(f"- 涨停: {pulse['limit_up'].get('count', '未知')}")
+    elif "limit_up_count" in pulse:
         lines.append(f"- 涨停: {pulse['limit_up_count']}, 跌停: {pulse.get('limit_down_count', 0)}")
 
     return "\n".join(lines)

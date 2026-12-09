@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 from trade_compass_agent.llm.providers import ChatClient, ChatMessage, check_execution_active
 from trade_compass_agent.runtime.activity_events import (
@@ -24,17 +25,21 @@ def run_react_loop(
 ) -> str:
     from trade_compass_agent.llm.native import NativeAgentClient
 
-    tool_started: dict[str, float] = {}
+    tool_started: dict[str, tuple[str, float]] = {}
 
     def finish_tool(tc, result):
-        started = tool_started.pop(tc.id, None)
-        if started is not None and on_tool_event:
-            on_tool_event("tool_end", build_tool_end_payload(tc.name, started, result))
+        activity = tool_started.pop(tc.id, None)
+        if activity and on_tool_event:
+            activity_id, started = activity
+            on_tool_event("tool_end", {
+                **build_tool_end_payload(tc.name, started, result), "activity_id": activity_id})
 
     def execute(tc):
         if on_tool_event:
-            on_tool_event("tool_start", build_tool_start_payload(tc.name, tc.arguments))
-        tool_started[tc.id] = time.monotonic()
+            activity_id = uuid4().hex
+            tool_started[tc.id] = activity_id, time.monotonic()
+            on_tool_event("tool_start", {
+                **build_tool_start_payload(tc.name, tc.arguments), "activity_id": activity_id})
         try:
             args = json.loads(tc.arguments) if tc.arguments and tc.arguments.strip() else {}
             if not isinstance(args, dict):

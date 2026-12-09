@@ -93,14 +93,59 @@ def summarize_tool_label(name: str, args: dict[str, Any]) -> str:
     return f"{name}()"
 
 
-def tool_result_status(result: str) -> str:
+def tool_result_status(result: str, *, name: str = "") -> str:
     try:
         payload = json.loads(result)
     except json.JSONDecodeError:
         return "ok"
-    if isinstance(payload, dict) and payload.get("error"):
-        return "error"
+    if isinstance(payload, dict):
+        if payload.get("execution_unconfirmed"):
+            return "unknown"
+        if payload.get("error") == "cancelled" and payload.get("execution_started") is False:
+            return "stopped"
+        if payload.get("error"):
+            return "error"
+        if payload.get("incomplete_reason") or payload.get("status") in ("partial", "degraded"):
+            return "partial"
+        if name in {"batch_get_bars", "batch_search_news"} and payload.get("errors"):
+            return "partial" if payload.get("results") else "error"
+        if name == "batch_get_fundamentals" and isinstance(payload.get("results"), dict):
+            available = [row.get("has_real_fundamentals") for row in payload["results"].values()
+                         if isinstance(row, dict)]
+            if False in available:
+                return "partial" if True in available else "error"
+        if name == "batch_paper_trades":
+            total, executed = payload.get("total"), payload.get("executed")
+            if type(total) is int and type(executed) is int and 0 <= executed < total:
+                return "partial" if executed else "error"
     return "ok"
+
+
+def specialist_result_preview(result: str) -> str:
+    """Show research text and its limitations, not the structured wire envelope."""
+    try:
+        payload = json.loads(result)
+    except (ValueError, TypeError):
+        return result[:500]
+    if isinstance(payload, dict):
+        reason = str(payload.get("incomplete_reason") or payload.get("error") or "")
+        report = payload.get("report_markdown")
+        if isinstance(report, str):
+            return "\n\n".join(value for value in (reason, report) if value)[:500]
+        if reason:
+            return reason[:500]
+    return result[:500]
+
+
+def _dispatch_preview(result: str) -> str:
+    try:
+        payload = json.loads(result)
+        parts = [str(payload.get("incomplete_reason") or payload.get("error") or "")]
+        for item in payload.get("results", []):
+            parts.append(specialist_result_preview(item.get("output") or item.get("error") or ""))
+        return "\n\n".join(part for part in parts if part)[:500]
+    except (ValueError, TypeError, AttributeError):
+        return result[:500]
 
 
 def build_tool_start_payload(name: str, arguments: str | dict | None) -> dict[str, Any]:
@@ -117,8 +162,8 @@ def build_tool_end_payload(name: str, start_monotonic: float, result: str) -> di
     duration_ms = max(0, int((time.monotonic() - start_monotonic) * 1000))
     return {
         "tool": name,
-        "preview": result[:500],
-        "status": tool_result_status(result),
+        "preview": _dispatch_preview(result) if name == "dispatch_specialists" else result[:500],
+        "status": tool_result_status(result, name=name),
         "duration_ms": duration_ms,
         "kind": tool_kind(name),
         "label": summarize_tool_label(name, {}),

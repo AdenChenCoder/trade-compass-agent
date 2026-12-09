@@ -524,7 +524,8 @@ def list_sessions_payload(store: SessionStore, limit: int, cursor: str | None = 
             before = (value[0], value[1])
         except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
             raise HTTPException(422, "invalid session cursor") from exc
-    items = store.list_recent(limit + 1, exclude_prefix=SCHEDULER_SESSION_PREFIX, before=before)
+    from trade_compass_agent.bots.ownership import bot_sessions
+    items = store.list_recent(limit + 1, exclude_prefix=SCHEDULER_SESSION_PREFIX, before=before, exclude_session_ids=set(bot_sessions(store.path.parent)))
     next_cursor = None
     if len(items) > limit:
         last = items[limit - 1]
@@ -655,6 +656,9 @@ def update_agent_session(session_id: str, body: SessionUpdateRequest) -> Session
 @router.delete("/sessions/{session_id}", status_code=204)
 def delete_agent_session(session_id: str) -> None:
     store = _session_store()
+    from trade_compass_agent.bots.ownership import bot_sessions
+    if session_id in bot_sessions(store.path.parent):
+        raise HTTPException(409, "请从 Bot 设置归档，保留工作和研究历史")
     if not store.delete(session_id):
         raise HTTPException(status_code=404, detail="session not found")
 

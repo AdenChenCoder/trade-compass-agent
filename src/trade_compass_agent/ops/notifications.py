@@ -43,15 +43,18 @@ class JsonNotificationStore:
         self.max_records = max(max_records, 100)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def append(self, notification: Notification, *, event_id: str | None = None) -> None:
-        from trade_compass_agent.concurrency import atomic_write, get_path_lock
+    def append(self, notification: Notification, *, event_id: str | None = None, once: bool = False,
+               created_at: datetime | None = None) -> None:
+        from trade_compass_agent.concurrency import atomic_write, file_transaction
 
-        with get_path_lock(self.path):
+        with file_transaction(self.path.with_suffix(self.path.suffix + ".lock")):
             # Preserve previous timestamps and event identities when rotating the log.
             records = self.events(self.max_records)
             previous = next((item for item in records if event_id and item.get('event_id') == event_id), {})
-            records.append({"timestamp": previous.get('timestamp', datetime.now().isoformat()),
-                "created_at": previous.get('created_at', time.time()),
+            if once and previous:
+                return
+            records.append({"timestamp": previous.get('timestamp', (created_at or datetime.now()).isoformat()),
+                "created_at": previous.get('created_at', created_at.timestamp() if created_at else time.time()),
                 "event_id": event_id or uuid4().hex, "channel": notification.channel,
                 "title": notification.title, "message": notification.message, "severity": notification.severity,
                 "task_status": notification.task_status})

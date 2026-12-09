@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from uuid import uuid4
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
@@ -10,9 +11,15 @@ from dataclasses import replace
 from typing import Any
 
 from trade_compass_agent.config import AppConfig
-from trade_compass_agent.domain.signals import SignalRating, TradingSignal, parse_signal_rating
+from trade_compass_agent.domain.signals import SignalRating, TradingSignal
 from trade_compass_agent.llm.providers import ChatClient, ChatMessage, LLMExecutionCancelled, check_execution_active, create_chat_client
 from trade_compass_agent.runtime.exceptions import AgentUnavailableError, TurnInterruptedError
+from trade_compass_agent.runtime.bootstrap import build_user_rules_block
+from trade_compass_agent.runtime.specialists.multi_agent.decision import (
+    ResearchDecision, parse_research_decision, review_decision,
+)
+from trade_compass_agent.runtime.specialists.multi_agent.evidence import ResearchEvidence
+from trade_compass_agent.runtime.specialists.multi_agent import assessment
 from trade_compass_agent.runtime.specialists.multi_agent.assets import (
     MultiAgentPlanAsset,
     PlanAgentAsset,
@@ -21,24 +28,36 @@ from trade_compass_agent.runtime.specialists.multi_agent.assets import (
 )
 from trade_compass_agent.runtime.specialists.multi_agent.types import (
     MultiAgentRunResult,
+    ResearchInputs,
     RunState,
 )
 from trade_compass_agent.runtime.specialists.nested_loop import run_react_loop
-from trade_compass_agent.runtime.specialists.situation import build_situation_summary
+from trade_compass_agent.runtime.specialists.situation import build_research_context, build_situation_summary
 from trade_compass_agent.runtime.tools.policy import default_tool_policy
 from trade_compass_agent.runtime.tools.readers import READER_TOOL_SCHEMAS, run_reader_tool
 from trade_compass_agent.runtime.tools.registry import ToolRegistry
 from trade_compass_agent.runtime.types import TurnEvent
 
 
+RESEARCH_GROUNDING_RULES = (
+    "研究事实必须依据本次工具回执或提供的研究证据，标明来源、观测时间和限制。"
+    "区分工具证据与其他角色的判断；重复引用同一来源不是独立证据。"
+    "禁止编造数值、心算技术指标、推测缺失信息或将样本作为真实行情。"
+    "证据不足时明确说明缺口，不把无法判断当作中性、偏多或偏空判断；未知数量不能填零。"
+    "保留指标名称、统计期间、分母和单位；累计不等于单季，减少数量不等于净减少。"
+    "本角色仅参与研究，不执行交易或发布信号。\n\n"
+)
+
+
 class DebateTeamStrategy:
     name = "debate_team"
 
-    def run(self, state: RunState) -> MultiAgentRunResult:
+    def run(self, state: RunState, *, plan_asset: MultiAgentPlanAsset | None = None,
+            inputs: ResearchInputs | None = None) -> MultiAgentRunResult:
         plan = state.team.plan
         app_config = state.config or state.stack.config
         try:
-            plan_asset = load_multi_agent_plan_asset(state.team.id, plan)
+            plan_asset = plan_asset or load_multi_agent_plan_asset(state.team.id, plan)
             _validate_plan_asset(plan_asset, strategy=self.name)
         except PlanAssetError as exc:
             return _error_result(
@@ -73,18 +92,29 @@ class DebateTeamStrategy:
                 warning=str(exc),
             )
 
+        publications = {}
         reports: list[str] = []
         warnings: list[str] = []
+        decisions: list[dict[str, Any]] = []
+        receipts: list[dict[str, Any]] = []
+        assessments: list[dict[str, Any]] = []
+        analyst_drafts: list[dict[str, Any]] = []
         for symbol in symbols:
             state.record("multi_agent.symbol_started", {"symbol": symbol})
-            report, incomplete_reasons = _run_symbol_debate(
+            report, incomplete_reasons, decision, symbol_receipts, symbol_assessments, drafts, verification = _run_symbol_debate(
                 state,
                 plan_asset=plan_asset,
                 symbol=symbol,
                 client=client,
                 app_config=app_config,
+                inputs=inputs,
             )
+            publications[symbol] = {"verification": verification}
             warnings.extend(incomplete_reasons)
+            receipts.extend(symbol_receipts)
+            assessments.extend({"symbol": symbol, **item} for item in symbol_assessments)
+            analyst_drafts.append({"symbol": symbol, "outputs": drafts})
+            decisions.append({"symbol": symbol, **decision.model_dump(mode="json")})
             if len(symbols) > 1:
                 report = f"# {symbol}\n\n{report}"
             reports.append(report)
@@ -93,14 +123,22 @@ class DebateTeamStrategy:
                 {"symbol": symbol, "bytes": len(report.encode("utf-8"))},
             )
 
-        output = "\n\n---\n\n".join(reports)
+        from trade_compass_agent.runtime.report_contract import combine_verifications
+        payload = {
+            "verification": combine_verifications(publications),
+            "report_markdown": "\n\n---\n\n".join(reports),
+            "decisions": decisions,
+            "research_evidence": {"schema_version": 1, "receipts": receipts},
+            "analyst_assessments": {"schema_version": 1, "items": assessments},
+            "metadata": {"plan_asset": plan_asset.id, "plan_asset_version": plan_asset.version},
+        }
         warnings = list(dict.fromkeys(warnings))
+        payload.update(status="needs_review" if warnings else "completed", warnings=warnings)
         if warnings:
             reason = "；".join(warnings)
-            output = json.dumps({"error": reason, "incomplete_reason": reason,
-                                 "report_markdown": output, "warnings": warnings}, ensure_ascii=False)
+            payload.update(error=reason, incomplete_reason=reason)
         return MultiAgentRunResult(
-            output=output,
+            output=json.dumps(payload, ensure_ascii=False),
             warnings=tuple(warnings),
             metadata={
                 "symbols": symbols,
@@ -108,6 +146,9 @@ class DebateTeamStrategy:
                 "plan": plan,
                 "plan_asset": plan_asset.id,
                 "plan_asset_version": plan_asset.version,
+                # Operational audit only; never included in the tool response or
+                # subsequent agents' context. Evaluation records raw calls too.
+                "analyst_drafts": analyst_drafts,
             },
         )
 
@@ -119,31 +160,61 @@ def _run_symbol_debate(
     symbol: str,
     client: ChatClient,
     app_config: AppConfig,
-) -> tuple[str, list[str]]:
-    context = str(state.metadata.get("context") or "")
-    if not context:
-        context = build_situation_summary(state.stack)
-
-    registry = ToolRegistry(state.stack, on_event=state.on_event)
+    inputs: ResearchInputs | None = None,
+) -> tuple[str, list[str], ResearchDecision, list[dict[str, Any]], list[dict], dict, dict]:
+    if inputs is None:
+        research_context = str(state.metadata.get("research_context") or "") or build_research_context(state.stack)
+        context = str(state.metadata.get("context") or "") or build_situation_summary(
+            state.stack, research_context=research_context,
+        )
+        policy = build_user_rules_block(
+            app_config.memory_dir, enabled=app_config.rules.enabled,
+            char_limit=app_config.rules.char_limit,
+        )
+        registry = ToolRegistry(state.stack, on_event=state.on_event)
+    else:
+        research_context, context = inputs.research_context, inputs.decision_context
+        policy, registry = inputs.policy_context, inputs.registry
+    policy = RESEARCH_GROUNDING_RULES + policy
+    registry = ResearchEvidence(registry, symbol, tuple(plan_asset.agents),
+                                tuple(plan_asset.stage_agents("research")))
     variables: dict[str, str] = {
         "symbol": symbol,
-        "context": context,
+        "context": research_context,
+        "policy_context": policy,
         "research_context": "",
         "rebuttal_context": "",
         "pm_verdict": "",
         "risk_challenge": "",
         "portfolio_state": "",
+        "analyst_contract": str(plan_asset.defaults.get("analyst_contract", "")),
     }
 
     research_reports = _run_research_stage(
         state,
         plan_asset=plan_asset,
         symbol=symbol,
-        context=context,
+        context=research_context,
         client=client,
         registry=registry,
         variables=variables,
     )
+    drafts, assessments = dict(research_reports), []
+    if variables["analyst_contract"] == "evidence_v1":
+        receipts = [*(inputs.frozen_receipts if inputs else ()), *registry.snapshot()]
+        for agent in _stage_agents(plan_asset, "research"):
+            role = agent.role or agent.id
+            if role not in research_reports or role not in assessment.DIMENSIONS:
+                continue
+            own_receipts = [r for r in receipts if r.get("agent") in {agent.id, "frozen_input"}
+                            and r.get("symbol") == symbol]
+            # Frozen sources are explicitly supplied to every role. Disabling
+            # live tools must not also revoke access to that shared evidence.
+            source_tools = {*agent.tools, *(r["tool"] for r in own_receipts if r.get("agent") == "frozen_input")}
+            item = assessment.assess(role, research_reports[role], own_receipts, source_tools)
+            assessments.append(item)
+            research_reports[role] = json.dumps({"report_markdown": assessment.render(item),
+                "incomplete_reason": item["incomplete_reason"]}, ensure_ascii=False)
     research_brief = _format_research(research_reports)
     variables["research_context"] = research_brief
 
@@ -151,7 +222,7 @@ def _run_symbol_debate(
         state,
         plan_asset=plan_asset,
         symbol=symbol,
-        context=context,
+        context=research_context,
         client=client,
         registry=registry,
         variables=variables,
@@ -159,6 +230,7 @@ def _run_symbol_debate(
     )
     debate_record = _format_debate(rounds)
     variables["rebuttal_context"] = debate_record
+    variables["context"] = context
 
     pm_verdict = _run_synthesis_stage(
         state,
@@ -173,7 +245,13 @@ def _run_symbol_debate(
     )
     variables["pm_verdict"] = pm_verdict
 
-    signal = _parse_verdict(symbol, pm_verdict)
+    incomplete_reasons = _incomplete_reasons([
+        *research_reports.values(), *(v for round in rounds for v in round.values()), pm_verdict,
+    ])
+    decision = parse_research_decision(pm_verdict)
+    if decision.status == "needs_review" and not _incomplete_agent_output(pm_verdict):
+        incomplete_reasons.append(decision.reasoning)
+    signal = decision.to_signal(symbol) if not incomplete_reasons else None
     risk_note = ""
     risk_challenge = pm_defense = ""
     if signal and _risk_stage_enabled(plan_asset) and signal.rating in (
@@ -192,14 +270,60 @@ def _run_symbol_debate(
         )
         if risk_challenge:
             risk_note += f"\n\n## 风控质询\n\n{_display_agent_output(risk_challenge)}"
+        incomplete_reasons.extend(_incomplete_reasons([risk_challenge, pm_defense]))
+        decision = parse_research_decision(pm_defense)
         if pm_defense:
-            risk_note += f"\n\n## PM 回应\n\n{_display_agent_output(pm_defense)}"
-            defense_signal = _parse_verdict(symbol, pm_defense)
-            if defense_signal:
-                signal = defense_signal
+            risk_note += f"\n\n## PM 回应\n\n{decision.render()}"
+        if decision.status == "needs_review" and not _incomplete_agent_output(pm_defense):
+            incomplete_reasons.append(decision.reasoning)
+        signal = decision.to_signal(symbol) if not incomplete_reasons else None
 
-    report = _format_report(research_reports, rounds, pm_verdict) + risk_note
-    if signal and signal.rating in (SignalRating.BUY, SignalRating.STRONG_BUY):
+    from trade_compass_agent.runtime.report_publication import publish_report, persist_publication
+    from trade_compass_agent.runtime.report_contract import Finding, verification_result
+
+    receipts = [*(inputs.frozen_receipts if inputs else ()), *registry.snapshot()]
+    draft = _format_report(research_reports, rounds, decision.render()) + risk_note
+    def compose(system, user):
+        check_execution_active()
+        from trade_compass_agent.llm.native import NativeAgentClient
+        messages = [ChatMessage(role="system", content=system), ChatMessage(role="user", content=user)]
+        if isinstance(client, NativeAgentClient):
+            def deny_tool(_call):
+                raise RuntimeError("报告核验不能执行工具")
+            reply = client.run_agent(messages, tools=[], execute_tool=deny_tool, max_calls=1)
+        else:
+            reply = client.complete(messages, tools=None)
+        return reply.content or ""
+    publication = publish_report(task=state.task, draft=draft,
+        tool_results=[(r["tool"], r["result"]) for r in receipts], current_tool_results=[],
+        run_scope=f"research:{symbol}:{uuid4().hex}", call=compose,
+        research_decision={"symbol": symbol, **decision.model_dump(mode="json")} if decision.status == "completed" else None)
+    if decision.status == "completed" and publication.artifact.get("research_decision") is None:
+        # A complete narrative cannot substitute for this producer's required
+        # directional decision, even when its rejected draft was withdrawn.
+        incomplete_reasons.append("研究决策尚未获准发布")
+    findings = [*publication.verification["findings"],
+                *(Finding("analysis", "research_incomplete", reason) for reason in dict.fromkeys(incomplete_reasons))]
+    verification = verification_result(findings, report=publication.verification["report"],
+        data=publication.verification["data"], execution=publication.verification["execution"],
+        rejected_items=publication.verification.get("rejected_items", ()))
+    publication.verification = publication.artifact["verification"] = verification
+    if verification["status"] != "complete":
+        publication.artifact["research_decision"] = None
+    if incomplete_reasons:
+        publication.text += "\n\n待核实事项：\n" + "\n".join("- " + reason for reason in dict.fromkeys(incomplete_reasons))
+    if inputs is None:
+        verification.update(persist_publication(app_config.data_dir, publication))
+    incomplete_reasons.extend(row["message"] for row in verification["findings"])
+    incomplete_reasons = list(dict.fromkeys(incomplete_reasons))
+    if incomplete_reasons:
+        decision = review_decision("；".join(incomplete_reasons))
+        signal = None
+    elif publication.artifact.get("research_decision"):
+        decision = ResearchDecision.model_validate({k: v for k, v in publication.artifact["research_decision"].items() if k != "symbol"})
+        signal = decision.to_signal(symbol)
+    report = publication.text
+    if inputs is None and signal and signal.rating in (SignalRating.BUY, SignalRating.STRONG_BUY):
         from trade_compass_agent.runtime.specialists.risk_controls import apply_risk_warnings
 
         warned = apply_risk_warnings(
@@ -210,13 +334,7 @@ def _run_symbol_debate(
         )
         if warned.reasoning != signal.reasoning:
             report += f"\n\n> **风险提示**: {warned.reasoning[len(signal.reasoning):]}"
-    incomplete_reasons = []
-    for output in [*research_reports.values(), *(v for round in rounds for v in round.values()),
-                   pm_verdict, risk_challenge, pm_defense]:
-        payload = _incomplete_agent_output(output)
-        if payload:
-            incomplete_reasons.append(str(payload["incomplete_reason"]))
-    return report, incomplete_reasons
+    return report, incomplete_reasons, decision, receipts, assessments, drafts, verification
 
 
 def _run_research_stage(
@@ -262,7 +380,7 @@ def _run_research_stage(
             registry=registry,
             agent=agent,
             variables=variables,
-            user_content=f"## 市场情境\n{context}\n\n请分析 {symbol}。",
+            user_content=f"## 市场情境\n{context}\n\n## 研究任务\n{state.task}\n\n请分析 {symbol}。",
             max_rounds=_int_default(plan_asset, "analyst_max_tool_rounds", 4),
             on_event=_emit,
         )
@@ -282,7 +400,7 @@ def _run_research_stage(
         return agent.role or agent.id, output
 
     with ThreadPoolExecutor(max_workers=max(1, min(len(agents), 4))) as pool:
-        futures = [pool.submit(copy_context().run, _run, agent) for agent in agents]
+        futures = {pool.submit(copy_context().run, _run, agent): agent for agent in agents}
         for future in as_completed(futures):
             try:
                 label, output = future.result()
@@ -293,11 +411,13 @@ def _run_research_stage(
                 raise
             except Exception as exc:
                 check_execution_active()
-                label = "agent_error"
+                agent = futures[future]
+                label = agent.role or agent.id
                 output = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
             results[label] = output
     check_execution_active()
-    return results
+    # Completion timing must not change the context order seen by later roles.
+    return {agent.role or agent.id: results[agent.role or agent.id] for agent in agents}
 
 
 def _run_debate_stage(
@@ -317,8 +437,12 @@ def _run_debate_stage(
     rounds: list[dict[str, str]] = []
     for round_index in range(_int_default(plan_asset, "max_debate_rounds", 2)):
         current: dict[str, str] = {}
-        variables["rebuttal_context"] = _format_debate(rounds)
         for agent in agents:
+            # The normal plan retains independent first opinions. An evaluation
+            # variant can then challenge the latest, concrete opposing claims.
+            challenge = plan_asset.defaults.get("debate_mode") == "challenge" and round_index > 0
+            visible_rounds = [*rounds, current] if challenge and current else rounds
+            variables["rebuttal_context"] = _format_debate(visible_rounds)
             output = _run_agent(
                 client=client,
                 registry=registry,
@@ -326,9 +450,11 @@ def _run_debate_stage(
                 variables=variables,
                 user_content=(
                     f"## 市场情境\n{context}\n\n"
+                    f"## 研究任务\n{state.task}\n\n"
                     f"{research_brief}\n\n"
-                    f"{_format_debate(rounds)}\n\n"
+                    f"{_format_debate(visible_rounds)}\n\n"
                     f"请完成第 {round_index + 1} 轮观点。"
+                    + ("针对对方最新的具体主张，列出反证、仍未解决的争点和可改变结论的证据；不要重复口号。" if challenge else "")
                 ),
                 max_rounds=_int_default(plan_asset, "debater_max_tool_rounds", 3),
                 on_event=state.on_event,
@@ -363,6 +489,7 @@ def _run_synthesis_stage(
         variables=variables,
         user_content=(
             f"## 市场情境\n{context}\n\n"
+            f"## 研究任务\n{state.task}\n\n"
             f"{research_brief}\n\n"
             f"{debate_record}\n\n"
             f"请给出 {symbol} 的最终判决。"
@@ -390,6 +517,8 @@ def _run_risk_stage(
         portfolio_state = registry.execute("analyze_portfolio", {})
     except Exception as exc:
         portfolio_state = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
+    if isinstance(registry, ResearchEvidence):
+        registry.record("risk_context", "analyze_portfolio", {}, portfolio_state)
     variables["portfolio_state"] = portfolio_state
     variables["pm_verdict"] = pm_verdict
 
@@ -438,21 +567,39 @@ def _run_agent(
     on_event: Callable[[TurnEvent], None] | None,
 ) -> str:
     check_execution_active()
+    if isinstance(registry, ResearchEvidence):
+        user_content += registry.context_for(agent.id)
     messages = [
-        ChatMessage(role="system", content=_render(agent.prompt, variables)),
+        ChatMessage(role="system", content=variables.get("policy_context", "") + "\n\n" + _render(agent.prompt, variables)),
         ChatMessage(role="user", content=user_content),
     ]
+    if variables.get("analyst_contract") == "evidence_v1" and agent.role in assessment.DIMENSIONS:
+        messages[0] = ChatMessage(role="system", content=messages[0].content + assessment.output_contract(agent.role))
     tool_schemas = _tool_schemas(registry, set(agent.tools))
 
     def _emit(event: str, data: dict[str, Any]) -> None:
         if on_event:
             on_event(TurnEvent(event=event, data={**data, "agent": agent.id}))
 
+    def execute(name: str, args: dict[str, Any]) -> str:
+        try:
+            result = _execute_tool(registry, agent, name, args)
+        except (TurnInterruptedError, LLMExecutionCancelled):
+            raise
+        except Exception as exc:
+            check_execution_active()
+            result = json.dumps({"error": f"{type(exc).__name__}: {exc}", "tool": name}, ensure_ascii=False)
+        if isinstance(registry, ResearchEvidence):
+            receipt_id = registry.record(agent.id, name, args, result)
+            if variables.get("analyst_contract") == "evidence_v1" and agent.role in assessment.DIMENSIONS:
+                return json.dumps({"receipt_id": receipt_id, "tool": name, "result": result}, ensure_ascii=False)
+        return result
+
     result = run_react_loop(
         client=client,
         messages=messages,
         tool_schemas=tool_schemas,
-        execute_tool=lambda name, args: _execute_tool(registry, agent, name, args),
+        execute_tool=execute,
         max_rounds=max_rounds,
         on_tool_event=_emit,
     )
@@ -499,6 +646,8 @@ def _stage_agents(
 
 
 def _incomplete_agent_output(output: str) -> dict | None:
+    if not output.strip():
+        return {"incomplete_reason": "专家任务未完成：未返回研究结果。"}
     try:
         payload = json.loads(output)
     except (TypeError, ValueError):
@@ -512,9 +661,20 @@ def _incomplete_agent_output(output: str) -> dict | None:
     return None
 
 
+def _incomplete_reasons(outputs: list[str]) -> list[str]:
+    return [str(payload["incomplete_reason"]) for output in outputs
+            if (payload := _incomplete_agent_output(output))]
+
+
 def _display_agent_output(output: str) -> str:
     payload = _incomplete_agent_output(output)
     if payload is None:
+        try:
+            item = json.loads(output)
+            if isinstance(item, dict) and set(item) == {"report_markdown", "incomplete_reason"}:
+                return item["report_markdown"]
+        except (ValueError, TypeError):
+            pass
         return output
     return f"{payload.get('report_markdown', '')}\n\n{payload['incomplete_reason']}".strip()
 
@@ -561,61 +721,7 @@ def _format_debate(rounds: list[dict[str, str]]) -> str:
 
 
 def _parse_verdict(symbol: str, verdict: str) -> TradingSignal | None:
-    if not verdict.strip():
-        return None
-
-    rating_match = re.search(
-        r"Final Rating\*\*:\s*(strong_buy|buy|hold|sell|strong_sell)|Final Rating:\s*(strong_buy|buy|hold|sell|strong_sell)",
-        verdict,
-        re.I,
-    )
-    confidence_match = re.search(r"Confidence\*\*:\s*([0-9.]+)|Confidence:\s*([0-9.]+)", verdict, re.I)
-    entry_match = re.search(r"Entry Price\*\*:\s*([0-9.]+|N/A)|Entry Price:\s*([0-9.]+|N/A)", verdict, re.I)
-    stop_match = re.search(r"Stop Loss\*\*:\s*([0-9.]+|N/A)|Stop Loss:\s*([0-9.]+|N/A)", verdict, re.I)
-    target_match = re.search(r"Target Price\*\*:\s*([0-9.]+|N/A)|Target Price:\s*([0-9.]+|N/A)", verdict, re.I)
-    reasoning_match = re.search(r"Reasoning\*\*:\s*(.+)|Reasoning:\s*(.+)", verdict, re.I | re.S)
-
-    rating_text = _first_match(rating_match)
-    rating = SignalRating(rating_text.lower()) if rating_text else parse_signal_rating(verdict)
-    confidence_text = _first_match(confidence_match)
-    confidence = float(confidence_text) if confidence_text else 0.5
-
-    entry = _parse_price(_first_match(entry_match))
-    stop = _parse_price(_first_match(stop_match))
-    target = _parse_price(_first_match(target_match))
-    rr = round((target - entry) / (entry - stop), 2) if entry and stop and target and entry != stop else None
-    reasoning = (_first_match(reasoning_match) or verdict).strip()
-
-    return TradingSignal(
-        symbol=symbol,
-        rating=rating,
-        confidence=max(0.0, min(1.0, confidence)),
-        entry_price=entry,
-        stop_loss=stop,
-        target_price=target,
-        risk_reward_ratio=rr,
-        reasoning=reasoning,
-        source_specialist="debate_team",
-        source_tools=["multi_agent_debate"],
-    )
-
-
-def _first_match(match: re.Match[str] | None) -> str:
-    if match is None:
-        return ""
-    for item in match.groups():
-        if item:
-            return item.strip()
-    return ""
-
-
-def _parse_price(value: str) -> float | None:
-    if not value or value.upper() == "N/A":
-        return None
-    try:
-        return float(value)
-    except ValueError:
-        return None
+    return parse_research_decision(verdict).to_signal(symbol)
 
 
 def _render(template: str, variables: dict[str, str]) -> str:
@@ -651,6 +757,11 @@ def _validate_plan_asset(
     *,
     strategy: str,
 ) -> None:
+    contract = plan_asset.defaults.get("analyst_contract", "")
+    if contract not in {"", "evidence_v1"}:
+        raise PlanAssetError(f"unsupported analyst contract: {contract}")
+    if contract and any(agent.role not in assessment.DIMENSIONS for agent in _stage_agents(plan_asset, "research")):
+        raise PlanAssetError("analyst contract requires a supported research role")
     if plan_asset.strategy != strategy:
         raise PlanAssetError(
             f"plan asset {plan_asset.id} declares {plan_asset.strategy}, expected {strategy}"
@@ -679,7 +790,9 @@ def _error_result(
 
 
 def _extract_symbols(task: str) -> list[str]:
-    codes = re.findall(r"\b(\d{6})\b", task)
+    # Chinese prose may touch the code; decimal amounts and fractional seconds
+    # are not additional instruments in a time-bounded research task.
+    codes = re.findall(r"(?<![A-Za-z0-9_.])(\d{6})(?![A-Za-z0-9_]|\.\d)", task)
     if codes:
         return list(dict.fromkeys(codes))
     parts = [p.strip() for p in task.replace(",", " ").split() if p.strip()]

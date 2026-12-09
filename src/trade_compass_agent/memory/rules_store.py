@@ -8,6 +8,9 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+from trade_compass_agent.concurrency import file_transaction
 
 ENTRY_DELIMITER = "\n§\n"
 DEFAULT_RULES_CHAR_LIMIT = 4000
@@ -35,7 +38,14 @@ class RulesStore:
         self._char_limit = char_limit
         self._dir.mkdir(parents=True, exist_ok=True)
 
+    def transaction(self):
+        return file_transaction(self._dir / ".rules.lock")
+
     def read_for_prompt(self) -> str:
+        with self.transaction():
+            return self._read_for_prompt()
+
+    def _read_for_prompt(self) -> str:
         entries = self._parse_entries(self._read_rules())
         meta_by_hash: dict[str, list[dict[str, Any]]] = {}
         for item in self._load_meta():
@@ -43,15 +53,16 @@ class RulesStore:
 
         enabled_entries: list[str] = []
         for text in entries:
-            h = _content_hash(text)
-            item = meta_by_hash.get(h, [{}]).pop(0)
+            matches = meta_by_hash.get(_content_hash(text), [])
+            item = matches.pop(0) if matches else {}
             if bool(item.get("enabled", True)):
                 enabled_entries.append(text)
         return ENTRY_DELIMITER.join(enabled_entries).strip()
 
     def list_entries(self) -> list[RuleEntry]:
-        entries = self._parse_entries(self._read_rules())
-        meta = self._reconcile_meta(entries)
+        with self.transaction():
+            entries = self._parse_entries(self._read_rules())
+            meta = self._reconcile_meta(entries)
         return [
             RuleEntry(
                 id=str(item.get("id", _entry_id(text))),
@@ -65,6 +76,9 @@ class RulesStore:
             for text, item in zip(entries, meta, strict=False)
         ]
 
+    def read_document(self) -> str:
+        return self._read_rules()
+
     def chars_used(self) -> int:
         return len(self._read_rules())
 
@@ -75,42 +89,69 @@ class RulesStore:
     def version(self) -> str:
         content = self._read_rules()
         mtime = self._rules_file.stat().st_mtime_ns if self._rules_file.exists() else 0
-        return f"{mtime:x}-{_content_hash(content)}"
+        meta_mtime = self._meta_file.stat().st_mtime_ns if self._meta_file.exists() else 0
+        return f"{mtime:x}-{_content_hash(content)}-{meta_mtime:x}"
 
     def add(self, text: str, *, actor: str) -> dict[str, Any]:
         self._require_human(actor)
         text = text.strip()
         if not text:
             return {"ok": False, "error": "Empty rule"}
-        entries = self._parse_entries(self._read_rules())
-        entries.append(text)
-        return self._replace_entries(entries, actor=actor)
+        with self.transaction():
+            entries = self._parse_entries(self._read_rules())
+            entries.append(text)
+            return self._replace_entries(entries, actor=actor)
 
     def replace(self, entry_id: str, text: str, *, actor: str) -> dict[str, Any]:
         self._require_human(actor)
         text = text.strip()
         if not text:
             return {"ok": False, "error": "Empty rule"}
-        entries = self.list_entries()
-        for idx, entry in enumerate(entries):
-            if entry.id == entry_id:
-                raw = [item.text for item in entries]
-                raw[idx] = text
-                return self._replace_entries(raw, actor=actor, preserve_ids={idx: entry.id})
-        return {"ok": False, "error": f"Rule not found: {entry_id}"}
+        with self.transaction():
+            entries = self.list_entries()
+            for idx, entry in enumerate(entries):
+                if entry.id == entry_id:
+                    replacement = self._parse_entries(text)
+                    if not replacement:
+                        return {"ok": False, "error": "Empty rule"}
+                    raw = [item.text for item in entries]
+                    raw[idx:idx + 1] = replacement
+                    preserve_ids = {
+                        i if i <= idx else i + len(replacement) - 1: item.id
+                        for i, item in enumerate(entries)
+                    }
+                    return self._replace_entries(raw, actor=actor, preserve_ids=preserve_ids)
+            return {"ok": False, "error": f"Rule not found: {entry_id}"}
+
+    def set_enabled(self, entry_id: str, enabled: bool, *, actor: str) -> dict[str, Any]:
+        self._require_human(actor)
+        with self.transaction():
+            entries = self._reconcile_meta(self._parse_entries(self._read_rules()))
+            for entry in entries:
+                if entry["id"] == entry_id:
+                    if bool(entry["enabled"]) != enabled:
+                        entry.update(enabled=enabled, updated_by=actor, updated_at=_now())
+                        self._save_meta(entries)
+                    return {"ok": True, "version": self.version()}
+            return {"ok": False, "error": f"Rule not found: {entry_id}"}
 
     def remove(self, entry_id: str, *, actor: str) -> dict[str, Any]:
         self._require_human(actor)
-        entries = self.list_entries()
-        kept = [entry.text for entry in entries if entry.id != entry_id]
-        if len(kept) == len(entries):
-            return {"ok": False, "error": f"Rule not found: {entry_id}"}
-        return self._replace_entries(kept, actor=actor)
+        with self.transaction():
+            entries = self.list_entries()
+            kept = [entry for entry in entries if entry.id != entry_id]
+            if len(kept) == len(entries):
+                return {"ok": False, "error": f"Rule not found: {entry_id}"}
+            return self._replace_entries(
+                [entry.text for entry in kept], actor=actor,
+                preserve_ids={i: entry.id for i, entry in enumerate(kept)},
+            )
 
     def replace_all(self, content: str, *, actor: str) -> dict[str, Any]:
         self._require_human(actor)
-        entries = self._parse_entries(content)
-        return self._replace_entries(entries, actor=actor)
+        with self.transaction():
+            entries = self._parse_entries(content)
+            return self._replace_entries(entries, actor=actor)
 
     def _replace_entries(
         self,
@@ -125,8 +166,16 @@ class RulesStore:
                 "ok": False,
                 "error": f"Would exceed rules limit ({len(content)}/{self._char_limit} chars).",
             }
+        previous = self._rules_file.read_text(encoding="utf-8") if self._rules_file.exists() else None
         self._atomic_write(self._rules_file, content)
-        self._save_meta_for_entries(self._parse_entries(content), actor=actor, preserve_ids=preserve_ids)
+        try:
+            self._save_meta_for_entries(self._parse_entries(content), actor=actor, preserve_ids=preserve_ids)
+        except Exception:
+            if previous is None:
+                self._rules_file.unlink()
+            else:
+                self._atomic_write(self._rules_file, previous)
+            raise
         return {
             "ok": True,
             "entries": len(self._parse_entries(content)),
@@ -158,6 +207,7 @@ class RulesStore:
                 changed = True
             reconciled.append(item)
 
+        self._ensure_unique_ids(reconciled)
         if changed or reconciled != existing:
             self._save_meta(reconciled)
         return reconciled
@@ -173,9 +223,12 @@ class RulesStore:
         old = self._load_meta()
         old_by_hash: dict[str, list[dict[str, Any]]] = {}
         old_by_id: dict[str, dict[str, Any]] = {}
+        retained_ids = set(preserve_ids.values())
         for item in old:
-            old_by_hash.setdefault(str(item.get("content_hash", "")), []).append(item)
-            old_by_id[str(item.get("id", ""))] = item
+            entry_id = str(item.get("id", ""))
+            if entry_id not in retained_ids:
+                old_by_hash.setdefault(str(item.get("content_hash", "")), []).append(item)
+            old_by_id[entry_id] = item
 
         meta: list[dict[str, Any]] = []
         now = _now()
@@ -189,6 +242,7 @@ class RulesStore:
                     entry_id=preserve_ids[idx],
                     created_at=str(preserved.get("created_at", "")),
                     updated_at=now,
+                    enabled=bool(preserved.get("enabled", True)),
                 )
             elif old_by_hash.get(h):
                 item = dict(old_by_hash[h].pop(0))
@@ -196,7 +250,16 @@ class RulesStore:
             else:
                 item = _meta_item(text, actor=actor, updated_at=now)
             meta.append(item)
+        self._ensure_unique_ids(meta)
         self._save_meta(meta)
+
+    @staticmethod
+    def _ensure_unique_ids(entries: list[dict[str, Any]]) -> None:
+        seen = set()
+        for entry in entries:
+            if entry["id"] in seen:
+                entry["id"] = "rule_" + uuid4().hex[:12]
+            seen.add(entry["id"])
 
     def _load_meta(self) -> list[dict[str, Any]]:
         if not self._meta_file.is_file():
@@ -255,13 +318,14 @@ def _meta_item(
     entry_id: str | None = None,
     created_at: str | None = None,
     updated_at: str | None = None,
+    enabled: bool = True,
 ) -> dict[str, Any]:
     now = _now()
     return asdict(
         RuleEntry(
             id=entry_id or _entry_id(text),
             text=text,
-            enabled=True,
+            enabled=enabled,
             updated_by=actor,
             created_at=now if created_at is None else created_at,
             updated_at=updated_at or now,

@@ -10,7 +10,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sqlite3
 import threading
+from collections.abc import Callable
+from functools import partial
 import time
 from datetime import date
 from typing import Any
@@ -24,7 +27,7 @@ from trade_compass_agent.ops.job_definition import (
 from trade_compass_agent.ops.hooks import HookContext, HookRegistry, SkipJobError
 from trade_compass_agent.ops.reflection import JobReflection
 from trade_compass_agent.ops.run_content import extract_analysis_from_workflow_output, workflow_run_message
-from trade_compass_agent.ops.run_store import RunRecord, SqliteRunStore
+from trade_compass_agent.ops.run_store import OVERLAP_SKIP_REASON, RunRecord, SqliteRunStore
 
 logger = logging.getLogger(__name__)
 
@@ -54,23 +57,65 @@ class JobExecutor:
         as_of: date | None = None,
     ) -> RunRecord:
         run = self.run_store.create_run(job.id, trigger=trigger)
+        reason = self._preflight_skip_reason(job, trigger, as_of)
+        if reason is not None:
+            self.run_store.skip_run(run, reason=reason)
+            return run
+        if not self.run_store.start_run_if_idle(run):
+            self.run_store.skip_run(run, reason=OVERLAP_SKIP_REASON)
+            return run
+        return await self.execute_admitted(job, run, reflection_context=reflection_context, as_of=as_of)
 
+    def admit_scheduled_slot(
+        self, job: JobDefinition, claim: Callable[[sqlite3.Connection], bool], *, as_of: date | None,
+    ) -> RunRecord | None:
+        reason = self._preflight_skip_reason(job, "scheduler", as_of)
+        return self.run_store.admit_scheduled_run(job.id, claim, skip_reason=reason)
+
+    def _preflight_skip_reason(self, job: JobDefinition, trigger: str, as_of: date | None) -> str | None:
         from trade_compass_agent.ops.autonomous_trading import JOB_ID, skip_reason
         if job.id == JOB_ID:
             reason = skip_reason(self.config.data_dir)
             if reason:
-                self.run_store.skip_run(run, reason=reason)
-                return run
+                return reason
+        if trigger not in {"api", "cli"} and job.trading_day_only and not _is_trading_day(as_of):
+            return "非交易日"
+        return None
 
-        if trigger not in {"api", "cli"} and job.trading_day_only and not _is_trading_day():
-            self.run_store.skip_run(run, reason="非交易日")
-            return run
-
-        if not self.run_store.start_run_if_idle(run):
-            self.run_store.skip_run(run, reason="同一 Job 正在运行（overlap guard）")
-            return run
-
+    async def execute_admitted(self, job: JobDefinition, run: RunRecord, *,
+                               reflection_context: str | None = None, as_of: date | None = None) -> RunRecord:
+        """Run the workflow for the worker that admitted the job."""
+        trigger = run.trigger
         deadline = time.monotonic() + job.timeout_seconds
+        weekly_delivery = None
+        if trigger == "scheduler" and job.id == "weekly" and job.workflow_id == "weekend_review":
+            from trade_compass_agent.bots.weekly_review import enqueue, market_now
+
+            at = market_now()
+            as_of = as_of or at.date()
+            if as_of == at.date() and "web_log" in job.delivery.channels:
+                weekly_delivery = partial(enqueue, run_id=run.id, cutoff=at)
+        ctx = StepContext(config=self.config, date=as_of or date.today(),
+                          reflection_context=reflection_context, job_id=job.id, run_id=run.id)
+        if job.workflow_id:
+            from trade_compass_agent.bots.workflow import bindings_for_job
+            from trade_compass_agent.runtime.workflows.engine import load_workflow_assets
+            from trade_compass_agent.runtime.workflows.inspection import save_definition
+            try:
+                ctx.workflow_assignments = {key: {**value, 'parent_run_id': run.id}
+                                            for key, value in bindings_for_job(self.config.data_dir, job.id).items()}
+                manifest = load_workflow_assets().get(job.workflow_id)
+                if manifest:
+                    directory = self.config.data_dir / 'workflow_runs' / run.id
+                    directory.mkdir(parents=True, exist_ok=True)
+                    save_definition(directory, manifest, ctx.workflow_assignments)
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {exc}'
+                self.run_store.fail_run(run, error=error, message='任务流程准备失败，尚未执行研究。',
+                                        on_finished=weekly_delivery)
+                self.hooks.fire(HookContext(job=job, run=run, phase='on_failure', ctx=ctx, error=error))
+                self.hooks.fire(HookContext(job=job, run=run, phase='post_job', ctx=ctx))
+                return run
 
         # Resolve stale pending reflections, then inject past lessons
         if job.agent_session:
@@ -105,7 +150,7 @@ class JobExecutor:
                 await asyncio.to_thread(bounded_reflections)
             except (LLMExecutionCancelled, TimeoutError):
                 stopped.set()
-                self.run_store.timeout_run(run)
+                self.run_store.timeout_run(run, on_finished=weekly_delivery)
                 return run
             except asyncio.CancelledError:
                 stopped.set()
@@ -118,13 +163,7 @@ class JobExecutor:
                     sanitize=self.config.memory.recall.sanitize_reflections,
                 ) or None
 
-        ctx = StepContext(
-            config=self.config,
-            date=as_of or date.today(),
-            reflection_context=reflection_context,
-            job_id=job.id,
-            run_id=run.id,
-        )
+        ctx.reflection_context = reflection_context
 
         hook_ctx = HookContext(job=job, run=run, phase="pre_job", ctx=ctx)
         try:
@@ -140,7 +179,8 @@ class JobExecutor:
             self.hooks.fire(HookContext(job=job, run=run, phase="post_job", ctx=ctx))
             return run
 
-        await self._execute_workflow_job(job, run, ctx, trigger, deadline)
+        delivery_options = {"weekly_delivery": weekly_delivery} if weekly_delivery is not None else {}
+        await self._execute_workflow_job(job, run, ctx, trigger, deadline, **delivery_options)
         self.hooks.fire(HookContext(job=job, run=run, phase="post_job", ctx=ctx))
         return run
 
@@ -151,6 +191,8 @@ class JobExecutor:
         ctx: StepContext,
         trigger: str,
         deadline: float,
+        *,
+        weekly_delivery=None,
     ) -> None:
         from trade_compass_agent.runtime.workflows.engine import run_workflow_asset_by_id
         from trade_compass_agent.llm.providers import llm_request_deadline
@@ -166,6 +208,7 @@ class JobExecutor:
                     job.workflow_id, workflow_inputs, config=self.config,
                     data_dir=self.config.data_dir, trigger=f"{trigger}:{job.id}",
                     run_id=run.id, cancel_event=cancel_event,
+                    _bot_assignments=ctx.workflow_assignments,
                 )
 
         def bounded_workflow():
@@ -191,6 +234,7 @@ class JobExecutor:
                 "run_id": output.get("run_id"),
                 "artifact_id": output.get("artifact_id"),
                 "warnings": output.get("warnings", []),
+                "verification": output.get("verification", {}),
                 "trace_path": str(self.config.data_dir / "workflow_runs" / run.id / "trace.jsonl"),
                 "schedule_binding": {
                     "job_id": job.id,
@@ -207,6 +251,18 @@ class JobExecutor:
             message = workflow_run_message(job.workflow_id, output, analysis)
             ctx.upstream["workflow"] = StepOutput(message=message, data=data)
             artifact = _first_artifact_path(self.config.data_dir, run.id)
+            completion = {}
+            if weekly_delivery and (output.get("degraded") or not job.delivery.silent_on_success):
+                completion["on_finished"] = weekly_delivery
+            if (trigger == "scheduler" and job.id == "premarket" and job.workflow_id == "premarket_briefing"
+                    and "web_log" in job.delivery.channels and (output.get("degraded") or not job.delivery.silent_on_success)):
+                from trade_compass_agent.bots.premarket import enqueue
+
+                payload = output.get("data")
+                calendar = payload.get("corporate_calendar") if isinstance(payload, dict) else None
+                if isinstance(calendar, dict) and calendar.get("state") in {"observed", "not_needed", "sample"}:
+                    completion["on_finished"] = partial(enqueue, run_id=run.id, calendar=calendar,
+                                                        complete=not output.get("degraded"))
             if output.get("degraded"):
                 degradation_error = str(output.get("error") or message or "workflow degraded")
                 self.run_store.degrade_run(
@@ -214,9 +270,10 @@ class JobExecutor:
                     error=degradation_error,
                     message=message,
                     artifact=artifact,
+                    **completion,
                 )
             else:
-                self.run_store.complete_run(run, message=message, artifact=artifact)
+                self.run_store.complete_run(run, message=message, artifact=artifact, **completion)
             if job.agent_session and not output.get("degraded"):
                 self.reflection.store_pending(job.id, run.id, predictions={"workflow": output}, summary=run.message)
         except asyncio.TimeoutError:
@@ -226,7 +283,7 @@ class JobExecutor:
             except Exception:
                 pass
             self.run_store.fail_step(step_rec, error=f"Workflow {job.workflow_id} timed out")
-            self.run_store.timeout_run(run)
+            self.run_store.timeout_run(run, on_finished=weekly_delivery)
             self.hooks.fire(HookContext(job=job, run=run, phase="on_failure", ctx=ctx, error="timeout"))
         except asyncio.CancelledError:
             cancel_event.set()
@@ -240,7 +297,7 @@ class JobExecutor:
             raise
         except Exception as exc:
             self.run_store.fail_step(step_rec, error=str(exc))
-            self.run_store.fail_run(run, error=str(exc), message=f"Workflow 执行失败: {exc}")
+            self.run_store.fail_run(run, error=str(exc), message=f"Workflow 执行失败: {exc}", on_finished=weekly_delivery)
             self.hooks.fire(HookContext(job=job, run=run, phase="on_failure", ctx=ctx, error=str(exc)))
 
 def _workflow_job_inputs(job: JobDefinition, run: RunRecord, ctx: StepContext) -> dict[str, Any]:
@@ -273,6 +330,6 @@ def _first_artifact_path(data_dir, run_id: str) -> str | None:
     return None
 
 
-def _is_trading_day() -> bool:
+def _is_trading_day(day: date | None = None) -> bool:
     from trade_compass_agent.ops.trading_calendar import is_trading_day
-    return is_trading_day()
+    return is_trading_day(day)

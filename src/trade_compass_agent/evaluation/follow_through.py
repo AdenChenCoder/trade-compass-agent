@@ -125,7 +125,11 @@ def _first_bar_on_or_after(bars: list[Bar], target_date: date) -> int | None:
 def _return_at(future: list[Bar], entry_close: float, days: int) -> float | None:
     if entry_close <= 0 or len(future) < days:
         return None
-    return round((future[days - 1].close - entry_close) / entry_close, 4)
+    return closing_return(entry_close, future[days - 1].close)
+
+
+def closing_return(entry_close: float, measured_close: float) -> float:
+    return round((measured_close - entry_close) / entry_close, 4)
 
 
 def _max_runup(future: list[Bar], entry_close: float) -> float | None:
