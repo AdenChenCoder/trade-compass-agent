@@ -171,6 +171,30 @@ if pwa_mode or peer_mode:
             runs.complete_run(run, message='任务推送验证：手机页面资源检查完成。')
         DeliveryRouter(cfg).deliver(run, DeliveryConfig())
         return JSONResponse({'run_id': run.id, 'notice': notifications_payload(cfg, 1)[0].model_dump()})
+    async def fixture_attention(request):
+        from uuid import uuid4
+
+        from trade_compass_agent.bots.models import Action, MessageInput
+        from trade_compass_agent.bots.store import BotService
+        from trade_compass_agent.config import load_app_config
+
+        cfg = load_app_config()
+        bots = BotService(cfg.data_dir, cfg.memory_dir)
+        primary = bots.ensure_primary_bot()
+        request_id = uuid4().hex
+        if request.query_params.get("kind") == "responsibility":
+            bots.send(primary, MessageInput(request_id=request_id, content="持续观察平安银行的新公告。"))
+            action = Action(kind="create_responsibility", responsibility={
+                "objective": "持续观察平安银行公告", "trigger": {"kind": "announcement", "symbol": "000001"},
+            })
+        else:
+            bots.send(primary, MessageInput(request_id=request_id, content="帮我确定研究窗口。"))
+            action = Action(kind="ask_user", title="确认观察窗口", question="是否采用 20 个交易日的观察窗口？",
+                            choices=["采用 20 日", "改为 60 日"])
+        bots.finish(bots.claim("coordinate"), action)
+        attention = next(row for row in bots.snapshot(primary)["attentions"] if row["state"] == "open")
+        return JSONResponse({"bot_id": primary, "attention_id": attention["id"]})
+    app.router.routes.insert(0, Route('/test/bot-attention', fixture_attention, methods=['POST']))
     app.router.routes.insert(0, Route('/test/task', fixture_task, methods=['POST']))
 else:
     app.router.routes.insert(0, Mount("/phone", app=StaticFiles(directory=Path(__file__).parents[1] / "dist", html=True)))

@@ -5,14 +5,14 @@ import { expect, it, vi } from 'vitest';
 import { TaskMessages, type Notice } from './TaskMessages';
 
 it.each([
-  ['failed', 'warning', '任务失败', 'error'],
+  ['failed', 'warning', '执行失败', 'error'],
   ['timed_out', 'warning', '任务超时', 'error'],
-  ['degraded', 'warning', '结果不完整', 'warning'],
+  ['degraded', 'warning', '部分完成', 'warning'],
   ['completed', 'info', '任务结果', ''],
   [null, 'warning', '提醒', 'warning'],
   [null, 'critical', '提醒', 'warning'],
   [null, 'info', '任务结果', ''],
-  [null, 'error', '任务失败', 'error'],
+  [null, 'error', '执行失败', 'error'],
 ])('renders task status %s and severity %s without treating ordinary warnings as failures', async (task_status, severity, label, tone) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const element = document.createElement('div'); document.body.append(element);

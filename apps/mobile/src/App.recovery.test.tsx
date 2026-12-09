@@ -4,9 +4,12 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from './App';
+import * as notificationNavigation from './notification-navigation';
 
 const computer = { connected: true, endpoint: location.origin, computer_id: 'original' };
 const prefix = 'compass.v1.original.';
+const primaryBot = { id: 'primary', is_primary: true, spec: { name: '罗盘幕僚' }, lifecycle: 'active' };
+const specialist = { id: 'specialist', is_primary: false, spec: { name: '复核专员' }, lifecycle: 'active' };
 const session = { session_id: 'session-one', title: '原会话', preview: '原始内容', updated_at: '2026-09-14' };
 const page = { session_id: session.session_id, title: session.title, has_active_turn: false,
   messages: [{ role: 'assistant', content: '原始内容' }], page: { start_index: 0, next_before: null } };
@@ -20,6 +23,17 @@ const click = async (name: string) => {
   const button = [...element.querySelectorAll('button')].find(node => (node.getAttribute('aria-label') || node.textContent)?.includes(name));
   expect(button).toBeTruthy();
   await act(async () => { button!.click(); }); await settle();
+};
+const navigate = async (name: string) => {
+  const button = [...element.querySelectorAll<HTMLButtonElement>('nav button')].find(node => node.textContent === name);
+  expect(button).toBeTruthy();
+  if (button!.getAttribute('aria-current') !== 'page') {
+    await act(async () => { button!.click(); }); await settle();
+  }
+};
+const openOriginalSession = async () => {
+  await navigate('对话');
+  await click('原会话');
 };
 const draft = async (text: string) => {
   const input = element.querySelector('textarea')!;
@@ -51,6 +65,8 @@ beforeEach(() => {
     }
     if (path.endsWith('/browser/connection')) return Response.json(computer);
     if (path.endsWith('/pairing/status')) return Response.json({ status: 'approved', verification_code: '123456' });
+    if (path.endsWith('/bots')) return Response.json([specialist, primaryBot]);
+    if (path.endsWith('/bots/primary')) return Response.json({ bot: primaryBot, messages: [], attentions: [], work: [] });
     if (path.includes('/messages')) {
       const query = new URL(path, location.origin).searchParams;
       const before = query.has('before') ? Number(query.get('before')) : transcript.length;
@@ -74,7 +90,7 @@ afterEach(async () => {
   await act(async () => root.unmount()); element.remove(); vi.unstubAllGlobals(); vi.useRealTimers();
 });
 
-it.each([false, true])('never renders pairing while a returning device is loading (cached history: %s)', async hasHistory => {
+it.each([false, true])('opens the primary Bot after confirming the returning device (cached history: %s)', async hasHistory => {
   network = true;
   if (!hasHistory) localStorage.removeItem(prefix + 'sessions');
   const request = vi.mocked(fetch).getMockImplementation()!;
@@ -95,9 +111,12 @@ it.each([false, true])('never renders pairing while a returning device is loadin
     await act(async () => connectionReply(Response.json(computer))); await settle();
     expect(element.querySelector('.connect-view')).toBeNull();
     if (!hasHistory) expect(element.querySelector('.app-shell')).toBeNull();
+    expect(vi.mocked(fetch).mock.calls.some(([path]) => String(path).includes('/bots'))).toBe(false);
     await act(async () => pairingReply(Response.json({ status: 'approved' }))); await settle();
-    expect(element.querySelector('.sessions-view')).not.toBeNull();
-    expect(element.querySelector('[aria-label="新建会话"]')).not.toBeNull();
+    expect(element.querySelector('nav button[aria-current="page"]')?.textContent).toBe('Bot');
+    expect(element.querySelector('.mobile-bot-header h2')?.textContent).toBe('罗盘幕僚');
+    expect(element.querySelector('[aria-label="给 Bot 发消息"]')).not.toBeNull();
+    expect(element.querySelector('.sessions-view')).toBeNull();
     expect(sawPairing).toBe(false);
     expect(posts).toHaveLength(0);
   } finally { observer.disconnect(); }
@@ -113,6 +132,127 @@ it('shows first-use pairing only after an explicit disconnected response', async
   expect(element.querySelector('input[placeholder="我的手机"]')).not.toBeNull();
 });
 
+it('shows active long-term responsibilities and removes an observation only after the computer ends it', async () => {
+  network = true;
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  const price = { id: 'watch-price', state: 'active', spec: {
+    objective: '观察平安银行价格', trigger: { kind: 'price_condition', symbol: '000001', comparison: 'price_above', threshold: 10 },
+  } };
+  const schedule = { id: 'weekly-notes', state: 'active', spec: {
+    objective: '每周整理笔记', trigger: { kind: 'weekly', weekday: 4, time: '15:30', timezone: 'Asia/Shanghai', collection: 'notes' },
+  } };
+  const requests: unknown[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (path: string, options: RequestInit) => {
+    if (path.endsWith('/bots/primary/control')) {
+      requests.push(JSON.parse(String(options.body)));
+      if (requests.length === 1) return Response.json({ detail: '暂时无法结束观察' }, { status: 409 });
+      price.state = 'ended';
+      return Response.json({});
+    }
+    if (path.endsWith('/bots/primary')) return Response.json({
+      bot: { ...primaryBot, revision: 8 }, messages: [], attentions: [], work: [], responsibilities: [price, schedule],
+    });
+    return original(path, options);
+  }));
+  await act(async () => root.render(createElement(App))); await settle();
+  await click('工作与设置');
+  const responsibilities = element.querySelector('[aria-label="长期职责"]')!;
+  expect(responsibilities.textContent).toContain('000001 ≥ ¥10');
+  expect(responsibilities.textContent).toContain('每周五 15:30');
+  expect(element.querySelector('.mobile-bot-sheet')?.textContent).not.toContain('还没有工作');
+  await click('结束观察');
+  expect(element.querySelector('.mobile-bot-sheet [role="alert"]')?.textContent).toContain('暂时无法结束观察');
+  expect(responsibilities.textContent).toContain(price.spec.objective);
+  await click('结束观察');
+  expect(responsibilities.textContent).not.toContain(price.spec.objective);
+  expect(responsibilities.textContent).toContain(schedule.spec.objective);
+  expect(requests).toEqual(Array.from({ length: 2 }, () => ({
+    action: 'end_responsibility', target_id: price.id, expected_revision: 8, request_id: expect.any(String),
+  })));
+});
+
+it('controls Bot work from the paired phone and offers explicit restore for an archived seat', async () => {
+  network = true;
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  const bot = { ...primaryBot, revision: 2, spec: { ...primaryBot.spec, autonomy_enabled: true } };
+  const commands: { action: string; expected_revision: number }[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (path: string, options: RequestInit) => {
+    if (path.endsWith('/bots/primary/control')) {
+      const { action, expected_revision } = JSON.parse(String(options.body));
+      commands.push({ action, expected_revision });
+      if (action === 'pause_autonomy') bot.spec.autonomy_enabled = false;
+      else bot.lifecycle = action === 'pause_all' ? 'paused' : 'active';
+      bot.revision += 1;
+      return Response.json(bot);
+    }
+    if (path.endsWith('/bots/primary')) return Response.json({ bot, messages: [], attentions: [], work: [] });
+    return original(path, options);
+  }));
+  await act(async () => root.render(createElement(App))); await settle();
+  await draft('研究待补充');
+  await click('工作与设置');
+  await click('暂停主动跟进');
+  expect(element.querySelector('.mobile-bot-work-controls')?.textContent).toContain('开启主动跟进');
+  await click('暂停全部工作');
+  expect(element.querySelector('.mobile-bot-header')?.textContent).toContain('已暂停');
+  expect(element.querySelector('textarea')?.disabled).toBe(false);
+  await click('恢复全部工作');
+  expect(element.querySelector('.mobile-bot-work-controls')?.textContent).toContain('开启主动跟进');
+
+  bot.lifecycle = 'archived';
+  bot.revision += 1;
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(element.querySelector('.mobile-bot-header')?.textContent).toContain('已归档');
+  expect(element.querySelector('.mobile-bot-work-controls')?.textContent).toBe('恢复 Bot');
+  expect(element.querySelector('textarea')?.disabled).toBe(true);
+  await click('恢复 Bot');
+  expect(element.querySelector('textarea')?.value).toBe('研究待补充');
+  expect(element.querySelector('textarea')?.disabled).toBe(false);
+  expect(commands).toEqual([
+    { action: 'pause_autonomy', expected_revision: 2 }, { action: 'pause_all', expected_revision: 3 },
+    { action: 'resume_all', expected_revision: 4 }, { action: 'restore', expected_revision: 6 },
+  ]);
+});
+
+it('opens the published premarket run on the phone and retries the same report after a read failure', async () => {
+  network = true;
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  const link = '[查看本次盘前任务](/jobs/premarket/workspace?run=run-original&step=agent_briefing)';
+  const messages = [
+    { message_id: 'brief', role: 'assistant', timestamp: '2026-12-03T00:54:00Z', content: `## 盘前简报\n\n${link}`, metadata: { premarket_run_id: 'run-original' } },
+    { message_id: 'user', role: 'user', timestamp: '2026-12-03T00:55:00Z', content: link },
+  ];
+  const requested: (string | undefined)[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (path: string, options: RequestInit) => {
+    if (path.endsWith('/bots/primary/premarket-briefings/run-original')) {
+      requested.push(options.method);
+      return requested.length === 1 ? new Response('Unavailable', { status: 502 }) : Response.json({
+        status: 'degraded', report: '## 盘前简报\n\n数据缺口 · 财报预约。', started_at: '2026-12-03T08:50:09',
+      });
+    }
+    if (path.endsWith('/bots/primary')) return Response.json({ bot: primaryBot, messages, attentions: [], work: [] });
+    return original(path, options);
+  }));
+  await act(async () => root.render(createElement(App))); await settle();
+  await draft('原研究草稿');
+  const linkButtons = () => [...element.querySelectorAll('button')].filter(button => button.textContent === '查看本次盘前任务');
+  const [reportButton] = linkButtons();
+  expect(linkButtons()).toHaveLength(1);
+  await click('查看本次盘前任务');
+  const dialog = element.querySelector('[aria-labelledby="bot-run-report-title"]')!;
+  expect(dialog.textContent).toContain('暂时无法读取本次盘前任务');
+  await click('重试');
+  expect(dialog.querySelector('[role="status"]')?.textContent).toBe('部分完成');
+  expect(dialog.querySelector('time')?.textContent).toBe('2026-12-03 08:50:09');
+  expect(dialog.textContent).toContain('数据缺口 · 财报预约');
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(linkButtons()[0]).toBe(reportButton);
+  await click('关闭');
+  expect(element.querySelector('[aria-labelledby="bot-run-report-title"]')).toBeNull();
+  expect(element.querySelector('textarea')?.value).toBe('原研究草稿');
+  expect(requested).toEqual(['GET', 'GET']);
+});
+
 it('keeps the app shell aligned with the visual viewport when the keyboard pans it', async () => {
   network = true;
   let viewportHeight = 844;
@@ -125,7 +265,7 @@ it('keeps the app shell aligned with the visual viewport when the keyboard pans 
   vi.stubGlobal('visualViewport', viewport as VisualViewport);
 
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话');
+  await openOriginalSession();
   element.querySelector<HTMLTextAreaElement>('textarea')!.focus();
   expect(document.documentElement.style.getPropertyValue('--app-viewport-height')).toBe('844px');
   expect(document.documentElement.style.getPropertyValue('--app-viewport-offset-top')).toBe('0px');
@@ -172,7 +312,7 @@ it('shows recovery instead of pairing when the saved device has no cached histor
   expect(element.querySelector('.connect-view')).toBeNull();
   network = true;
   await click('重试');
-  expect(element.querySelector('.sessions-view')).not.toBeNull();
+  expect(element.querySelector('.mobile-bot-header h2')?.textContent).toBe('罗盘幕僚');
   expect(element.querySelector('.connect-view')).toBeNull();
   expect(posts).toHaveLength(0);
 });
@@ -181,23 +321,93 @@ it.each([true, false])('recovers an unavailable origin without reload or pairing
   if (!cached) localStorage.removeItem('compass.browser.connection.v1');
   await act(async () => root.render(createElement(App))); await settle();
   expect(element.textContent).toContain('暂时无法连接电脑');
-  if (cached) { await click('原会话'); await draft('断网期间保存的草稿'); }
+  if (cached) { await openOriginalSession(); await draft('断网期间保存的草稿'); }
   network = true;
   await act(async () => { window.dispatchEvent(new Event('online')); window.dispatchEvent(new Event('pageshow')); });
   await settle();
   expect(element.querySelector('[role="status"][aria-label="已连接"]')).not.toBeNull();
   expect(element.textContent).not.toContain('暂时无法连接电脑');
-  expect(element.textContent).toContain('原会话');
-  if (cached) expect(element.querySelector('textarea')!.value).toBe('断网期间保存的草稿');
+  if (cached) {
+    expect(element.textContent).toContain('原会话');
+    expect(element.querySelector('textarea')!.value).toBe('断网期间保存的草稿');
+  } else {
+    expect(element.querySelector('.mobile-bot-header h2')?.textContent).toBe('罗盘幕僚');
+  }
   expect(posts).toHaveLength(0);
   expect(JSON.parse(localStorage.getItem('compass.browser.connection.v1')!)).toEqual(computer);
+});
+
+it.each(['recover', 'expired', 'not-found', 'revoked'])('resolves the same Bot notification after reconnect when allowed (%s)', async scenario => {
+  network = true;
+  const terminal = scenario === 'not-found' || scenario === 'revoked';
+  const terminalMessage = scenario === 'revoked' ? '手机授权已失效' : '找不到这条 Bot 通知';
+  const target = { bot_id: primaryBot.id, attention_id: 'a'.repeat(32) };
+  const card = { id: target.attention_id, kind: 'question', state: 'open', title: '确认观察窗口',
+    question: '用现有的观察窗口吗？', choices: [], created_at: '2026-12-03T02:00:00Z' };
+  const clickId = 'b'.repeat(32);
+  const deliveryId = 'c'.repeat(32);
+  let open!: Parameters<typeof notificationNavigation.listenForNotificationNavigation>[0];
+  const listen = vi.spyOn(notificationNavigation, 'listenForNotificationNavigation').mockImplementation(callback => {
+    open = callback;
+    return () => {};
+  });
+  const acknowledge = vi.spyOn(notificationNavigation, 'acknowledgeNotificationNavigation').mockResolvedValue(null);
+  const existingFetch = fetch;
+  let lookups = 0;
+  vi.stubGlobal('fetch', vi.fn((path: string, request: RequestInit) => {
+    if (path.endsWith(`/bots/notification/${deliveryId}`)) {
+      lookups += 1;
+      if (network) return Promise.resolve(terminal
+        ? Response.json({ detail: terminalMessage }, { status: scenario === 'revoked' ? 401 : 404 })
+        : Response.json(target));
+    }
+    if (network && path.endsWith('/bots/primary')) {
+      return Promise.resolve(Response.json({ bot: primaryBot, messages: [], attentions: [card], work: [] }));
+    }
+    return existingFetch(path, request);
+  }));
+  localStorage.setItem(`compass.bot-draft.v1:original:${primaryBot.id}`, '断网前尚未发送的 Bot 草稿');
+  try {
+    await act(async () => root.render(createElement(App))); await settle();
+    expect(element.querySelector('.mobile-bot-header h2')?.textContent).toBe('罗盘幕僚');
+    if (!terminal) {
+      network = false;
+      await act(async () => window.dispatchEvent(new Event('offline'))); await settle();
+    }
+    const notice = { id: clickId, deliveryId, created_at: Date.now() - (scenario === 'expired' ? 299000 : 0) };
+    await act(async () => open(notice)); await settle();
+    if (scenario === 'expired') await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    if (terminal) {
+      expect(element.textContent).toContain(terminalMessage);
+      network = false;
+      await act(async () => window.dispatchEvent(new Event('offline'))); await settle();
+    }
+    network = true;
+    await act(async () => window.dispatchEvent(new Event('online'))); await settle();
+
+    if (scenario === 'recover') {
+      expect(document.activeElement?.id).toBe(`bot-attention-${card.id}`);
+      expect(acknowledge).toHaveBeenCalledExactlyOnceWith(clickId);
+    } else {
+      expect(document.activeElement?.id).not.toBe(`bot-attention-${card.id}`);
+      expect(acknowledge).not.toHaveBeenCalled();
+      expect(element.textContent).toContain(scenario === 'expired' ? '通知定位已超过有效期' : terminalMessage);
+      expect(element.textContent).not.toContain('重试定位');
+    }
+    expect(lookups).toBe(scenario === 'expired' ? 0 : 1);
+    expect(element.querySelector('textarea')?.value).toBe('断网前尚未发送的 Bot 草稿');
+    expect(posts).toHaveLength(0);
+  } finally {
+    listen.mockRestore();
+    acknowledge.mockRestore();
+  }
 });
 
 it.each(['completed', 'interrupted'])('clears only the sent draft after recovering a %s receipt', async status => {
   receiptStatus = status;
   network = true;
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话'); await draft('  仅发送一次  ');
+  await openOriginalSession(); await draft('  仅发送一次  ');
   loseReply = true;
   await click('发送');
   expect(posts).toHaveLength(1);
@@ -220,7 +430,7 @@ it.each(['completed', 'interrupted', 'failed', 'unknown'])('preserves a newer sa
   localStorage.setItem(prefix + 'request.' + session.session_id, JSON.stringify(outstanding));
   localStorage.setItem(prefix + 'draft.' + session.session_id, JSON.stringify('后来写的新草稿'));
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话');
+  await openOriginalSession();
   expect(element.querySelector('textarea')!.value).toBe('后来写的新草稿');
   expect(JSON.parse(localStorage.getItem(prefix + 'draft.' + session.session_id)!)).toBe('后来写的新草稿');
   expect(localStorage.getItem(prefix + 'request.' + session.session_id)).toBeNull();
@@ -230,7 +440,7 @@ it.each(['completed', 'interrupted', 'failed', 'unknown'])('preserves a newer sa
 it.each(['failed', 'unknown'])('keeps the original message available for an uncertain %s result', async status => {
   network = true; receiptStatus = status;
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话'); await draft('请先核对执行结果');
+  await openOriginalSession(); await draft('请先核对执行结果');
   loseReply = true; await click('发送'); network = true;
   await act(async () => window.dispatchEvent(new Event('pageshow'))); await settle();
   expect(element.querySelector('textarea')!.value).toBe('请先核对执行结果');
@@ -248,7 +458,7 @@ it('follows new replies inside the content pane without moving a reader away fro
     clientHeight: { value: 300 },
     scrollHeight: { get: () => element.querySelectorAll('.message').length * 50 },
   });
-  await click('原会话');
+  await openOriginalSession();
   await act(async () => { await vi.advanceTimersByTimeAsync(20); });
   expect(area.scrollTop).toBe(1000);
   area.scrollTop = 150;
@@ -277,7 +487,7 @@ it('keeps the reading position in the content pane when older messages are prepe
     clientHeight: { value: 300 },
     scrollHeight: { get: () => element.querySelectorAll('.message').length * 50 },
   });
-  await click('原会话');
+  await openOriginalSession();
   await act(async () => { await vi.advanceTimersByTimeAsync(20); });
   area.scrollTop = 120;
   await act(async () => area.dispatchEvent(new Event('scroll')));
@@ -291,7 +501,7 @@ it('keeps the reading position in the content pane when older messages are prepe
 it.each([60, 150, 275])('fills history gaps on reconnect to %s messages without losing the draft', async count => {
   network = true; transcript = history(50);
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话'); await draft('补齐历史时保留草稿');
+  await openOriginalSession(); await draft('补齐历史时保留草稿');
   transcript = history(count);
   await act(async () => window.dispatchEvent(new Event('pageshow'))); await settle();
   expect(visibleHistory()).toEqual(transcript.map(message => message.content));
@@ -302,7 +512,7 @@ it.each([60, 150, 275])('fills history gaps on reconnect to %s messages without 
 it('keeps distinct transcript entries with identical text when filling a gap', async () => {
   const repeated = { role: 'assistant', content: '合法的重复消息' };
   network = true; transcript = Array.from({ length: 50 }, () => repeated);
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   transcript = Array.from({ length: 175 }, () => repeated);
   await act(async () => window.dispatchEvent(new Event('pageshow'))); await settle();
   expect(visibleHistory()).toEqual(transcript.map(message => message.content));
@@ -310,7 +520,7 @@ it('keeps distinct transcript entries with identical text when filling a gap', a
 
 it('keeps the last continuous history when gap retrieval fails and retries after recovery', async () => {
   network = true; transcript = history(50);
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   const originalCache = localStorage.getItem(prefix + 'page.' + session.session_id);
   transcript = history(250); failBefore = 150;
   await act(async () => window.dispatchEvent(new Event('pageshow'))); await settle();
@@ -325,7 +535,7 @@ it('keeps the last continuous history when gap retrieval fails and retries after
 it('repairs a legacy cache with a hidden gap without clearing offline history first', async () => {
   localStorage.setItem(prefix + 'page.' + session.session_id, JSON.stringify({ ...page,
     messages: [...history(50), ...history(150).slice(100)], page: { start_index: 0, next_before: null } }));
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   expect(visibleHistory()).toHaveLength(100);
   network = true; transcript = history(150);
   await act(async () => window.dispatchEvent(new Event('pageshow'))); await settle();
@@ -336,7 +546,7 @@ it('repairs a legacy cache with a hidden gap without clearing offline history fi
 
 it('stops filling a gap after leaving the conversation and discards late responses', async () => {
   network = true; transcript = history(50);
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   const originalCache = localStorage.getItem(prefix + 'page.' + session.session_id);
   let release!: () => void;
   pendingGap = new Promise<void>(resolve => { release = resolve; });
@@ -349,20 +559,87 @@ it('stops filling a gap after leaving the conversation and discards late respons
   expect(beforeRequests).toEqual([200]);
   expect(localStorage.getItem(prefix + 'page.' + session.session_id)).toBe(originalCache);
   expect(element.textContent).toContain('还没有任务消息');
-  await click('会话');
+  await click('对话');
   expect(visibleHistory()).toEqual(transcript.map(message => message.content));
 });
 
 it('clears the stale notification-status error after connectivity returns', async () => {
   network = true;
   await act(async () => root.render(createElement(App))); await settle();
-  await click('连接');
+  await click('手机连接');
   network = false;
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   expect(element.textContent).toContain('暂时无法读取通知状态');
   network = true;
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   expect(element.textContent).not.toContain('暂时无法读取通知状态');
+});
+
+it.each(['return', 'forget'])('scopes a pending notification permission to its paired connection (%s)', async scenario => {
+  network = true;
+  let grant!: (permission: NotificationPermission) => void;
+  const permission = {
+    permission: 'default' as NotificationPermission,
+    requestPermission: vi.fn(() => new Promise<NotificationPermission>(resolve => { grant = resolve; })),
+  };
+  const subscription = { options: { applicationServerKey: new Uint8Array([1, 2, 3]).buffer },
+    toJSON: () => ({ endpoint: 'https://push.example.test/one' }), unsubscribe: vi.fn().mockResolvedValue(true) };
+  const subscribe = vi.fn().mockResolvedValue(subscription);
+  const registration = { active: {}, pushManager: { subscribe, getSubscription: vi.fn(async () =>
+    subscribe.mock.calls.length ? subscription : null) } };
+  const worker = new EventTarget();
+  Object.assign(worker, { ready: Promise.resolve(registration), register: vi.fn().mockResolvedValue({ update: vi.fn().mockResolvedValue(undefined) }),
+    getRegistration: vi.fn().mockResolvedValue(registration) });
+  const originalWorker = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: worker });
+  vi.stubGlobal('Notification', permission);
+  vi.stubGlobal('PushManager', class {});
+  let registered = false;
+  let forgotten = false;
+  const saveSubscription = vi.fn(() => { registered = true; return Response.json({ ok: true }); });
+  const originalFetch = fetch;
+  vi.stubGlobal('fetch', vi.fn((path: string, options: RequestInit) => {
+    if (path.endsWith('/push/subscription')) return Promise.resolve(saveSubscription());
+    if (path.endsWith('/push')) return Promise.resolve(Response.json({ subscribed: registered, tasks_enabled: false, public_key: 'AQID' }));
+    if (path.endsWith('/browser/forget')) { forgotten = true; return Promise.resolve(Response.json({ ok: true })); }
+    if (forgotten && path.endsWith('/browser/connection')) return Promise.resolve(Response.json({ connected: false }));
+    return originalFetch(path, options);
+  }));
+  const phoneSwitch = () => element.querySelector<HTMLInputElement>('input[aria-label="手机通知"]')!;
+  try {
+    await act(async () => root.render(createElement(App))); await settle();
+    await navigate('手机连接');
+    await act(async () => phoneSwitch().click());
+    expect(permission.requestPermission).toHaveBeenCalledTimes(1);
+    if (scenario === 'return') {
+      await navigate('Bot');
+      await navigate('手机连接');
+      expect(element.querySelector('#phone-notification-status')?.textContent).toContain('等待系统通知授权');
+      expect(phoneSwitch().disabled).toBe(true);
+      await act(async () => phoneSwitch().click());
+      expect(permission.requestPermission).toHaveBeenCalledTimes(1);
+    } else {
+      const dialog = element.querySelector<HTMLDialogElement>('dialog[aria-labelledby="forget-title"]')!;
+      Object.defineProperty(dialog, 'close', { value: vi.fn() });
+      await act(async () => dialog.querySelector<HTMLButtonElement>('.confirm-action-submit')!.click());
+      await settle();
+      expect(element.querySelector('input[placeholder="我的手机"]')).not.toBeNull();
+    }
+    permission.permission = 'granted';
+    await act(async () => grant('granted')); await settle();
+    if (scenario === 'return') {
+      expect(phoneSwitch().checked).toBe(true);
+      expect(saveSubscription).toHaveBeenCalledTimes(1);
+    } else {
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(saveSubscription).not.toHaveBeenCalled();
+    }
+  } finally {
+    await act(async () => root.unmount());
+    root = createRoot(element);
+    if (originalWorker) Object.defineProperty(navigator, 'serviceWorker', originalWorker);
+    else Reflect.deleteProperty(navigator, 'serviceWorker');
+  }
 });
 
 it.each(['failed', 'unknown', 'completed', 'interrupted'])('keeps a polled %s result when an earlier acceptance arrives late', async status => {
@@ -377,7 +654,7 @@ it.each(['failed', 'unknown', 'completed', 'interrupted'])('keeps a polled %s re
     return existingFetch(path, options);
   }));
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话'); await draft('等待确认的消息'); await click('发送');
+  await openOriginalSession(); await draft('等待确认的消息'); await click('发送');
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
   expect(localStorage.getItem(prefix + 'request.' + session.session_id)).toBeNull();
   const before = element.textContent;
@@ -405,7 +682,7 @@ it('ignores a late network error after polling confirms completion', async () =>
     return existingFetch(path, options);
   }));
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话'); await draft('已经执行'); await click('发送');
+  await openOriginalSession(); await draft('已经执行'); await click('发送');
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
   await act(async () => { reject(new TypeError('reply lost')); }); await settle();
   expect(element.querySelector('[role="alert"]')).toBeNull();
@@ -417,7 +694,7 @@ it('ignores a late network error after polling confirms completion', async () =>
 it.each(['failed', 'unknown'])('preserves the message when retrying an existing %s receipt', async status => {
   network = true;
   await act(async () => root.render(createElement(App))); await settle();
-  await click('原会话'); await draft('请核对执行结果');
+  await openOriginalSession(); await draft('请核对执行结果');
   loseReply = true; await click('发送'); network = true;
   const original = posts[0];
   vi.stubGlobal('fetch', vi.fn(async (path: string, options: RequestInit) => {
@@ -434,7 +711,7 @@ it.each(['failed', 'unknown'])('preserves the message when retrying an existing 
 it('keeps explicitly loaded history when the next sync fails and the app reopens offline', async () => {
   network = true; transcript = history(150);
   localStorage.removeItem(prefix + 'page.' + session.session_id);
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   expect(visibleHistory()).toEqual(history(150).slice(100).map(m => m.content));
   const existingFetch = fetch;
   vi.stubGlobal('fetch', vi.fn(async (path: string, options: RequestInit) => {
@@ -445,17 +722,17 @@ it('keeps explicitly loaded history when the next sync fails and the app reopens
   await click('查看更早消息');
   const expected = history(150).slice(50).map(m => m.content);
   expect(visibleHistory()).toEqual(expected);
-  await click('所有会话'); await click('原会话');
+  await click('所有对话'); await openOriginalSession();
   expect(visibleHistory()).toEqual(expected);
   await act(async () => root.unmount()); root = createRoot(element);
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   expect(visibleHistory()).toEqual(expected);
   expect(posts).toHaveLength(0);
 });
 
 it('refreshes the actual computer status and reports pending, success and failure without changing pairing', async () => {
   network = true;
-  await act(async () => root.render(createElement(App))); await settle(); await click('连接');
+  await act(async () => root.render(createElement(App))); await settle(); await click('手机连接');
   const originalFetch = fetch;
   let respond!: (value: Response) => void;
   let checks = 0;
@@ -505,49 +782,50 @@ it.each([0, 1])('keeps the create button with %s existing sessions and creates o
     return originalFetch(path, options);
   }));
   await act(async () => root.render(createElement(App))); await settle();
+  await navigate('对话');
   for (let index = 1; index <= 2; index += 1) {
-    await click('新建会话');
-    const button = element.querySelector<HTMLButtonElement>('[aria-label="新建会话"]')!;
+    await click('新建对话');
+    const button = element.querySelector<HTMLButtonElement>('[aria-label="新建对话"]')!;
     expect(button.disabled).toBe(true);
-    await click('新建会话');
+    await click('新建对话');
     expect(creates).toBe(index);
     const created = { ...session, session_id: `created-${index}`, title: '', preview: '' };
     available = [created, ...available];
     await act(async () => resolve(Response.json({ session_id: created.session_id, updated_at: created.updated_at })));
     await settle();
-    expect(button.disabled).toBe(false);
+    expect(element.querySelector<HTMLButtonElement>('[aria-label="新建对话"]')!.disabled).toBe(false);
     expect(element.textContent).toContain('今天想研究什么？');
     expect(element.querySelector('textarea')!.value).toBe('');
   }
-  await click('所有会话');
+  await click('所有对话');
   expect(element.querySelectorAll('.session-list > button')).toHaveLength(count + 2);
-  expect(element.querySelector('[aria-label="新建会话"]')).not.toBeNull();
+  expect(element.querySelector('[aria-label="新建对话"]')).not.toBeNull();
 });
 
 
 it('keeps an unsaved draft visible and blocks navigation until storage can save it', async () => {
   network = true;
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   const blocked = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('full', 'QuotaExceededError'); });
   try {
     await draft('这段没有保存成功的研究问题');
-    await click('所有会话');
+    await click('所有对话');
     expect(element.querySelector('textarea')!.value).toBe('这段没有保存成功的研究问题');
     expect(element.querySelector('[role="alert"]')?.textContent).toContain('草稿暂时无法保存');
-    await click('新建会话');
+    await click('新建对话');
     expect(posts).toHaveLength(0);
     const updating = new Event('compass-before-update', { cancelable: true });
     await act(async () => { window.dispatchEvent(updating); });
     expect(updating.defaultPrevented).toBe(true);
   } finally { blocked.mockRestore(); }
-  await click('所有会话'); await click('原会话');
+  await click('所有对话'); await openOriginalSession();
   expect(element.querySelector('textarea')!.value).toBe('这段没有保存成功的研究问题');
   expect(element.querySelector('[role="alert"]')).toBeNull();
 });
 
 it('keeps the connection online after a session is deleted and carries the draft into a new session', async () => {
   network = true;
-  await act(async () => root.render(createElement(App))); await settle(); await click('原会话');
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
   await draft('删除会话前未发送的内容');
   const request = vi.mocked(fetch).getMockImplementation()!;
   let messageReads = 0;
@@ -560,13 +838,13 @@ it('keeps the connection online after a session is deleted and carries the draft
   }));
   await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
   expect(element.querySelector('[role="status"][aria-label="已连接"]')).not.toBeNull();
-  expect(element.querySelector<HTMLButtonElement>('[aria-label="新建会话"]')?.disabled).toBe(false);
-  expect(element.textContent).toContain('这段会话已删除');
+  expect(element.querySelector<HTMLButtonElement>('[aria-label="新建对话"]')?.disabled).toBe(false);
+  expect(element.textContent).toContain('这段对话已删除');
   expect(element.querySelector('textarea')!.value).toBe('删除会话前未发送的内容');
   expect(element.querySelector<HTMLButtonElement>('[aria-label="发送"]')?.disabled).toBe(true);
   await act(async () => { await vi.advanceTimersByTimeAsync(4100); });
   expect(messageReads).toBe(1);
-  await click('用草稿新建会话');
+  await click('用草稿新建对话');
   expect(element.textContent).toContain('今天想研究什么');
   expect(element.querySelector('textarea')!.value).toBe('删除会话前未发送的内容');
   expect(element.querySelector<HTMLButtonElement>('[aria-label="发送"]')?.disabled).toBe(false);
@@ -588,20 +866,21 @@ it('loads older sessions and keeps them accessible across refreshes, opening and
     return request(path, options);
   }));
   await act(async () => root.render(createElement(App))); await settle();
+  await navigate('对话');
   expect(element.querySelectorAll('.session-list > button')).toHaveLength(100);
-  await click('查看更早会话');
+  await click('查看更早对话');
   expect(element.querySelectorAll('.session-list > button')).toHaveLength(100);
   rejectNextPage = false;
   await act(async () => { window.dispatchEvent(new Event('online')); }); await settle();
-  await click('查看更早会话');
+  await click('查看更早对话');
   expect(element.querySelectorAll('.session-list > button')).toHaveLength(101);
-  expect(element.textContent).not.toContain('查看更早会话');
+  expect(element.textContent).not.toContain('查看更早对话');
   await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
   expect(element.querySelectorAll('.session-list > button')).toHaveLength(101);
   await click('最早的研究');
   expect(element.textContent).toContain('原始内容');
-  expect(element.textContent).not.toContain('这段会话已删除');
-  await click('所有会话');
+  expect(element.textContent).not.toContain('这段对话已删除');
+  await click('所有对话');
   expect(element.querySelectorAll('.session-list > button')).toHaveLength(101);
   expect(vi.mocked(fetch).mock.calls.some(call => String(call[0]).includes('cursor=second%2Fpage%2B%3D'))).toBe(true);
 });
@@ -616,10 +895,69 @@ it('opens the online paired app even when the optional connection cache cannot b
   });
   try {
     await act(async () => root.render(createElement(App))); await settle();
-    expect(element.querySelector('.sessions-view')).not.toBeNull();
-    await click('原会话');
+    expect(element.querySelector('.mobile-bot-header h2')?.textContent).toBe('罗盘幕僚');
+    await openOriginalSession();
     expect(element.textContent).toContain('原始内容');
     expect(element.querySelector('.connect-view')).toBeNull();
     expect(posts).toHaveLength(0);
   } finally { spy.mockRestore(); }
+});
+
+it.each(['sessions', 'notices'])('keeps unresolved %s distinct from empty records and retains cached content', async collection => {
+  network = true;
+  const request = vi.mocked(fetch).getMockImplementation()!;
+  const key = prefix + collection;
+  localStorage.removeItem(key);
+  let reply!: (value: Response) => void;
+  const pathMatches = (path: string) => collection === 'sessions' ? path.includes('/sessions?') : path.includes('/notifications?');
+  vi.stubGlobal('fetch', vi.fn((path: string, options: RequestInit) => pathMatches(path)
+    ? new Promise<Response>(resolve => { reply = resolve; }) : request(path, options)));
+  await act(async () => root.render(createElement(App))); await settle();
+  await navigate(collection === 'notices' ? '任务消息' : '对话');
+  const emptyText = collection === 'sessions' ? '开始你的研究' : '还没有任务消息';
+  const countText = collection === 'sessions' ? '0 段对话' : '0 条消息';
+  expect(element.querySelector('.read-state')?.textContent).toContain('正在读取');
+  expect(element.textContent).not.toContain(emptyText);
+  expect(element.textContent).not.toContain(countText);
+  await act(async () => reply(new Response('unavailable', { status: 502 }))); await settle();
+  expect(element.querySelector('.read-state')?.textContent).toContain('暂不可用');
+  expect(element.textContent).not.toContain(emptyText);
+  expect(element.textContent).not.toContain(countText);
+  await act(async () => window.dispatchEvent(new Event('online'))); await settle();
+  await act(async () => reply(Response.json(collection === 'sessions' ? { sessions: [] } : []))); await settle();
+  expect(element.querySelector('.read-state')).toBeNull();
+  expect(element.textContent).toContain(emptyText);
+  expect(element.textContent).toContain(countText);
+  expect(posts).toHaveLength(0);
+});
+
+it('shows cached tasks while reading and after failure without announcing an empty list', async () => {
+  network = true;
+  localStorage.setItem(prefix + 'notices', JSON.stringify([{ title: '原有任务结果', message: '完整内容保留', severity: 'info' }]));
+  const request = vi.mocked(fetch).getMockImplementation()!;
+  let reply!: (value: Response) => void;
+  vi.stubGlobal('fetch', vi.fn((path: string, options: RequestInit) => path.includes('/notifications?')
+    ? new Promise<Response>(resolve => { reply = resolve; }) : request(path, options)));
+  await act(async () => root.render(createElement(App))); await settle(); await click('任务消息');
+  expect(element.textContent).toContain('原有任务结果');
+  expect(element.querySelector('.read-state')).toBeNull();
+  await act(async () => reply(new Response('unavailable', { status: 502 }))); await settle();
+  expect(element.textContent).toContain('完整内容保留');
+  expect(element.textContent).not.toContain('还没有任务消息');
+});
+
+it('fills a suggested question without sending it and preserves it across navigation', async () => {
+  network = true;
+  transcript = [];
+  await act(async () => root.render(createElement(App))); await settle(); await openOriginalSession();
+  await click('今天市场有哪些变化？');
+  const input = element.querySelector<HTMLTextAreaElement>('textarea')!;
+  expect(input.value).toBe('今天市场有哪些变化？');
+  expect(document.activeElement).toBe(input);
+  expect(localStorage.getItem(prefix + 'draft.' + session.session_id)).toBe(JSON.stringify(input.value));
+  expect(element.querySelector('.conversation-prompts')).toBeNull();
+  expect(posts).toHaveLength(0);
+  await click('任务消息'); await click('对话');
+  expect(element.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('今天市场有哪些变化？');
+  expect(posts).toHaveLength(0);
 });
