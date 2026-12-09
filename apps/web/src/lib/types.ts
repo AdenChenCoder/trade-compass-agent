@@ -17,6 +17,7 @@ export interface TurnResponse {
   interrupted?: boolean;
   warnings?: string[];
   degraded?: boolean;
+  activity?: TurnActivity | null;
 }
 
 export interface AgentSkill {
@@ -51,19 +52,23 @@ export interface ChatMessage {
   toolCalls?: { name: string }[];
   timestamp: number;
   streaming?: boolean;
+  turnId?: string;
+  activity?: TurnActivity;
 }
 
-export type ActivityKind = "tool" | "skill" | "mcp" | "specialist" | "thinking" | "status";
-
-export interface ToolTraceEntry {
+export interface ActivityEntry {
   id: string;
-  tool: string;
-  kind?: ActivityKind;
-  label?: string;
-  status: "running" | "ok" | "error";
-  preview?: string;
-  durationMs?: number;
-  timestamp: number;
+  label: string;
+  status: "running" | "ok" | "error" | "partial" | "stopped" | "unknown";
+  duration_ms?: number;
+}
+
+export interface TurnActivity {
+  turn_id: string;
+  revision: number;
+  entries: ActivityEntry[];
+  phase: string | null;
+  outcome: "running" | "done" | "partial" | "failed" | "stopped";
 }
 
 // --- Portfolio / Audit (workbench) ------------------------------------------

@@ -12,11 +12,9 @@ import type { ChatMessage, TurnSection } from "@/lib/types";
  *   - SSE `done` has `ok: false` with empty summary/sections, OR
  *   - SSE `error` fires AND no assistant content was delivered
  *
- * Tool-level `tool_end` with `status: "error"` never triggers the global banner;
- * those stay in ActivityTimeline / ToolTrace only.
+ * Tool-level failures remain in the turn's activity.
  *
- * On success, strip any error bubbles after the triggering user message and
- * optionally surface a yellow warning when tools failed but the turn completed.
+ * On success, strip any error bubbles after the triggering user message.
  */
 
 export interface TurnOutcomeRefs {

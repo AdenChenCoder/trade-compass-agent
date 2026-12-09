@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentPage } from "./AgentPage";
+import type { TurnActivity } from "@/lib/types";
 
 // JSDOM has no layout. Render every virtual row so assertions cover the user's history.
 vi.mock("@tanstack/react-virtual", () => ({
@@ -15,13 +16,15 @@ vi.mock("@tanstack/react-virtual", () => ({
 
 let root: Root; let element: HTMLDivElement; let count: number;
 let failBefore: number | null; let cursors: number[];
-let extraMessages: { role: string; content: string }[];
+let extraMessages: { role: string; content: string; turn_id?: string; activity?: TurnActivity }[];
+let active: boolean;
+let activeTurnId: string | undefined;
 const contents = (size: number) => Array.from({ length: size }, (_, i) => `历史消息 ${i}`);
 const rendered = () => [...element.querySelectorAll('[data-testid="agent-message-list"] [data-message-index]')].map(node => node.textContent?.trim());
 const sync = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(2000); }); };
 
 beforeEach(async () => {
-  vi.useFakeTimers(); count = 50; failBefore = null; cursors = []; extraMessages = [];
+  vi.useFakeTimers(); count = 50; failBefore = null; cursors = []; extraMessages = []; active = false; activeTurnId = undefined;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
   localStorage.clear(); localStorage.setItem("trade-compass-session-id", "original");
@@ -33,7 +36,7 @@ beforeEach(async () => {
       if (query.has("before")) cursors.push(end);
       if (query.has("before") && end === failBefore) return new Response("Unavailable", { status: 503 });
       const start = Math.max(0, end - Number(query.get("limit")));
-      return Response.json({ session_id: "original", updated_at: "2026-09-14", has_active_turn: false,
+      return Response.json({ session_id: "original", updated_at: "2026-09-14", has_active_turn: active, active_turn_id: activeTurnId,
         messages: transcript.slice(start, end),
         page: { start_index: start, next_before: start || null, total_messages: transcript.length } });
     }
@@ -109,7 +112,7 @@ it('keeps selected image order despite reverse completion and blocks incomplete 
   await uploads.finish(1, 'data:image/png;base64,SECOND');
   await submit(); expect(requests).toHaveLength(0);
   await uploads.finish(0, 'data:image/png;base64,FIRST');
-  expect(element.querySelectorAll('[aria-label="移除附件"]')).toHaveLength(2);
+  expect(element.querySelectorAll('[aria-label^="移除附件 "]')).toHaveLength(2);
   await submit();
   expect(requests[0].attachments.map(item => item.content)).toEqual(['FIRST', 'SECOND']);
 });
@@ -121,7 +124,7 @@ it('retains the draft and existing attachment when a new file read fails', async
   await uploads.select([new File(['b'], 'failed.png', { type: 'image/png' })]);
   await act(async () => { uploads.readers[1].onerror?.(); });
   expect(element.querySelector('textarea')!.value).toBe('保留草稿');
-  expect(element.querySelectorAll('[aria-label="移除附件"]')).toHaveLength(1);
+  expect(element.querySelectorAll('[aria-label^="移除附件 "]')).toHaveLength(1);
   expect(element.textContent).not.toContain('正在读取附件');
 });
 
@@ -131,7 +134,7 @@ it('does not move pending attachments into a newly selected conversation', async
   const newChat = [...element.querySelectorAll('button')].find(button => button.textContent?.includes('新对话'))!;
   await act(async () => { newChat.click(); });
   await uploads.finish(0, 'data:image/png;base64,OLD');
-  expect(element.querySelectorAll('[aria-label="移除附件"]')).toHaveLength(0);
+  expect(element.querySelectorAll('[aria-label^="移除附件 "]')).toHaveLength(0);
   expect(element.textContent).not.toContain('正在读取附件');
 });
 
@@ -219,4 +222,213 @@ it('does not restore a sent draft when streaming already confirmed success befor
   expect(element.querySelector('textarea')!.value).toBe('');
   expect(rendered()).toEqual([...contents(50), ...extraMessages.map(m => m.content)]);
   expect(element.textContent).not.toContain('迟到的网关错误');
+});
+
+it("keeps activities visible during text streaming and binds them once to the saved reply", async () => {
+  const listeners = new Map<string, (event: MessageEvent) => void>();
+  let streamUrl = "";
+  vi.stubGlobal("EventSource", class {
+    constructor(url: string) { streamUrl = url; }
+    addEventListener(name: string, listener: (event: MessageEvent) => void) { listeners.set(name, listener); }
+    close() {}
+  });
+  const existingFetch = fetch;
+  let respond!: (response: Response) => void;
+  let submittedStream = "";
+  vi.stubGlobal("fetch", vi.fn(async (path: string, options?: RequestInit) => {
+    if (path.endsWith("/turn") && options?.method === "POST") {
+      submittedStream = JSON.parse(String(options.body)).stream_key;
+      return new Promise<Response>(resolve => { respond = resolve; });
+    }
+    return existingFetch(path, options);
+  }));
+  const emit = async (name: string, data: object) => {
+    await act(async () => listeners.get(name)?.(new MessageEvent(name, { data: JSON.stringify(data) })));
+  };
+  const started: TurnActivity = {
+    turn_id: "market-turn", revision: 1, phase: null, outcome: "running",
+    entries: [
+      { id: "fast", label: "查询历史行情 · 000001", status: "running" },
+      { id: "slow", label: "查询历史行情 · 000002", status: "running" },
+    ],
+  };
+  const working: TurnActivity = { ...started, revision: 2,
+    entries: [{ ...started.entries[0], status: "ok" }, started.entries[1]] };
+  const completed: TurnActivity = { ...working, revision: 3, outcome: "partial",
+    entries: [working.entries[0], { ...working.entries[1], status: "error" }] };
+
+  await draft("核对两只股票"); await submit();
+  expect(new URL(streamUrl, "http://localhost").searchParams.get("stream_key")).toBe(submittedStream);
+  await emit("activity", started);
+  await emit("delta", { text: "正在整理" });
+  await emit("activity", working);
+  await emit("activity", started); // A replay may overlap with existing snapshots.
+  const rows = () => [...element.querySelectorAll('[aria-label="本轮进展"] li')].map(node => node.textContent);
+  expect(rows()).toEqual(["查询历史行情 · 000001已完成", "查询历史行情 · 000002进行中"]);
+  expect(element.textContent).toContain("正在整理");
+
+  extraMessages = [
+    { role: "user", content: "核对两只股票" },
+    { role: "assistant", turn_id: completed.turn_id, content: "第二只股票的资料缺失。", activity: completed },
+  ];
+  await emit("activity", completed);
+  await emit("done", { turn_id: completed.turn_id, summary: "第二只股票的资料缺失。", ok: true, sections: [] });
+  await act(async () => { respond(Response.json({
+    session_id: "original", turn_id: completed.turn_id, summary: "第二只股票的资料缺失。",
+    sections: [], degraded: true, activity: completed,
+  })); });
+  await sync();
+  expect(element.querySelectorAll('[aria-label="本轮进展"]')).toHaveLength(1);
+  expect(rows()).toEqual(["查询历史行情 · 000001已完成", "查询历史行情 · 000002失败"]);
+  expect(element.textContent?.match(/第二只股票的资料缺失。/g)).toHaveLength(1);
+});
+
+it("does not duplicate a published reply when re-entering its still-active turn", async () => {
+  const listeners = new Map<string, (event: MessageEvent) => void>();
+  vi.stubGlobal("EventSource", class {
+    addEventListener(name: string, listener: (event: MessageEvent) => void) { listeners.set(name, listener); }
+    close() {}
+  });
+  const activity: TurnActivity = {
+    turn_id: "published", revision: 4, phase: null, outcome: "done",
+    entries: [{ id: "bars", label: "查询历史行情", status: "ok" }],
+  };
+  active = true;
+  extraMessages = [{ role: "assistant", turn_id: activity.turn_id, content: "已经保存的回复", activity }];
+  await sync();
+  await act(async () => {
+    listeners.get("activity")?.(new MessageEvent("activity", { data: JSON.stringify({
+      ...activity, revision: 3, outcome: "running",
+    }) }));
+    listeners.get("delta")?.(new MessageEvent("delta", { data: JSON.stringify({ text: "已经保存的回复" }) }));
+  });
+  expect(element.querySelectorAll('[aria-label="本轮进展"]')).toHaveLength(1);
+  expect(element.textContent?.match(/已经保存的回复/g)).toHaveLength(1);
+  active = false;
+  await act(async () => listeners.get("done")?.(new MessageEvent("done", { data: JSON.stringify({
+    turn_id: activity.turn_id, summary: "已经保存的回复", ok: true,
+  }) })));
+  expect(element.textContent?.match(/已经保存的回复/g)).toHaveLength(1);
+});
+
+it("targets the active turn, keeps the remote draft editable and acknowledges an accepted stop", async () => {
+  const sources: LiveSource[] = [];
+  class LiveSource extends EventTarget {
+    onerror: (() => void) | null = null;
+    onopen: (() => void) | null = null;
+    constructor(readonly url: string) { super(); sources.push(this); }
+    close() {}
+  }
+  vi.stubGlobal("EventSource", LiveSource);
+  let replyToStop!: (response: Response) => void;
+  const stopped: object[] = [];
+  const existingFetch = fetch;
+  const requests = vi.fn((path: string, options?: RequestInit) => {
+    if (path.endsWith("/control")) {
+      stopped.push(JSON.parse(String(options?.body)));
+      return new Promise<Response>(resolve => { replyToStop = resolve; });
+    }
+    return existingFetch(path, options);
+  });
+  vi.stubGlobal("fetch", requests);
+  active = true;
+  activeTurnId = "remote-current";
+  await sync();
+  expect(new URL(sources[0].url, "http://localhost").searchParams.get("turn_id")).toBe(activeTurnId);
+  expect(element.querySelector("textarea")?.disabled).toBe(false);
+  await draft("下一条草稿");
+  await submit();
+  expect(requests.mock.calls.some(([path]) => path.endsWith("/turn"))).toBe(false);
+
+  await act(async () => sources[0].onerror?.());
+  expect(element.textContent).toContain("连接中断，正在重连");
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); sources[1].onopen?.(); });
+  expect(element.textContent).not.toContain("连接中断，正在重连");
+  const stop = element.querySelector<HTMLButtonElement>('button[aria-label="停止"]')!;
+  await act(async () => { stop.click(); stop.click(); });
+  expect(stopped).toEqual([{ session_id: "original", action: "interrupt", turn_id: activeTurnId }]);
+  expect(stop.getAttribute("aria-disabled")).toBe("true");
+  expect(element.textContent).toContain("正在请求停止");
+  await act(async () => replyToStop(Response.json({ ok: true })));
+  expect(element.textContent).toContain("正在停止");
+  await act(async () => sources[1].dispatchEvent(new MessageEvent("interrupted", {
+    data: JSON.stringify({ turn_id: activeTurnId, summary: "[已停止]" }),
+  })));
+  expect(element.textContent).not.toContain("正在停止");
+  expect(element.querySelector("textarea")?.value).toBe("下一条草稿");
+});
+
+it("ignores the previous POST response after the next turn starts", async () => {
+  const listeners = new Map<string, (event: MessageEvent) => void>();
+  vi.stubGlobal("EventSource", class {
+    addEventListener(name: string, listener: (event: MessageEvent) => void) { listeners.set(name, listener); }
+    close() {}
+  });
+  const existingFetch = fetch;
+  const respond: ((response: Response) => void)[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, options?: RequestInit) =>
+    path.endsWith("/turn") && options?.method === "POST"
+      ? new Promise<Response>(resolve => respond.push(resolve))
+      : existingFetch(path, options)));
+  const reply = (id: string, summary: string) => ({ session_id: "original", turn_id: id, summary, sections: [] });
+  const emitDone = async (id: string, summary: string) => {
+    await act(async () => listeners.get("done")?.(new MessageEvent("done", { data: JSON.stringify(reply(id, summary)) })));
+  };
+
+  await draft("第一问"); await submit();
+  await emitDone("turn-first", "第一条答复");
+  await draft("第二问"); await submit();
+  await act(async () => respond[0](Response.json(reply("turn-first", "第一条答复"))));
+  expect(element.querySelector('button[title="停止"]')).not.toBeNull();
+  await emitDone("turn-second", "第二条答复");
+  await act(async () => respond[1](Response.json(reply("turn-second", "第二条答复"))));
+  expect(rendered().slice(-4)).toEqual(["第一问", "第一条答复", "第二问", "第二条答复"]);
+});
+
+
+it('fills a welcome question without sending and never replaces an existing draft', async () => {
+  await act(async () => [...element.querySelectorAll('button')].find(button => button.textContent?.trim() === '新对话')!.click());
+  const prompt = element.querySelector<HTMLButtonElement>('.welcome-prompts button')!;
+  expect(prompt).not.toBeNull();
+  await act(async () => prompt.click());
+  expect(element.querySelector('textarea')?.value).toBe('今天大盘资金情况');
+  expect(document.activeElement).toBe(element.querySelector('textarea'));
+  expect(element.querySelector('.welcome-prompts')).toBeNull();
+  expect(vi.mocked(fetch).mock.calls.some(([path, init]) => String(path).endsWith('/turn') && init?.method === 'POST')).toBe(false);
+  await draft('保留我的研究草稿');
+  await sync();
+  expect(element.querySelector('textarea')?.value).toBe('保留我的研究草稿');
+  expect(element.querySelector('.welcome-prompts')).toBeNull();
+  await draft('');
+  expect(element.querySelector('.welcome-prompts button')).not.toBeNull();
+  const uploads = controlledFiles();
+  await uploads.select([new File(['a'], 'draft.png', { type: 'image/png' })]);
+  expect(element.querySelector('.welcome-prompts')).toBeNull();
+  await uploads.finish(0, 'data:image/png;base64,FIRST');
+  expect(element.querySelector('.welcome-prompts')).toBeNull();
+});
+
+it("sends only a committed Enter and leaves composition and Shift + Enter to the input", async () => {
+  vi.stubGlobal('EventSource', class { addEventListener() {} close() {} });
+  const existingFetch = fetch;
+  const sent: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (path: string, options?: RequestInit) => {
+    if (path.endsWith('/turn') && options?.method === 'POST') {
+      sent.push(JSON.parse(options.body as string).message);
+      return Response.json({ session_id: 'original', turn_id: 'ime', summary: '收到', sections: [] });
+    }
+    return existingFetch(path, options);
+  }));
+  await draft('分析一下贵州茅台');
+  const press = async (options: KeyboardEventInit) => {
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...options });
+    await act(async () => { element.querySelector('textarea')!.dispatchEvent(event); });
+    return event;
+  };
+  expect((await press({ isComposing: true })).defaultPrevented).toBe(false);
+  expect((await press({ keyCode: 229 })).defaultPrevented).toBe(false);
+  expect((await press({ shiftKey: true })).defaultPrevented).toBe(false);
+  expect(sent).toEqual([]);
+  expect((await press({})).defaultPrevented).toBe(true);
+  expect(sent).toEqual(['分析一下贵州茅台']);
 });

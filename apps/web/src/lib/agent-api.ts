@@ -1,6 +1,7 @@
 import type {
   AgentMcpResponse,
   AgentSkillsResponse,
+  TurnActivity,
   TurnResponse,
 } from "@/lib/types";
 
@@ -54,8 +55,10 @@ async function parseJson<T>(res: Response): Promise<T> {
   return JSON.parse(text) as T;
 }
 
-export function agentStreamUrl(sessionId: string): string {
+export function agentStreamUrl(sessionId: string, { streamKey, turnId }: { streamKey?: string; turnId?: string } = {}): string {
   const params = new URLSearchParams({ session_id: sessionId });
+  if (streamKey) params.set("stream_key", streamKey);
+  if (turnId) params.set("turn_id", turnId);
   return `/api/agent/stream?${params.toString()}`;
 }
 
@@ -92,6 +95,7 @@ export async function postAgentTurn(
     message: string;
     session_id?: string;
     attachments?: TurnAttachment[];
+    stream_key?: string;
   },
   options?: { signal?: AbortSignal },
 ): Promise<TurnResponse> {
@@ -108,6 +112,7 @@ export async function postAgentControl(body: {
   session_id: string;
   action: "interrupt";
   turn_id?: string;
+  stream_key?: string;
 }): Promise<{ ok: boolean; session_id: string; turn_id?: string | null }> {
   const res = await fetch("/api/agent/control", {
     method: "POST",
@@ -138,6 +143,8 @@ export interface SessionMessage {
   timestamp?: string | null;
   sections?: TurnResponse["sections"];
   tool_calls?: SessionToolCall[] | null;
+  turn_id?: string | null;
+  activity?: TurnActivity | null;
 }
 
 export interface AgentSessionDetail {
@@ -146,6 +153,7 @@ export interface AgentSessionDetail {
   updated_at: string;
   messages: SessionMessage[];
   has_active_turn?: boolean;
+  active_turn_id?: string | null;
 }
 
 export interface AgentSessionMessagePage extends AgentSessionDetail {

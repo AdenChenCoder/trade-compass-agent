@@ -28,6 +28,7 @@ from trade_compass_agent.runtime.mcp.loader import load_mcp_config
 from trade_compass_agent.runtime.skills import discover_external_skills, load_agent_skills_config
 from trade_compass_agent.runtime.run_trace import TurnTraceWriter, write_run_card
 from trade_compass_agent.runtime.stream_buffer import SessionStreamBuffer
+from trade_compass_agent.runtime.turn_activity import TurnActivity
 from trade_compass_agent.runtime.turn_control import TurnBusyError, get_turn_registry
 
 router = APIRouter(prefix="/agent")
@@ -120,6 +121,7 @@ class TurnRequest(BaseModel):
     message: str = Field(..., min_length=1)
     session_id: str | None = None
     attachments: list[AttachmentPayload] | None = None
+    stream_key: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9-]{12,80}$")
 
 
 class TurnSectionPayload(BaseModel):
@@ -140,12 +142,14 @@ class TurnResponsePayload(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     degraded: bool = False
     verification: dict = Field(default_factory=dict)
+    activity: dict | None = None
 
 
 class ControlRequest(BaseModel):
     session_id: str = Field(..., min_length=1)
     action: Literal["interrupt"]
     turn_id: str | None = None
+    stream_key: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9-]{12,80}$")
 
 
 class ControlResponsePayload(BaseModel):
@@ -214,6 +218,8 @@ class SessionMessagePayload(BaseModel):
     sections: list[SessionSectionPayload] | None = None
     tool_calls: list[ToolCallPayload] | None = None
     verification: dict | None = None
+    turn_id: str | None = None
+    activity: dict | None = None
 
 
 class SessionDetailPayload(BaseModel):
@@ -222,6 +228,7 @@ class SessionDetailPayload(BaseModel):
     updated_at: str
     messages: list[SessionMessagePayload]
     has_active_turn: bool = False
+    active_turn_id: str | None = None
 
 
 class SessionMessagePageInfoPayload(BaseModel):
@@ -305,23 +312,46 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
     session_id = session.session_id
     registry = get_turn_registry()
     turn_id = reserved_turn_id or str(uuid.uuid4())
+    stream_key = body.stream_key
     try:
-        is_cancelled = reserved_cancel or registry.register(turn_id, session_id)
+        is_cancelled = reserved_cancel or registry.register(turn_id, session_id, stream_key=stream_key)
     except TurnBusyError as exc:
         raise HTTPException(409, str(exc)) from exc
-    _buffer_for_session(session_id).clear()
-    config = load_app_config()
-    run_dir = config.data_dir / "runs" / turn_id
-    trace_writer = TurnTraceWriter(run_dir)
+    trace_writer: TurnTraceWriter | None = None
     started_at = datetime.now(timezone.utc).isoformat()
+    activity = TurnActivity(turn_id)
+    event_lock = threading.Lock()
+    stream_finished = False
 
-    def capture(evt: TurnEvent) -> None:
-        events.append(evt)
-        trace_writer.record(evt)
-        _publish_stream(session_id, evt)
+    def finish_activity(outcome: str) -> dict | None:
+        with event_lock:
+            return activity.finish(outcome)
+
+    def capture(evt: TurnEvent, *, record_trace: bool = True) -> None:
+        nonlocal stream_finished
+        with event_lock:
+            if stream_finished:
+                return
+            events.append(evt)
+            if record_trace and trace_writer is not None:
+                trace_writer.record(evt)
+            outcome = {"done": "partial" if evt.data.get("degraded") else "done",
+                       "error": "failed", "interrupted": "stopped"}.get(evt.event)
+            snapshot = activity.finish(outcome) if outcome else activity.snapshot() if activity.record(evt) else None
+            if snapshot:
+                _publish_stream(session_id, TurnEvent(
+                    event="activity", data={**snapshot, "stream_key": stream_key}))
+            data = {**evt.data, "turn_id": turn_id, "stream_key": stream_key}
+            # The session stream owns replay IDs. Loop trace IDs are local to a turn.
+            _publish_stream(session_id, TurnEvent(event=evt.event, data=data))
+            stream_finished = outcome is not None
 
     try:
+        _buffer_for_session(session_id).clear()
+        config = load_app_config()
+        trace_writer = TurnTraceWriter(config.data_dir / "runs" / turn_id)
         agent_loop = _loop_for_session(session_id, capture)
+        agent_loop.activity_snapshot = finish_activity
         attachments = [a.model_dump(exclude_none=True) for a in (body.attachments or [])]
         result = agent_loop.run_turn(
             body.message,
@@ -331,29 +361,18 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
             is_cancelled=is_cancelled,
         )
     except AgentUnavailableError as exc:
-        _publish_stream(
-            session_id,
-            TurnEvent(event="error", data={"message": str(exc), "ok": False}),
-        )
+        capture(TurnEvent(event="error", data={"message": str(exc), "ok": False}), record_trace=False)
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except AgentTurnError as exc:
-        _publish_stream(
-            session_id,
-            TurnEvent(event="error", data={"message": str(exc), "ok": False}),
-        )
+        capture(TurnEvent(event="error", data={"message": str(exc), "ok": False}), record_trace=False)
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except LLMExecutionCancelled as exc:
         message = "任务已超时或停止，已有记录已保留。"
         capture(TurnEvent(event="error", data={"message": message, "ok": False}))
         raise HTTPException(status_code=504, detail=message) from exc
     except Exception as exc:
-        _publish_stream(
-            session_id,
-            TurnEvent(
-                event="error",
-                data={"message": f"Agent turn failed: {exc}", "ok": False},
-            ),
-        )
+        capture(TurnEvent(
+            event="error", data={"message": f"Agent turn failed: {exc}", "ok": False}), record_trace=False)
         raise HTTPException(status_code=502, detail=f"Agent turn failed: {exc}") from exc
     finally:
         registry.unregister(turn_id)
@@ -377,6 +396,7 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
         warnings=list(getattr(result, "warnings", []) or []),
         degraded=bool(getattr(result, "degraded", False)),
         verification=dict(getattr(result, "verification", {}) or {}),
+        activity=finish_activity("stopped" if result.interrupted else "partial" if getattr(result, "degraded", False) else "done"),
         sections=[
             TurnSectionPayload(
                 title=s.title,
@@ -396,7 +416,7 @@ def agent_control(body: ControlRequest) -> ControlResponsePayload:
     if body.action != "interrupt":
         raise HTTPException(status_code=400, detail="unsupported action")
     registry = get_turn_registry()
-    if not registry.interrupt(body.session_id, body.turn_id):
+    if not registry.interrupt(body.session_id, body.turn_id, stream_key=body.stream_key):
         raise HTTPException(status_code=404, detail="no active turn")
     return ControlResponsePayload(
         ok=True,
@@ -406,11 +426,11 @@ def agent_control(body: ControlRequest) -> ControlResponsePayload:
 
 
 def _publish_stream(session_id: str, evt: TurnEvent) -> None:
-    normalized = _buffer_for_session(session_id).append(evt)
+    buffer = _buffer_for_session(session_id)
     with _stream_lock:
-        subscribers = _stream_subscribers.get(session_id, [])
-    for q in subscribers:
-        q.put(normalized)
+        normalized = buffer.append(evt)
+        for q in _stream_subscribers.get(session_id, []):
+            q.put(normalized)
 
 
 def _record_audit_turn(
@@ -454,16 +474,24 @@ def _record_audit_turn(
 async def agent_stream(
     request: Request,
     session_id: str = Query(..., min_length=1),
+    stream_key: str | None = Query(default=None, pattern=r"^[a-zA-Z0-9-]{12,80}$"),
+    turn_id: str | None = Query(default=None, min_length=1, max_length=80),
 ) -> StreamingResponse:
     event_queue: queue.Queue[TurnEvent | None] = queue.Queue()
+    buffer = _buffer_for_session(session_id)
     with _stream_lock:
         _stream_subscribers.setdefault(session_id, []).append(event_queue)
-    last_event_id = _resolve_last_event_id(request)
-    replay = _buffer_for_session(session_id).replay_after(last_event_id)
+        replay = buffer.replay_after(_resolve_last_event_id(request), include_activity=True)
+
+    def matches(evt: TurnEvent) -> bool:
+        return ((stream_key is None or evt.data.get("stream_key") == stream_key)
+                and (turn_id is None or evt.data.get("turn_id") == turn_id))
 
     async def event_generator():
         try:
             for evt in replay:
+                if not matches(evt):
+                    continue
                 yield _format_sse_event(evt)
                 if evt.event in {"done", "error", "interrupted"}:
                     return
@@ -475,6 +503,8 @@ async def agent_stream(
                     continue
                 if evt is None:
                     break
+                if not matches(evt):
+                    continue
                 yield _format_sse_event(evt)
                 if evt.event in {"done", "error", "interrupted"}:
                     break
@@ -550,7 +580,7 @@ def list_sessions_payload(store: SessionStore, limit: int, cursor: str | None = 
     )
 
 
-def _session_message_payload(message) -> SessionMessagePayload:
+def _session_message_payload(message, *, include_activity=False) -> SessionMessagePayload:
     sections = None
     if message.sections:
         sections = [
@@ -584,6 +614,8 @@ def _session_message_payload(message) -> SessionMessagePayload:
         sections=sections or None,
         tool_calls=tool_calls or None,
         verification=getattr(message, "verification", None),
+        turn_id=message.metadata.get("turn_id") if include_activity else None,
+        activity=message.metadata.get("turn_activity") if include_activity else None,
     )
 
 
@@ -593,14 +625,15 @@ def get_agent_session(session_id: str) -> SessionDetailPayload:
     session = store.load(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="session not found")
-    registry = get_turn_registry()
+    active_turn_id = get_turn_registry().active_turn_id(session_id)
     return SessionDetailPayload(
         session_id=session.session_id,
         title=session.title,
         updated_at=session.updated_at.isoformat(),
-        has_active_turn=registry.has_active_turn(session_id),
+        has_active_turn=active_turn_id is not None,
+        active_turn_id=active_turn_id,
         messages=[
-            _session_message_payload(message)
+            _session_message_payload(message, include_activity=True)
             for message in session.messages
             if message.role in {"user", "assistant"}
         ],
@@ -613,22 +646,24 @@ def get_agent_session_messages(
     limit: int = Query(50, ge=1, le=100),
     before: int | None = Query(None, ge=0),
 ) -> SessionMessagesPagePayload:
-    return session_messages_payload(_session_store(), session_id, limit, before)
+    return session_messages_payload(_session_store(), session_id, limit, before, include_activity=True)
 
 
 def session_messages_payload(
     store: SessionStore, session_id: str, limit: int, before: int | None,
+    *, include_activity: bool = False,
 ) -> SessionMessagesPagePayload:
     page = store.load_display_page(session_id, limit=limit, before=before)
     if page is None:
         raise HTTPException(status_code=404, detail="session not found")
-    registry = get_turn_registry()
+    active_turn_id = get_turn_registry().active_turn_id(session_id)
     return SessionMessagesPagePayload(
         session_id=page.session_id,
         title=page.title,
         updated_at=page.updated_at.isoformat(),
-        has_active_turn=registry.has_active_turn(session_id),
-        messages=[_session_message_payload(message) for message in page.messages],
+        has_active_turn=active_turn_id is not None,
+        active_turn_id=active_turn_id if include_activity else None,
+        messages=[_session_message_payload(message, include_activity=include_activity) for message in page.messages],
         page=SessionMessagePageInfoPayload(
             start_index=page.start_index,
             total_messages=page.total_messages,

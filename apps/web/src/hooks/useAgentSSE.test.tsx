@@ -42,6 +42,25 @@ it("reconnects a transport error without reporting a failed agent task", async (
   expect(FakeSource.instances).toHaveLength(2);
 });
 
+it("ignores a replaced stream's late open and error callbacks", async () => {
+  const changes = vi.fn();
+  const delta = vi.fn();
+  api.onStatusChange(changes);
+  api.connect("/api/agent/stream?turn_id=first", {});
+  api.connect("/api/agent/stream?turn_id=second", { delta });
+  const [old, current] = FakeSource.instances;
+  old.onopen?.();
+  old.networkError();
+  current.onopen?.();
+  current.dispatchEvent(new MessageEvent("delta", {
+    data: JSON.stringify({ text: "current turn" }), lastEventId: "buf-1",
+  }));
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(changes.mock.calls).toEqual([["connected"]]);
+  expect(delta).toHaveBeenCalledWith({ text: "current turn" });
+  expect(FakeSource.instances).toHaveLength(2);
+});
+
 it.each(["done", "interrupted", "error"])("delivers %s once and closes a terminal stream", async event => {
   const terminal = vi.fn(); const error = vi.fn(); const reconnect = vi.fn();
   api.connect("/api/agent/stream?session_id=test", { error, reconnect, [event]: terminal });
