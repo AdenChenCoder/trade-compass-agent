@@ -69,6 +69,11 @@ for line in sys.stdin:
             with open(os.environ['FAKE_RECORD'],'a') as f:
                 f.write(json.dumps(msg['params'])+'\n')
         emit({'id':msg['id'],'result':{'turn':{'id':'turn-test'}}})
+        if os.environ.get('FAKE_STALE_TERMINAL_EVENTS'):
+            emit({'method':'error','params':{'threadId':'other-thread','turnId':'turn-test',
+                'willRetry':False,'error':{'message':'stale error'}}})
+            emit({'method':'turn/completed','params':{'threadId':msg['params']['threadId'],
+                'turn':{'id':'previous-turn','status':'failed'}}})
         if os.environ.get('FAKE_STALL') or (tools and os.environ.get('FAKE_STALL_TOOLS')):
             continue
         if tools and not os.environ.get('FAKE_SKIP_TOOLS'):
@@ -110,6 +115,13 @@ def test_native_text_and_learning_do_not_require_api_key(native_config):
     provider = create_llm_provider(provider="codex", model="", enabled=True, config=native_config)
     from trade_compass_agent.llm.providers import LLMRequest
     assert provider.complete(LLMRequest(prompt="摘要", purpose="learning")).text == "原生回答"
+
+
+
+def test_native_ignores_stale_turn_error_and_completion(native_config, monkeypatch):
+    monkeypatch.setenv("FAKE_STALE_TERMINAL_EVENTS", "1")
+    client = NativeAgentClient(native_config)
+    assert client.complete([ChatMessage(role="user", content="你好")]).content == "原生回答"
 
 
 def test_native_codex_child_uses_system_proxy_with_only_no_proxy_exported(native_config, monkeypatch):

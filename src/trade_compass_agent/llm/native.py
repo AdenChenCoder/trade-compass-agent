@@ -322,12 +322,16 @@ class NativeAgentClient:
                             usage_total = _usage_total(params.get("tokenUsage", {}).get("total"))
                     elif method == "turn/completed":
                         state = params.get("turn", {})
+                        if params.get("threadId", thread) != thread or state.get("id", turn) != turn:
+                            continue
                         if state.get("status") != "completed":
                             raise AgentUnavailableError("Codex 本轮未完成，请检查登录、模型可用性和额度后重试。")
                         if conversation and usage_total is not None:
                             conversation.set_usage_total(usage_total)
                         return "\n".join(final), _usage_difference(usage_total, usage_baseline)
                     elif method == "error" and not params.get("willRetry", False):
+                        if params.get("threadId", thread) != thread or params.get("turnId", turn) != turn:
+                            continue
                         raise AgentUnavailableError("Codex 请求失败，请检查登录、网络和模型可用性。")
             except BaseException:
                 try:
