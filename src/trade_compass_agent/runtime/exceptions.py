@@ -23,6 +23,10 @@ class AgentTurnError(Exception):
         self.status_code = status_code
 
 
+class LLMIncompleteResponseError(AgentTurnError):
+    """A completed generation contained no final answer or executable tool call."""
+
+
 class ModelRateLimited(AgentTurnError):
     """The model service supplied a future recovery time."""
 
@@ -33,9 +37,15 @@ class ModelRateLimited(AgentTurnError):
         self.model = model
 
 
+class LLMOutputLimitError(AgentTurnError):
+    """Safe generation metadata without retaining partial/private model output."""
 
-class LLMIncompleteResponseError(AgentTurnError):
-    """A completed generation contained no final answer or executable tool call."""
+    def __init__(self, message: str = "模型已达到输出上限，未完成本轮结果", *,
+                 output_limit: int | None = None, final_content_chars: int = 0, reasoning_started: bool = False) -> None:
+        super().__init__(message)
+        self.output_limit = output_limit
+        self.final_content_chars = final_content_chars
+        self.reasoning_started = reasoning_started
 
 
 class AttachmentInputError(AgentTurnError):
