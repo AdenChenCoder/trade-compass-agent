@@ -52,6 +52,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
       };
     }, fixture.subscription);
     await page.goto('/settings');
+    await page.getByRole('tab', { name: '手机连接', exact: true }).click();
     await page.getByText('连接遇到问题？', { exact: true }).click();
     const mobileLink = page.getByRole('link', { name: '打开移动端入口' });
     await expect(mobileLink).toHaveAttribute('href', 'https://localhost:19746/mobile/');
@@ -93,6 +94,15 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     await phone.reload();
     await expect(phone.getByLabel('电脑上的六位配对码')).toBeVisible();
     await phone.getByLabel('电脑上的六位配对码').fill(code);
+    const botTab = phone.getByRole('button', { name: 'Bot', exact: true });
+    const botComposer = phone.getByRole('textbox', { name: '给 Bot 发消息' });
+    await expect(botTab).toHaveAttribute('aria-current', 'page');
+    await expect(botComposer).toBeVisible();
+    await botComposer.fill('配对后留在主 Bot 的草稿');
+    await phone.reload();
+    await expect(botTab).toHaveAttribute('aria-current', 'page');
+    await expect(botComposer).toHaveValue('配对后留在主 Bot 的草稿');
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await expect(phone.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     await expect(desktopCode).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('desktop-paired.png'), fullPage: true, animations: 'disabled' });
@@ -102,13 +112,13 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     }
     await phone.screenshot({ path: testInfo.outputPath('phone-sessions.png'), fullPage: true, animations: 'disabled' });
     await phone.getByRole('button', { name: /消费行业观察/ }).click();
-    // The narrow rail must leave the conversation and composer usable on small screens.
+    // Navigation must leave the conversation and composer usable on small screens.
     for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 420 }, { width: 390, height: 844 }]) {
       await phone.setViewportSize(viewport);
       await phone.getByLabel('消息', { exact: true }).fill('通过 PWA 继续这个会话');
       await expect(phone.getByRole('button', { name: '发送', exact: true })).toBeInViewport();
       await expect(phone.getByLabel('消息', { exact: true })).toBeInViewport();
-      await expect(phone.getByRole('button', { name: '连接', exact: true })).toBeInViewport();
+      await expect(phone.getByRole('button', { name: '手机连接', exact: true })).toBeInViewport();
       expect(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     }
     await phone.getByRole('button', { name: '发送', exact: true }).click();
@@ -118,7 +128,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     const cookie = (await context.cookies()).find(cookie => cookie.name === '__Host-compass-device')!;
     expect(cookie.httpOnly && cookie.secure && cookie.sameSite === 'Strict').toBe(true);
     expect(await phone.evaluate(() => JSON.stringify(localStorage))).not.toContain(cookie.value);
-    await phone.getByRole('button', { name: '连接', exact: true }).click();
+    await phone.getByRole('button', { name: '手机连接', exact: true }).click();
     const connectionChecks = await phone.evaluate(() => performance.getEntriesByType('resource').filter(entry => entry.name.includes('/pairing/status')).length);
     await phone.getByRole('button', { name: '刷新连接状态', exact: true }).click();
     await expect.poll(() => phone.evaluate(() => performance.getEntriesByType('resource').filter(entry => entry.name.includes('/pairing/status')).length)).toBeGreaterThan(connectionChecks);
@@ -126,7 +136,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     const connectionCard = phone.getByRole('region', { name: '电脑连接状态' });
     await connectionCard.getByText('连接管理', { exact: true }).click();
     await expect(connectionCard.getByRole('button', { name: '移除连接' })).toBeVisible();
-    await expect(connectionCard.getByText('移除连接后，需要重新扫码。电脑中的会话会保留。')).toBeVisible();
+    await expect(connectionCard.getByText('移除连接后，需要重新扫码。电脑中的对话会保留。')).toBeVisible();
     await connectionCard.getByText('连接管理', { exact: true }).click();
     await expect(phone.getByText('通知未收到？')).toHaveCount(0);
     await phone.getByRole('switch', { name: '手机通知', exact: true }).click();
@@ -145,16 +155,20 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     await phone.screenshot({ path: testInfo.outputPath('pwa-notifications.png'), fullPage: true, animations: 'disabled' });
     await context.setOffline(true);
     await phone.reload();
+    await expect(phone.getByText('Bot 对话暂不可用')).toBeVisible();
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await phone.getByRole('button', { name: /消费行业观察/ }).click();
     await expect(phone.getByText('已在电脑上的同一个会话收到：通过 PWA 继续这个会话')).toBeVisible();
     await expect(phone.getByRole('button', { name: '发送', exact: true })).toBeDisabled();
     await context.setOffline(false);
     await phone.reload();
+    await expect(botTab).toHaveAttribute('aria-current', 'page');
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await expect(phone.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     await expect(page.getByRole('button', { name: '数字一致，批准' })).toHaveCount(0);
     await phone.getByRole('button', { name: /消费行业观察/ }).click();
     await expect(phone.getByText('已在电脑上的同一个会话收到：通过 PWA 继续这个会话')).toBeVisible();
-    await phone.getByRole('button', { name: '连接', exact: true }).click();
+    await phone.getByRole('button', { name: '手机连接', exact: true }).click();
     await expect(phone.getByRole('switch', { name: '接收任务提醒' })).not.toBeChecked();
     // Existing test subscriptions stay test-only. A fresh task appears in the queue only after opt-in.
     await page.request.post('/test/task');
@@ -180,7 +194,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     await expect.poll(() => phone.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.data.kind === 'task'))).toBe(true);
     expect(await phone.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.title === '交易罗盘任务消息' && n.data.kind === 'task'))).toBe(true);
     const worker = context.serviceWorkers().find(w => w.url().startsWith(mobileURL!))!;
-    await phone.getByRole('button', { name: '会话', exact: true }).click();
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await phone.getByLabel('消息', { exact: true }).fill('收到通知时保留这份未发送草稿');
     await phone.getByRole('button', { name: '任务消息', exact: true }).click();
     await phone.getByRole('button', { name: '查看任务详情：收盘复盘已完成', exact: true }).click();
@@ -188,17 +202,17 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     expect(await clickTaskNotification(worker, taskPush.id, true)).toBeNull();
     await expect(phone.getByRole('dialog')).toHaveCount(0);
     await expect(phone.getByText('任务推送验证：手机页面资源检查完成。')).toHaveCount(2);
-    await phone.getByRole('button', { name: '会话', exact: true }).click();
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('收到通知时保留这份未发送草稿');
     await phone.getByRole('button', { name: '任务消息', exact: true }).click();
     await expect(phone.getByText('任务推送验证：手机页面资源检查完成。')).toHaveCount(2);
     await phone.screenshot({ path: testInfo.outputPath('phone-alerts.png'), fullPage: true, animations: 'disabled' });
-    await phone.getByRole('button', { name: '连接', exact: true }).click();
+    await phone.getByRole('button', { name: '手机连接', exact: true }).click();
     await expect(phone.getByRole('switch', { name: '接收任务提醒' })).toBeChecked();
     await phone.screenshot({ path: testInfo.outputPath('phone-settings.png'), fullPage: true, animations: 'disabled' });
     await phone.setViewportSize({ width: 320, height: 568 });
     expect(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-    await phone.getByRole('button', { name: '会话', exact: true }).click();
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('收到通知时保留这份未发送草稿');
     await phone.setViewportSize({ width: 390, height: 844 });
     // Cold launch: simulate the OS opening only the application's home URL, losing ?view=notices.
@@ -213,10 +227,63 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     await reopened.goto(mobileURL!);
     await expect(reopened.getByText('任务推送验证：手机页面资源检查完成。')).toHaveCount(3);
     await reopened.reload();
-    await expect(reopened.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
+    await expect(reopened.getByRole('button', { name: 'Bot', exact: true })).toHaveAttribute('aria-current', 'page');
+    // Bot notifications carry only a delivery ID. A paired browser resolves the
+    // card from the host after resuming, and its current draft stays mounted.
+    await expect(reopened.getByRole('heading', { name: '罗盘幕僚' })).toBeVisible();
+    await expect(reopened.getByRole('button', { name: /项待你决定/ })).toHaveCount(0);
+    await reopened.getByRole('textbox', { name: '给 Bot 发消息' }).fill('未发送的幕僚草稿');
+    await reopened.getByRole('button', { name: '工作与设置', exact: true }).click();
+    await expect(reopened.getByRole('dialog', { name: '工作与设置' })).toBeVisible();
+    const target = await (await page.request.post('/test/bot-attention')).json();
+    await expect.poll(async () => (await (await page.request.get('/test/pwa')).json()).payloads.length).toBe(4);
+    const botPush = (await (await page.request.get('/test/pwa')).json()).payloads[3];
+    expect(botPush.kind).toBe('bot_attention');
+    expect(JSON.stringify(botPush)).not.toContain(target.attention_id);
+    expect(JSON.stringify(botPush)).not.toContain('观察窗口');
+    const reopenedCDP = await context.newCDPSession(reopened);
+    await reopenedCDP.send('ServiceWorker.enable');
+    await reopenedCDP.send('ServiceWorker.deliverPushMessage', { origin: 'https://localhost:19746', registrationId, data: JSON.stringify(botPush) });
+    await expect.poll(() => reopened.evaluate(async id => (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.tag === id), botPush.id)).toBe(true);
+    await expect(reopened.getByRole('dialog', { name: '工作与设置' })).toBeVisible();
+    await context.setOffline(true);
+    await expect(reopened.getByRole('status', { name: '等待连接' })).toBeVisible();
+    expect(await clickTaskNotification(worker, botPush.id, true)).toBeNull();
+    await reopened.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)))));
+    await context.setOffline(false);
+    const attention = reopened.getByRole('region', { name: '确认观察窗口' });
+    await expect(reopened.getByRole('dialog', { name: '工作与设置' })).toHaveCount(0);
+    await expect(attention).toBeFocused();
+    await expect(reopened.getByRole('textbox', { name: '给 Bot 发消息' })).toHaveValue('未发送的幕僚草稿');
+    await reopened.screenshot({ path: testInfo.outputPath('phone-bot-attention.png'), fullPage: true, animations: 'disabled' });
+    // Simulate the OS opening only the home URL when the same delivery is displayed again.
+    await reopenedCDP.send('ServiceWorker.deliverPushMessage', { origin: 'https://localhost:19746', registrationId, data: JSON.stringify(botPush) });
+    await expect.poll(() => reopened.evaluate(async id => (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.tag === id), botPush.id)).toBe(true);
+    await reopened.close();
+    expect(await clickTaskNotification(worker, botPush.id, false)).toBe(mobileURL);
+    const cold = await context.newPage();
+    await cold.goto(mobileURL!);
+    const coldAttention = cold.getByRole('region', { name: '确认观察窗口' });
+    await expect(coldAttention).toBeFocused();
+    await expect(cold.getByRole('textbox', { name: '给 Bot 发消息' })).toHaveValue('未发送的幕僚草稿');
+    await expect.poll(() => cold.evaluate(async () => {
+      const registration = await navigator.serviceWorker.ready;
+      return new Promise(resolve => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = event => { channel.port1.close(); resolve(event.data); };
+        registration.active!.postMessage({ type: 'compass-navigation-get' }, [channel.port2]);
+      });
+    })).toBeNull();
+    await cold.reload();
+    await expect(cold.getByRole('button', { name: 'Bot', exact: true })).toHaveAttribute('aria-current', 'page');
+    await expect(cold.getByRole('textbox', { name: '给 Bot 发消息' })).toHaveValue('未发送的幕僚草稿');
+    await coldAttention.getByRole('button', { name: '采用 20 日' }).click();
+    await coldAttention.getByRole('button', { name: '回复并继续' }).click();
+    await expect(coldAttention.getByText('已处理')).toBeVisible();
+    await expect(cold.getByRole('button', { name: /项待你决定/ })).toHaveCount(0);
     await page.getByRole('button', { name: '移除', exact: true }).click();
     await page.getByRole('button', { name: '确认移除', exact: true }).click();
-    await expect(reopened.getByRole('alert')).toContainText('连接已失效');
+    await expect(cold.getByRole('alert')).toContainText('连接已失效');
   } finally { await context.close(); await browser.close(); }
 });
 

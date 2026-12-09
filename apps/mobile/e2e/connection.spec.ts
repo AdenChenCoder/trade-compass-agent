@@ -29,17 +29,13 @@ function pinned(endpoint: string, fingerprint: string, path: string, method: str
 
 test('pair in desktop UI, continue the same session on phone, view tasks and revoke', async ({ browser, page }, testInfo) => {
   await page.goto('/settings');
+  await page.getByRole('tab', { name: '手机连接', exact: true }).click();
   await page.getByRole('button', { name: '开启手机连接', exact: true }).click();
-  await page.getByText('原生开发测试入口', { exact: true }).click();
-  await page.getByLabel('手机可访问的电脑地址').fill('https://127.0.0.1:19745');
-  await page.getByRole('button', { name: '生成二维码' }).click();
-  await expect(page.getByAltText('用交易罗盘手机测试版扫描此配对二维码')).toBeVisible();
-  let clipboard = '';
-  await page.exposeFunction('captureClipboard', (text: string) => { clipboard = text; });
-  await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { value: { writeText: (text: string) => (window as any).captureClipboard(text) } }); });
-  await page.getByRole('button', { name: '复制连接信息', exact: true }).click();
-  await expect.poll(() => clipboard.length).toBeGreaterThan(100);
-  const invitation = JSON.parse(clipboard);
+  await expect(page.getByText('手机连接已开启', { exact: true })).toBeVisible();
+  // The native bridge uses the same invitation API with the fixture's direct TLS endpoint.
+  const request = await page.request.post('/api/mobile/pairing/invitations');
+  expect(request.ok()).toBeTruthy();
+  const invitation = { ...await request.json(), endpoint: 'https://127.0.0.1:19745' };
   const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   let state: any = null;
   let uncertain = false;
@@ -64,15 +60,18 @@ test('pair in desktop UI, continue the same session on phone, view tasks and rev
     (window as any).Capacitor = { PluginHeaders: [{ name: 'Compass', methods: ['connection','pair','request','forget'].map(name => ({ name, rtype: 'promise' })) }], nativePromise: (...args: any[]) => (window as any).nativeCall(...args) };
   });
   await phone.goto('/phone/');
-  await phone.getByText('使用复制的连接信息').click();
+  await phone.getByLabel('手机名称').fill('原生桥接测试手机');
+  await phone.getByText('扫码或安装遇到问题？', { exact: true }).click();
   await phone.getByLabel('电脑连接信息').fill(JSON.stringify(invitation));
-  await phone.getByRole('button', { name: '申请连接', exact: true }).click();
-  await expect(phone.getByText('核对两端数字一致')).toBeVisible();
-  const code = await phone.locator('.pair-code strong').textContent();
-  await expect(page.getByText(code!, { exact: true })).toBeVisible();
+  await phone.getByRole('button', { name: '继续连接', exact: true }).click();
+  const codeInput = phone.getByLabel('电脑上的六位配对码');
+  await expect(codeInput).toBeVisible();
+  const computerCode = page.locator('[aria-label="原生桥接测试手机的配对码"]');
+  await expect(computerCode).toHaveText(/^\d{6}$/);
+  const code = (await computerCode.textContent())!;
   await page.screenshot({ path: testInfo.outputPath('desktop-pairing.png'), fullPage: true });
   await phone.screenshot({ path: testInfo.outputPath('phone-pairing.png'), fullPage: true });
-  await page.getByRole('button', { name: '数字一致，批准' }).click();
+  await codeInput.fill(code);
   await phone.getByRole('button', { name: /消费行业观察/ }).click();
   await expect(phone.getByText('我们可以从需求变化、企业盈利和估值三个方面继续讨论。')).toBeVisible();
   const desktopChat = await page.context().newPage();
@@ -91,13 +90,14 @@ test('pair in desktop UI, continue the same session on phone, view tasks and rev
   await expect(phone.getByLabel('消息', { exact: true })).toBeEnabled();
   await phone.getByLabel('消息', { exact: true }).fill('执行结果不确定时，保留这段文字');
   await phone.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(phone.getByText('电脑曾中断，无法确定这条请求是否完成。请先检查历史和执行结果，再决定是否发起新请求。')).toBeVisible();
+  await expect(phone.getByText('处理曾中断，无法确定这条请求是否完成。请先检查历史和执行结果，再决定是否发起新请求。')).toBeVisible();
   await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('执行结果不确定时，保留这段文字');
   await phone.getByRole('button', { name: '任务消息', exact: true }).click();
   await expect(phone.getByText('收盘复盘已完成')).toBeVisible();
   await phone.screenshot({ path: testInfo.outputPath('phone-notices.png'), fullPage: true });
   await page.getByRole('button', { name: '移除', exact: true }).click();
-  await expect(phone.getByRole('alert')).toContainText('连接授权已失效');
+  await page.getByRole('button', { name: '确认移除', exact: true }).click();
+  await expect(phone.getByRole('alert')).toContainText('连接已失效');
   await phone.close();
 });
 

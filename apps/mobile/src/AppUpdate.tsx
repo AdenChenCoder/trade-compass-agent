@@ -5,6 +5,7 @@ import { Capacitor } from '@capacitor/core';
 // executing in the document. Compare both versions; never force a live reload.
 export function AppUpdate() {
   const [available, setAvailable] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => {
     if (Capacitor.isNativePlatform() || location.protocol !== 'https:' || !('serviceWorker' in navigator)) return;
@@ -58,13 +59,13 @@ export function AppUpdate() {
       for (const channel of ports) { channel.port1.close(); channel.port2.close(); }
     };
   }, []);
-  if (!available) return null;
-  return <aside className="app-update" role="status"><div><strong>检测到新的版本，是否更新？</strong>{error ? <span>{error}</span> : null}</div>
-    <button onClick={() => {
+  if (!available || dismissed) return null;
+  return <aside className="app-update" role="status"><div className="app-update-copy"><strong>发现新版本</strong>{error ? <span>{error}</span> : null}</div>
+    <div className="app-update-actions"><button onClick={() => {
       const event = new Event('compass-before-update', { cancelable: true });
       if (!window.dispatchEvent(event)) { setError('暂时无法保存当前页面，请稍后重试。'); return; }
       location.reload();
-    }}>确定</button></aside>;
+    }}>立即更新</button><button type="button" onClick={() => setDismissed(true)}>稍后</button></div></aside>;
 }
 
 export function restoreUpdateView(computerId?: string) {
@@ -75,8 +76,8 @@ export function restoreUpdateView(computerId?: string) {
     const value = JSON.parse(raw);
     sessionStorage.removeItem('compass.resume-after-update');
     if (value.computerId !== computerId || !Number.isFinite(value.createdAt) || Date.now() - value.createdAt > 300_000
-        || !['sessions', 'notices', 'connection'].includes(value.tab)
+        || !['sessions', 'notices', 'connection', 'bots'].includes(value.tab)
         || (value.selected !== null && typeof value.selected !== 'string')) return null;
-    return value as { tab: 'sessions' | 'notices' | 'connection'; selected: string | null };
+    return value as { tab: 'sessions' | 'notices' | 'connection' | 'bots'; selected: string | null };
   } catch { return null; }
 }
