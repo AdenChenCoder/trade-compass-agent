@@ -21,8 +21,15 @@ def test_corrected_archive_scope_is_reported_from_real_write_receipts(tmp_path, 
         ChatCompletion(content=None, tool_calls=[ToolCall("good", "write_memory", json.dumps({"scope": "acceptance", "content": saved}))]),
         ChatCompletion(content="已保存合成归档。"),
     ]
-    monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(
-        stream_complete=lambda *a, **k: completions.pop(0)))
+    def stream(messages, **kwargs):
+        from report_contract_helpers import report_reply
+        try:
+            payload = json.loads(messages[-1].content)
+        except ValueError:
+            payload = {}
+        reply = report_reply(messages, inference=payload.get("draft") if "schema" in payload else None)
+        return reply or completions.pop(0)
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(stream_complete=stream))
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
         llm=LLMConfig(provider="disabled"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))

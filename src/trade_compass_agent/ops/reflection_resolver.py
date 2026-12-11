@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+import math
 from typing import Any
 
 from trade_compass_agent.config import AppConfig
@@ -48,6 +50,11 @@ def extract_alerts(predictions: dict[str, Any]) -> list[str]:
     return alerts
 
 
+def extract_alert_records(predictions):
+    return [row for key in _ALERT_STEP_KEYS for row in predictions.get(key, {}).get("alert_records", [])
+            if isinstance(row, dict) and isinstance(row.get("symbol"), str) and row["symbol"]]
+
+
 def resolve_pending_with_market(
     pending: PendingReflection,
     config: AppConfig,
@@ -58,7 +65,7 @@ def resolve_pending_with_market(
 
     Returns None to keep pending when run_date is today or later (need elapsed time).
     """
-    today = as_of or date.today()
+    today = as_of or datetime.now(ZoneInfo(config.scheduler.timezone)).date()
     try:
         run_date = date.fromisoformat(pending.run_date)
     except ValueError:
@@ -70,7 +77,7 @@ def resolve_pending_with_market(
     predictions = pending.predictions
     positions = extract_position_snapshots(predictions)
     if not positions:
-        return {}, f"[{pending.job_id} {pending.run_date}] {pending.summary}（无持仓快照）"
+        return None
 
     from trade_compass_agent.portfolio import JsonPaperPortfolio
     from trade_compass_agent.runtime.market_stack import MarketStack
@@ -80,10 +87,7 @@ def resolve_pending_with_market(
         costs=config.trading_costs,
     )
     stack = MarketStack.from_config(config)
-    current = {
-        p.symbol: p
-        for p in portfolio.positions_with_market_prices(stack.provider)
-    }
+    current = portfolio.positions_with_market_prices(stack.provider)
 
     comparisons: list[str] = []
     actuals: dict[str, Any] = {"positions": [], "alerts": extract_alerts(predictions)}
@@ -92,28 +96,39 @@ def resolve_pending_with_market(
         symbol = snap.get("symbol")
         if not symbol:
             continue
-        predicted_pnl = float(snap.get("pnl_pct", 0))
-        held = current.get(symbol)
+        baseline = snap.get("pnl_pct")
+        if (snap.get("price_is_fresh") is False or not isinstance(baseline, (int, float))
+                or isinstance(baseline, bool) or not math.isfinite(baseline)):
+            continue
+        predicted_pnl = float(baseline)
+        matches = [p for p in current if p.symbol == symbol and (not snap.get("account") or p.account == snap["account"])]
+        if len(matches) > 1:
+            continue  # A legacy symbol-only snapshot cannot identify an account.
+        held = matches[0] if matches else None
         if held is None:
             actuals["positions"].append({
                 "symbol": symbol,
                 "predicted_pnl_pct": round(predicted_pnl, 2),
-                "status": "closed",
+                "status": "closed", "basis": "position_snapshot_change",
             })
-            comparisons.append(f"{symbol} 预测{predicted_pnl:+.1f}%→已平仓")
+            comparisons.append(f"{symbol} 记录时{predicted_pnl:+.1f}%→已平仓")
             continue
 
-        actual_pnl = (
-            (held.last_price / held.avg_cost - 1) * 100
-            if held.avg_cost > 0
-            else 0.0
-        )
+        if (held.price_is_fresh is not True or type(held.last_price) not in {int, float}
+                or type(held.avg_cost) not in {int, float} or not math.isfinite(held.last_price)
+                or not math.isfinite(held.avg_cost) or held.last_price <= 0 or held.avg_cost <= 0):
+            continue
+        actual_pnl = (held.last_price / held.avg_cost - 1) * 100
         delta = actual_pnl - predicted_pnl
         entry = {
             "symbol": symbol,
             "predicted_pnl_pct": round(predicted_pnl, 2),
             "actual_pnl_pct": round(actual_pnl, 2),
             "delta_pnl_pct": round(delta, 2),
+            "basis": "position_snapshot_change",
+            "account": held.account,
+            "observation": {"avg_cost": held.avg_cost, "last_price": held.last_price,
+                            "price_is_fresh": held.price_is_fresh},
         }
         actuals["positions"].append(entry)
         if abs(delta) >= 2.0:
@@ -125,9 +140,9 @@ def resolve_pending_with_market(
         if len(comparisons) > 6:
             lesson += f" 等{len(comparisons)}只"
     else:
-        lesson = f"[{pending.job_id} {pending.run_date}] {pending.summary}（持仓变动<2%）"
+        lesson = f"[{pending.job_id} {pending.run_date}] 已核对持仓的盈亏比例变动小于2个百分点。"
 
-    return actuals, lesson
+    return (actuals, lesson) if actuals["positions"] else None
 
 
 def make_market_resolve_fn(config: AppConfig):

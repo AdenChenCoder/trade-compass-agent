@@ -66,9 +66,7 @@ class TestResolvePendingWithMarket:
             predictions={"weekly_summary": {"turns": 3}},
             summary="周度摘要",
         )
-        actuals, lesson = resolve_pending_with_market(pending, config, as_of=date(2026, 6, 10))
-        assert actuals == {}
-        assert "无持仓快照" in lesson
+        assert resolve_pending_with_market(pending, config, as_of=date(2026, 6, 10)) is None
 
     def test_compares_portfolio_pnl(self, config: AppConfig, monkeypatch: pytest.MonkeyPatch):
         pending = PendingReflection(
@@ -87,7 +85,7 @@ class TestResolvePendingWithMarket:
             summary="收盘检查",
         )
 
-        pos_600183 = MagicMock(symbol="600183", avg_cost=100.0, last_price=125.0)
+        pos_600183 = MagicMock(symbol="600183", account="short_stock", price_is_fresh=True, avg_cost=100.0, last_price=125.0)
 
         monkeypatch.setattr(
             "trade_compass_agent.portfolio.JsonPaperPortfolio",
@@ -126,8 +124,8 @@ class TestResolveAllJobReflections:
             run_date=date(2026, 6, 1),
         )
 
-        pos = MagicMock(symbol="600183", avg_cost=100.0, last_price=110.0)
-        pos2 = MagicMock(symbol="002491", avg_cost=100.0, last_price=115.0)
+        pos = MagicMock(symbol="600183", account="short_stock", price_is_fresh=True, avg_cost=100.0, last_price=110.0)
+        pos2 = MagicMock(symbol="002491", account="short_stock", price_is_fresh=True, avg_cost=100.0, last_price=115.0)
         monkeypatch.setattr(
             "trade_compass_agent.portfolio.JsonPaperPortfolio",
             lambda *a, **k: MagicMock(
@@ -146,3 +144,10 @@ class TestResolveAllJobReflections:
         assert reflection.pending_count("eod_review") == 0
         assert reflection.get_context("close")
         assert reflection.get_context("eod_review")
+
+
+@pytest.fixture(autouse=True)
+def isolated_outcome_model(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr("trade_compass_agent.llm.providers.create_chat_client",
+                        lambda *_: SimpleNamespace(complete=lambda *a, **k: SimpleNamespace(content='{"outcomes":[]}')))

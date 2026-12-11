@@ -153,9 +153,8 @@ class TestJobReflection:
         assert reflection.pending_count("premarket") == 1
 
         resolved = reflection.resolve_pending("premarket")
-        assert len(resolved) == 1
-        assert resolved[0].run_id == "run-1"
-        assert reflection.pending_count("premarket") == 0
+        assert resolved == []
+        assert JobReflection(tmp_path).pending_count("premarket") == 1
 
     def test_custom_resolve_fn(self, tmp_path: Path):
         reflection = JobReflection(tmp_path)
@@ -175,8 +174,8 @@ class TestJobReflection:
         reflection.resolve_pending("eod_review")
 
         ctx = reflection.get_context("eod_review")
-        assert ctx
-        assert "复盘完成" in ctx
+        assert ctx == ""
+        assert reflection.pending_count("eod_review") == 1
 
     def test_empty_context(self, tmp_path: Path):
         reflection = JobReflection(tmp_path)

@@ -16,6 +16,36 @@ def read(client, monkeypatch, path):
     return response.json()
 
 
+def test_readable_review_history_pairs_each_reason_with_its_own_date(client, monkeypatch, tmp_path):
+    store = MemoryStore(tmp_path)
+    created = store.add('买入信号需要验证适用条件')
+    entry_id = created['entry_id']
+    monkeypatch.setattr('trade_compass_agent.memory.memory_store._now_iso', lambda: '2026-11-30T08:00:00+00:00')
+    store.record_candidate_review(entry_id=entry_id, expected_version=1, decision='defer',
+                                  reason='缺少独立案例', evidence=['observation:case-one'])
+    monkeypatch.setattr('trade_compass_agent.memory.memory_store._now_iso', lambda: '2026-12-01T08:00:00+00:00')
+    store.record_candidate_review(entry_id=entry_id, expected_version=2, decision='admit',
+                                  reason='已核实适用条件', evidence=['observation:case-two'],
+                                  content='买入信号需要验证适用条件')
+    ledger = tmp_path / '.memory_meta.json'
+    before = ledger.read_bytes()
+    entries = read(client, monkeypatch, tmp_path)['entries']
+    assert entries[0]['reviews'] == [
+        {'version': 3, 'reviewed_at': '2026-12-01T08:00:00+00:00', 'outcome': 'adopted', 'reason': '已核实适用条件'},
+        {'version': 2, 'reviewed_at': '2026-11-30T08:00:00+00:00', 'outcome': 'retained', 'reason': '缺少独立案例'},
+    ]
+    assert entries[0]['evidence'] == ['observation:case-one', 'observation:case-two']
+    assert all(row['reviews'] == [] for row in entries[1:])
+    assert ledger.read_bytes() == before
+
+    store.archive_entry(entry_id=entry_id, expected_version=3, actor='user', reason='用户决定停用')
+    newest = read(client, monkeypatch, tmp_path)['entries'][0]
+    assert newest['status'] == 'archived'
+    assert newest['reviews'][0] == {
+        'version': 3, 'reviewed_at': '2026-12-01T08:00:00+00:00', 'outcome': 'unrecorded', 'reason': '已核实适用条件',
+    }
+
+
 def test_existing_duplicate_is_readable_without_migration_or_rewriting(client, monkeypatch, tmp_path):
     # Already-migrated ledgers contain only duplicate_of, not a successor field.
     winner = EntryMeta(entry_id='kept', text='仅使用有效行情下单，行情过期时重新查询。', source='curator')
