@@ -197,6 +197,17 @@ def for_child(db, work_id):
     return dict(row) if row else None
 
 
+def original_request(service, claim):
+    with service.connect() as db:
+        row = db.execute(
+            "SELECT json_extract(event.payload, '$.content') AS content FROM bot_delegations d "
+            "JOIN bot_events event ON event.id=json_extract(d.scope, '$.root_event_id') AND event.bot_id=d.main_bot_id "
+            "WHERE d.child_work_id=? AND d.specialist_bot_id=? AND event.kind='user_message'",
+            (claim["work"]["id"], claim["bot"]["id"]),
+        ).fetchone()
+    return row["content"] if row else None
+
+
 def for_work(db, work_id):
     return db.execute("SELECT id FROM bot_delegations WHERE child_work_id=? OR main_work_id=?", (work_id, work_id)).fetchone()
 
@@ -362,7 +373,7 @@ def _verified_inputs(service, db, row, publication):
 
 
 def _missing_items(service, row, run_id, action, verification):
-    from trade_compass_agent.runtime.report_coverage import CoverageReview, UnmetData
+    from trade_compass_agent.runtime.report_coverage import DelegationCoverageReview, UnmetData
 
     objective = json.loads(row["scope"])["objective"]
     if action.kind == "ask_user" and verification is None:
@@ -375,7 +386,7 @@ def _missing_items(service, row, run_id, action, verification):
                 return []
             gaps = {finding["item_id"] for finding in verdict["findings"]
                     if finding["category"] == "data" and finding["code"] == "declared_gap"}
-            review = CoverageReview.model_validate(publication["review"])
+            review = DelegationCoverageReview.model_validate(publication["review"])
             quotes = [item.requirement if item.requirement in item.request_quote else item.request_quote
                       for item in review.missing if isinstance(item, UnmetData)
                       and item.request_quote in objective and set(item.gap_ids) <= gaps]

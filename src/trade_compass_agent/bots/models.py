@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_serializer, model_validator
 
 from trade_compass_agent.domain import AccountKind
 
@@ -492,9 +492,13 @@ ReviewTime = Annotated[str, Field(pattern=r"^(?:0[9]|1[0-8]):[0-5][0-9]$")]
 UserMessageIds = Annotated[list[Annotated[str, Field(pattern=r"^(?:input:)?[0-9a-f]{32}$")]], Field(max_length=8)]
 
 
+ReviewInterval = Annotated[int, Field(ge=1, le=20)]
+
+
 class ResearchTracking(Contract):
     quote: str = Field(min_length=1, max_length=400, description="逐字摘录原话里明确交办持续研究的部分")
     review_time: ReviewTime = Field(default="15:30", description="沪深交易日的复查时间，上海时间 HH:MM")
+    interval_sessions: ReviewInterval = 1
     sessions: int | None = Field(default=None, ge=1, le=20, description="若有明确期限，从首轮之后计算的交易日复查次数")
 
 
@@ -502,6 +506,12 @@ class FollowUpOffer(Contract):
     subject: str = Field(min_length=1, max_length=160, description="用户消息中出现的确切证券、主题或材料名称")
     sessions: int | None = Field(default=None, ge=1, le=10, description="若建议有限跟踪，首轮之后复查的交易日数；一次性研究留空")
     review_time: ReviewTime = "15:30"
+    interval_sessions: ReviewInterval = 1
+
+
+class ResearchReviewFocus(Contract):
+    checks: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2400)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1400)]
 
 
 class WorkReference(Contract):
@@ -550,6 +560,7 @@ class Action(Contract):
     memory_quote: str = Field(default="", max_length=4000)
     requested_data_quotes: DelegationDataQuotes = Field(default_factory=list)
     tracking: ResearchTracking | None = Field(default=None, description="明确交办的持续只读研究。仅 start_work 时提交。")
+    next_review_focus: ResearchReviewFocus | None = Field(default=None, description="仅在完成持续研究一轮且有新证据时，提交下一轮检查重点及调整依据。")
     offered_research: FollowUpOffer | None = Field(default=None, description="仅 offer_follow_up 时提交")
     related_inputs: UserMessageIds = Field(default_factory=list, description="该工作依赖的较早用户消息，填写 recent_conversation 里的 message_id")
     work_reference: WorkReference | None = Field(default=None, description="自然语言修改工作时，填写用户使用的称呼及该工作的当前版本")
@@ -561,6 +572,8 @@ class Action(Contract):
             action.pop("requested_data_quotes", None)
         if self.tracking is None:
             action.pop("tracking", None)
+        if self.next_review_focus is None:
+            action.pop("next_review_focus", None)
         if self.offered_research is None:
             action.pop("offered_research", None)
         if self.work_reference is None:
@@ -575,6 +588,8 @@ class Action(Contract):
             raise ValueError("直接回答需要正文")
         if self.kind == "start_work" and not (self.title.strip() and self.objective.strip()):
             raise ValueError("工作需要标题和目标")
+        if self.next_review_focus is not None and self.kind != "finish_work":
+            raise ValueError("下一轮检查重点随本轮完成结果提交")
         if self.tracking is not None and self.kind != "start_work":
             raise ValueError("持续研究须先接手工作")
         if self.kind == "offer_follow_up" and not (self.offered_research and self.title.strip() and self.objective.strip()):
