@@ -423,6 +423,10 @@ class EvidenceCatalog:
             if tool == "workflow_research_output":
                 from trade_compass_agent.runtime.workflows.observations import research_output_facts
                 catalog.facts.update({fact.id: fact for fact in research_output_facts(data, rid)})
+            if tool == "get_gold_etf_review_data":
+                from trade_compass_agent.runtime.tools.gold_review import report_facts
+
+                catalog.facts.update({fact.id: fact for fact in report_facts(data, rid)})
             if tool == "premarket_corporate_calendar":
                 from trade_compass_agent.data.corporate_calendar import calendar_facts
                 catalog.facts.update({fact.id: fact for fact in calendar_facts(data, rid)})

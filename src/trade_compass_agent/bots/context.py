@@ -23,7 +23,7 @@ from trade_compass_agent.bots.scoped_tools import (
 )
 from trade_compass_agent.bots.store import BotError, BotService, digest, encode, now
 
-MARKET_TOOLS = frozenset({"get_bars", "get_fundamentals", "get_events", "compute_ma", "compute_rsi", "compute_macd", "compute_bollinger", "compute_volume_ratio", "sina_realtime_quote"})
+MARKET_TOOLS = frozenset({"get_gold_etf_review_data", "get_bars", "get_fundamentals", "get_events", "compute_ma", "compute_rsi", "compute_macd", "compute_bollinger", "compute_volume_ratio", "sina_realtime_quote"})
 WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_announcements", "search_research_reports"})
 
 
@@ -57,6 +57,7 @@ class BotRuntimeContext:
     dispatched_use_tools: list[str] = field(default_factory=list)
     pending_experiment: ExperimentIntent | None = None
     close_receipts: list[tuple[str, str]] = field(default_factory=list)
+    gold_review_delivered: bool = False
 
     @property
     def is_task_research(self):
@@ -113,6 +114,8 @@ class BotRuntimeContext:
         names = {"bot_decide"}
         if self.approved_skills:
             names.add("bot_read_skill")
+        if self.claim["purpose"] == "coordinate" and capabilities.get("market_data"):
+            names.add("get_gold_etf_review_data")
         if self.claim["purpose"] == "work":
             names |= {"bot_read_source", "bot_read_artifact", "bot_tool_info", "bot_use_tool"}
             if capabilities.get("market_data"):
@@ -135,6 +138,7 @@ class BotRuntimeContext:
                 names.add("bot_read_lab")
         if self.claim.get("close_review"):
             names -= {"bot_run_experiment", "bot_create_lab", "bot_trade_lab", "bot_read_lab", "bot_tool_info", "bot_use_tool"}
+            names.discard("get_gold_etf_review_data")
             names.add("bot_close_observations")
         return frozenset(names)
 
@@ -292,7 +296,11 @@ class BotRuntimeContext:
             schema("bot_read_lab", "读取当前 Bot 名下独立实验模拟仓的持仓、可用资金、成交记录与净值表现。", ReadLabInput.model_json_schema()),
         ])
         available = sorted((MARKET_TOOLS | WEB_TOOLS) & self.allowed_tools)
-        if available and (self.claim.get("close_review") or self.claim.get("delegation") or self.claim.get("research_tracking")):
+        if self.claim["purpose"] == "coordinate" and "get_gold_etf_review_data" in available:
+            from trade_compass_agent.runtime.tools.gold_review import SCHEMA
+
+            result.append(SCHEMA)
+        elif available and (self.claim.get("close_review") or self.claim.get("delegation") or self.claim.get("research_tracking")):
             from trade_compass_agent.runtime.tools.registry import BASE_TOOL_SCHEMAS
 
             result.extend(item for item in BASE_TOOL_SCHEMAS if item.get("function", {}).get("name") in available)
