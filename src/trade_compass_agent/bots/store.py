@@ -642,6 +642,13 @@ class BotService:
         payload = {"op": "message", "bot": bot_id, **request.model_dump(mode="json")}
         if request.task_context is None:
             payload.pop("task_context")
+        specialist_id = request.specialist_id
+        if specialist_id is None:
+            payload.pop("specialist_id")
+        if not request.specialist_mentions:
+            payload.pop("specialist_mentions")
+        if (specialist_id or request.specialist_mentions) and actor not in {"web", "mobile_pwa"}:
+            raise BotError("unauthorized_surface", "请在桌面 Web 或已配对手机 PWA 点名 Bot", 403)
         reply = request.reply_to_question
         if reply is None:
             payload.pop("reply_to_question")
@@ -670,6 +677,30 @@ class BotService:
                 return previous
             if bot["lifecycle"] == "archived":
                 raise BotError("archived", "恢复 Bot 后可以继续交流")
+            mention = {}
+            if specialist_id or request.specialist_mentions:
+                if not bot["is_primary"] or bot["lifecycle"] != "active":
+                    raise BotError("specialist_unavailable", "请在启用的主 Bot 对话里选择 Bot")
+                seat_ids = [specialist_id] if specialist_id else [item.id for item in request.specialist_mentions]
+                seats = {}
+                for seat_id in dict.fromkeys(seat_ids):
+                    specialist = self._bot(db, seat_id)
+                    if specialist["is_primary"] or specialist["lifecycle"] != "active":
+                        raise BotError("specialist_unavailable", "点名的 Bot 已停用或不可用，请重新选择")
+                    seats[seat_id] = {"id": seat_id, "name": specialist["spec"]["name"]}
+                if specialist_id:
+                    mention = {"specialist": seats[specialist_id]}
+                else:
+                    end = 0
+                    mentions = []
+                    for item in request.specialist_mentions:
+                        seat = seats[item.id]
+                        label = "@" + seat["name"]
+                        if item.start < end or not request.content.startswith(label, item.start):
+                            raise BotError("specialist_changed", "点名的 Bot 已变更，请重新选择", 409)
+                        mentions.append({**seat, "start": item.start})
+                        end = item.start + len(label)
+                    mention = {"specialist_mentions": mentions}
             question = self._reply_target(db, bot_id, reply) if reply else None
             work_id = question["work_id"] if question else request.work_id
             work_revision = None
@@ -705,7 +736,7 @@ class BotService:
                 bot_id,
                 "user_message",
                 request.request_id,
-                {"content": request.content, "source_ids": source_ids, "work_id": work_id,
+                {"content": request.content, "source_ids": source_ids, "work_id": work_id, **mention,
                  **({"question": question["question"], "attention_id": question["id"]} if question else {}),
                  **({"clarifies_event_id": origin} if origin else {}),
                  **({"work_revision": work_revision} if work_revision else {}), **({"task_context": task_context} if task_context else {})},
@@ -719,6 +750,7 @@ class BotService:
                 "user",
                 request.content,
                 source_ids=source_ids,
+                **mention,
                 work_id=work_id,
                 **({"reply_to_question": question["id"]} if question else {}),
                 **({"task_context": task_context} if task_context else {}),

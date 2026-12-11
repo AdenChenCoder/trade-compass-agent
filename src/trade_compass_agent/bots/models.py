@@ -129,6 +129,11 @@ class QuestionReply(Contract):
     expected_revision: int = Field(ge=1)
 
 
+class SpecialistMention(Contract):
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    start: int = Field(ge=0, lt=50000)
+
+
 class MessageInput(Contract):
     request_id: str = Field(min_length=8, max_length=128)
     content: str = Field(min_length=1, max_length=50000)
@@ -137,6 +142,9 @@ class MessageInput(Contract):
     expected_work_revision: int | None = Field(default=None, ge=1)
     task_context: TaskContext | None = None
     reply_to_question: QuestionReply | None = None
+    specialist_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+
+    specialist_mentions: list[SpecialistMention] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_question_reply(self):
@@ -145,6 +153,16 @@ class MessageInput(Contract):
                 raise ValueError("回复问题时由原问题确定工作")
             if not self.content.strip():
                 raise ValueError("需要具体的答复")
+        if self.specialist_id and self.specialist_mentions:
+            raise ValueError("请使用一种 Bot 点名格式")
+        has_specialist = bool(self.specialist_id or self.specialist_mentions)
+        if has_specialist and (
+            self.work_id is not None or self.expected_work_revision is not None
+            or self.task_context is not None or self.reply_to_question is not None
+        ):
+            raise ValueError("请在牛来的对话中另发一条消息来点名专员")
+        if has_specialist and not self.content.strip():
+            raise ValueError("请填写要交给专员的话")
         return self
 
 

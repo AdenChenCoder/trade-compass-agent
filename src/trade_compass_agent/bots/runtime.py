@@ -900,27 +900,59 @@ class BotExecutor:
         return _json_value(response.content or "")
 
     def _delegation_request(self, config, claim, text, cancelled):
-        from trade_compass_agent.bots.delegation import INTENT, candidates, propose
+        from trade_compass_agent.bots.delegation import (
+            INTENT, MENTION_INTENT, MENTIONS_PLAN, DelegationPlan, candidates, propose, propose_plan,
+        )
 
-        if not any(cue in text for cue in ("委派", "交给", "请", "让", "交由", "转给")):
-            return False
-        matched = [seat for seat in candidates(self.service, claim) if seat["spec"]["name"] in text]
+        payload = claim["event"]["payload"]
+        mention = payload.get("specialist")
+        mentions = payload.get("specialist_mentions")
+        seats = candidates(self.service, claim)
+        if mention:
+            matched = [seat for seat in seats if seat["id"] == mention["id"]]
+        elif mentions:
+            active = {seat["id"] for seat in seats}
+            matched = [seat for seat in seats if any(item["id"] == seat["id"] for item in mentions)]
+            if any(item["id"] not in active for item in mentions):
+                matched = []
+        else:
+            matched = [seat for seat in seats if seat["spec"]["name"] in text]
         if not matched:
+            if mention or mentions:
+                self.service.finish(claim, Action(kind="reply", text="有点名的 Bot 暂时无法接手。请从列表重新选择。"), config=config)
+                return True
             return False
-        if len(matched) > 1:
-            self.service.finish(claim, Action(kind="reply", text="请指定这次研究要交给哪一个专员席位。"), config=config)
+        if mentions or len(matched) > 1:
+            references = mentions or [
+                {"id": seat["id"], "name": seat["spec"]["name"]} for seat in matched
+            ]
+            try:
+                plan = DelegationPlan.model_validate(self._review_user_request(
+                    config, {"用户原文": text, "点名位置": references}, MENTIONS_PLAN, cancelled,
+                ))
+            except (ValueError, TypeError):
+                self.service.finish(claim, Action(kind="reply", text="这次没能生成可确认的委派，请重试这条消息。"), config=config)
+                return True
+            if not plan.tasks:
+                return False
+            try:
+                allowed = {seat["id"] for seat in matched}
+                if any(task.specialist_id not in allowed for task in plan.tasks):
+                    raise BotError("specialist_changed", "委派的 Bot 与这条消息中的点名不一致，请重新确认。", 422)
+                propose_plan(self.service, claim, plan.tasks)
+            except BotError as error:
+                self.service.finish(claim, Action(kind="reply", text=str(error)), config=config)
+            except (OSError, UnicodeError):
+                self.service.finish(claim, Action(kind="reply", text="委派资料暂时无法读取，请重新附上原始资料。"), config=config)
             return True
         specialist = matched[0]
         try:
             intent = self._review_user_request(config, {"委派请求": text, "专员席位": specialist["spec"]["name"]},
-                                               INTENT, cancelled)
+                                               MENTION_INTENT if mention else INTENT, cancelled)
         except (ValueError, TypeError):
             intent = None
         if not isinstance(intent, dict) or intent.get("delegate") is not True:
-            if not any(cue in text for cue in ("委派", "交给", "交由", "转给")):
-                return False
-            self.service.finish(claim, Action(kind="reply", text="专员可以做一次只读研究。请说明这次要核对的具体问题。"), config=config)
-            return True
+            return False
         try:
             propose(
                 self.service, claim, specialist["id"],

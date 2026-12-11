@@ -1,3 +1,4 @@
+import type { BotSpecialist } from '../../../shared/bot-specialist';
 import type { Attention, CloseReviewWork, DecisionRecord, DelegationReceipt, Lab, ResponsibilityTrigger } from '../../../shared/bot-attention';
 import type { ModelProbe } from '../../../shared/BotModelCooldown';
 import { executionLabels } from "../../../shared/execution-labels";
@@ -9,7 +10,7 @@ export type BotSpec = {
 export type Bot = { is_primary?: boolean; activity?: { content: string; created_at: string } | null; work_counts?: Record<string, number>; id: string; revision: number; lifecycle: 'active' | 'paused' | 'archived'; spec: BotSpec; created_at: string; main_session_id: string };
 export type TaskContext = { job_id: string; run_id: string; step_id: string };
 export type Work = { id: string; title: string; objective: string; state: string; revision: number; outcome: string; updated_at: string; task_context?: TaskContext; evidence_state?: string; cascade_stopped?: boolean; has_followup_history?: boolean; close_review?: CloseReviewWork; delegation_state?: string; next_review_at?: string };
-export type Message = { message_id: string; role: string; content: string; timestamp: string; metadata?: { attention_id?: string; work_id?: string; artifact_id?: string; source_ids?: string[]; task_context?: TaskContext; announcement_review_id?: string; observation_event_id?: string; risk_alert_event?: string; suspension_alert_event?: string; premarket_run_id?: string; premarket_issuer_links?: string[]; close_review_day?: string; weekly_run_id?: string; delegation_receipt?: DelegationReceipt } };
+export type Message = { message_id: string; role: string; content: string; timestamp: string; metadata?: { specialist?: BotSpecialist; attention_id?: string; work_id?: string; artifact_id?: string; source_ids?: string[]; task_context?: TaskContext; announcement_review_id?: string; observation_event_id?: string; risk_alert_event?: string; suspension_alert_event?: string; premarket_run_id?: string; premarket_issuer_links?: string[]; close_review_day?: string; weekly_run_id?: string; delegation_receipt?: DelegationReceipt } };
 export type MessageReceipt = { request_id: string; message_id: string };
 export type Memory = { id: string; content: string; revision: number; pinned: boolean; state: string };
 export type Artifact = { id: string; title: string; revision: number; work_id: string; evidence_state: string; created_at: string };

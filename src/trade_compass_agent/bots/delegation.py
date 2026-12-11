@@ -7,6 +7,10 @@ import re
 from datetime import datetime, timedelta
 from uuid import uuid4
 
+from pydantic import Field
+
+from trade_compass_agent.bots.models import Contract
+
 from trade_compass_agent.bots import cascades
 from trade_compass_agent.bots.delegation_artifacts import read_bound, verified
 from trade_compass_agent.bots.store import BotError, encode, now
@@ -28,6 +32,37 @@ INTENT = (
     "明确要求公开网页、公告或网络资料时才将 web_research 设为 true。"
     "只用随附资料或已核验成果时两项均为 false，即使要核对的事实可能需要更多资料。"
 )
+
+MENTION_INTENT = (
+    INTENT
+    + "专员由用户在编辑器中选定。选中仅提供任务对象，本身不表示委托。"
+    "把“核对附件里的审批状态”这类直接指令视为交办，即使原文没有专员姓名或委派等字样。"
+    "只有打招呼、询问席位能力或谈到某位专员时，返回 delegate=false。"
+)
+
+MENTIONS_PLAN = (
+    "你是牛来的委派规划步骤。结合原文判断用户是否明确交办了一次性的只读研究，"
+    "并判断每项工作交给哪位已点名的 Bot。同一个名字出现多次只表示引用，"
+    "任务可以是零项、一项或多项，是否拆分取决于用户表达的意图。汇报或发回结论属于原任务。"
+    "讨论、打招呼、询问能力、需要澄清、持续监控、交易和写操作交回原对话处理。"
+    "每项任务引用原文中可完整描述该项工作的连续片段，保留适用于该项工作的报告要求，"
+    "包括用户指定的回答顺序、限定资料和交付内容。不改写、不添加指令。"
+    "仅在该项引用明确要求读取公开行情或公开网页时分别开启相应来源。"
+    '仅返回 JSON：{"tasks":[{"specialist_id":"已点名的 ID","quote":"原文片段",'
+    '"market_data":false,"web_research":false}]}。不需要委派时返回 {"tasks":[]}。'
+)
+
+
+class Assignment(Contract):
+    specialist_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    quote: str = Field(min_length=1, max_length=50000)
+    market_data: bool = False
+    web_research: bool = False
+
+
+class DelegationPlan(Contract):
+    tasks: list[Assignment]
+
 
 ARTIFACT_REFERENCE = re.compile(r"#bot-artifact-([0-9a-f]{32})(?![0-9a-zA-Z])")
 _EXCLUSIVE_READ = (
@@ -89,58 +124,82 @@ def candidates(service, claim):
 
 
 def propose(service, claim, specialist_id, *, market_data=False, web_research=False):
+    request = claim["event"]["payload"]["content"]
+    propose_plan(service, claim, [Assignment(
+        specialist_id=specialist_id, quote=request, market_data=market_data, web_research=web_research,
+    )])
+
+
+def propose_plan(service, claim, tasks):
     with service.connect(write=True) as db:
         if not service._valid(db, claim) or not direct_request(claim):
             raise BotError("stale_run", "当前请求已失效，请重新交办。")
         service.require_internal_authority(db, claim)
         main = service._bot(db, claim["bot"]["id"])
-        specialist = service._bot(db, specialist_id)
         event = claim["event"]
-        if not main["is_primary"] or specialist["is_primary"] or specialist["lifecycle"] != "active":
-            raise BotError("specialist_unavailable", "专员席位已变更，请重新交办。")
-        source_ids = list(event["payload"]["source_ids"])
-        request = event["payload"]["content"]
-        artifact_ids = list(dict.fromkeys(ARTIFACT_REFERENCE.findall(request)))
-        public_limit = _public_scope_limit(request)
-        artifacts = []
-        for artifact_id in artifact_ids:
-            record = verified(service, db, main["id"], artifact_id)
-            artifacts.append({key: value for key, value in record.items() if key != "content"})
-        for source_id in dict.fromkeys(re.findall(r"(?<![0-9a-z])[0-9a-f]{32}(?![0-9a-z])", event["payload"]["content"])):
-            if source_id not in artifact_ids and source_id not in source_ids and db.execute(
-                "SELECT 1 FROM bot_sources WHERE id=? AND bot_id=? AND collection!='conversation'", (source_id, main["id"])
-            ).fetchone():
-                source_ids.append(source_id)
-        sources = []
-        for source_id in source_ids:
-            row = service._owned(db, "bot_sources", main["id"], source_id)
-            if row["media_type"].startswith("image/"):
-                raise BotError("delegation_source_unavailable", "这次委派含有图片。请先补充可核对的文字资料。", 422)
-            service._read_verified(row)
-            sources.append({key: row[key] for key in ("id", "name", "sha256")})
-        root_hop = event["payload"].get("hop_count", 0)
-        if root_hop + 2 > cascades.MAX_HOPS:
-            raise BotError("cascade_stopped", cascades.STOPPED_MESSAGE)
-        scope = {
-            "specialist_id": specialist["id"], "specialist_name": specialist["spec"]["name"],
-            "specialist_revision": specialist["revision"], "main_revision": main["revision"],
-            "objective": event["payload"]["content"], "sources": sources,
-            **({"artifacts": artifacts} if artifacts else {}),
-            "root_event_id": event["id"], "hop_count": root_hop + 1,
-            "market_data": market_data and "market_data" in public_limit and specialist["spec"]["capabilities"]["market_data"],
-            "web_research": web_research and "web_research" in public_limit and specialist["spec"]["capabilities"]["web_research"],
-        }
-        attention_id, _, created = service._insert_attention(
-            db, main, work_id=None, run_id=claim["run_id"], kind="delegation",
-            dedupe_key=f"delegation:{event['id']}", title=f"委派给{scope['specialist_name']}",
-            question="同意后，专员将按以下范围研究，并在此对话汇报核验结果。",
-            choices=[], evidence_refs=source_ids, payload_dict={"delegation": scope},
-        )
+        original = event["payload"]["content"]
+        keys = [(task.specialist_id, task.quote) for task in tasks]
+        if not tasks or len(set(keys)) != len(keys) or any(not task.quote.strip() or task.quote not in original for task in tasks):
+            raise BotError("invalid_delegation_scope", "委派范围需要与原消息一致，请重新说明要交办的内容。", 422)
+        base = f"delegation:{event['id']}"
+        for index, task in enumerate(tasks):
+            key = base if index == 0 else f"{base}:{index}"
+            attention_id, created = _propose_assignment(service, db, claim, main, event, key, task)
+            if created:
+                result = f"result:{claim['run_id']}" if index == 0 else f"result:{claim['run_id']}:{index}"
+                service._publish(db, main, result, "assistant",
+                                 "请确认要交给 Bot 的研究和资料。", attention_id=attention_id)
         db.execute("UPDATE job_runs SET status='completed',finished_at=? WHERE id=?", (now(), claim["run_id"]))
         db.execute("UPDATE bot_events SET state='consumed' WHERE id=?", (event["id"],))
-        if created:
-            service._publish(db, main, f"result:{claim['run_id']}", "assistant",
-                             "请确认要交给专员的研究和资料。", attention_id=attention_id)
+
+
+def _propose_assignment(service, db, claim, main, event, dedupe_key, task):
+    specialist_id = task.specialist_id
+    request = task.quote
+    market_data, web_research = task.market_data, task.web_research
+    specialist = service._bot(db, specialist_id)
+    mention = event["payload"].get("specialist")
+    mentions = event["payload"].get("specialist_mentions", [])
+    if (mention and mention["id"] != specialist_id) or (mentions and not any(item["id"] == specialist_id for item in mentions)):
+        raise BotError("specialist_changed", "本次委派只能交给你选中的专员")
+    if not main["is_primary"] or specialist["is_primary"] or specialist["lifecycle"] != "active":
+        raise BotError("specialist_unavailable", "专员席位已变更，请重新交办。")
+    source_ids = list(event["payload"]["source_ids"])
+    artifact_ids = list(dict.fromkeys(ARTIFACT_REFERENCE.findall(request)))
+    public_limit = _public_scope_limit(request) & _public_scope_limit(event["payload"]["content"])
+    artifacts = []
+    for artifact_id in artifact_ids:
+        record = verified(service, db, main["id"], artifact_id)
+        artifacts.append({key: value for key, value in record.items() if key != "content"})
+    for source_id in dict.fromkeys(re.findall(r"(?<![0-9a-z])[0-9a-f]{32}(?![0-9a-z])", request)):
+        if source_id not in artifact_ids and source_id not in source_ids and db.execute(
+            "SELECT 1 FROM bot_sources WHERE id=? AND bot_id=? AND collection!='conversation'", (source_id, main["id"])
+        ).fetchone():
+            source_ids.append(source_id)
+    sources = []
+    for source_id in source_ids:
+        row = service._owned(db, "bot_sources", main["id"], source_id)
+        if row["media_type"].startswith("image/"):
+            raise BotError("delegation_source_unavailable", "这次委派含有图片。请先补充可核对的文字资料。", 422)
+        service._read_verified(row)
+        sources.append({key: row[key] for key in ("id", "name", "sha256")})
+    root_hop = event["payload"].get("hop_count", 0)
+    scope = {
+        "specialist_id": specialist["id"], "specialist_name": specialist["spec"]["name"],
+        "specialist_revision": specialist["revision"], "main_revision": main["revision"],
+        "objective": request, "sources": sources,
+        **({"artifacts": artifacts} if artifacts else {}),
+        "root_event_id": event["id"], "hop_count": root_hop + 1,
+        "market_data": market_data and "market_data" in public_limit and specialist["spec"]["capabilities"]["market_data"],
+        "web_research": web_research and "web_research" in public_limit and specialist["spec"]["capabilities"]["web_research"],
+    }
+    attention_id, _, created = service._insert_attention(
+        db, main, work_id=None, run_id=claim["run_id"], kind="delegation",
+        dedupe_key=dedupe_key, title=f"委派给{scope['specialist_name']}",
+        question="同意后，专员将按以下范围研究，并在此对话汇报核验结果。",
+        choices=[], evidence_refs=source_ids, payload_dict={"delegation": scope},
+    )
+    return attention_id, created
 
 
 def _read_source(service, db, main_id, binding):
