@@ -4,7 +4,7 @@ import type { QuestionReply } from '../../shared/bot-attention';
 
 export type AttachmentDraft = {
   sources: BotAttachment[];
-  request?: { id: string; text: string; reply?: QuestionReply };
+  request?: { id: string; text: string; reply?: QuestionReply; questionAnswer?: boolean };
 };
 
 export const botDraftPrefix = (computerId: string) => `compass.bot-draft.v1:${computerId}:`;
@@ -31,6 +31,12 @@ export function acknowledgeAttachmentDraft(key: AttachmentDraftKey, id: string, 
     request.onsuccess = () => {
       const sent = (request.result as AttachmentDraft | undefined)?.request;
       if (sent?.id !== id) { result(false); return; }
+      if (sent.questionAnswer) {
+        if ((request.result as AttachmentDraft).sources.length) entries.put({ sources: (request.result as AttachmentDraft).sources }, key);
+        else entries.delete(key);
+        result(true);
+        return;
+      }
       const textKey = botDraftPrefix(key[0]) + key[1];
       try {
         const currentText = localStorage.getItem(textKey);

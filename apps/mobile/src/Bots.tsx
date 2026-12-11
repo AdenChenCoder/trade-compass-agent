@@ -227,7 +227,8 @@ function MobileBot({
   const [lab, setLab] = useState<Lab | null>(null);
   const [labError, setLabError] = useState('');
   const [archivingLab, setArchivingLab] = useState<string | null>(null);
-  const seededChoice = useRef<string | null>(null);
+  const sendLock = useRef(false);
+  const answeredQuestions = useRef(new Set<string>());
   const sheet = useRef<HTMLDialogElement>(null);
   const messages = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
@@ -270,8 +271,10 @@ function MobileBot({
   );
   const submission = useRef<AttachmentDraft['request']>(undefined);
   const previous = browserBotAttachments ? attachmentDraft?.request : submission.current;
-  const pendingRequest = previous?.text === draft ? previous : undefined;
-  const displayedReply = pendingRequest ? pendingRequest.reply : reply;
+  const pendingRequest = previous?.questionAnswer || previous?.text === draft ? previous : undefined;
+  const answerId = pendingRequest?.questionAnswer ? pendingRequest.reply?.attention_id : undefined;
+  const inlineAnswer = !!answerId && view.attentions.some(card => card.id === answerId && card.choices.length > 0);
+  const displayedReply = pendingRequest && !pendingRequest.questionAnswer ? pendingRequest.reply : reply;
 
   useEffect(() => {
     if (follow.current && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
@@ -368,7 +371,7 @@ function MobileBot({
         .then(stored => {
           if (draftLifetime.current !== lifetime) return;
           setAttachmentDraft(stored);
-          if (stored.request && localStorage.getItem(key) === null) {
+          if (stored.request && !stored.request.questionAnswer && localStorage.getItem(key) === null) {
             const text = stored.request.text;
             setDraft(current => current || text);
           }
@@ -382,7 +385,7 @@ function MobileBot({
     };
   }, [computerId, botId, key, attachmentAttempt]);
 
-  const awaitingReceipt = !busy && !readingFiles && attachmentDraft?.request?.text === draft ? attachmentDraft.request : undefined;
+  const awaitingReceipt = !busy && !readingFiles && attachmentDraft?.request?.id === pendingRequest?.id ? attachmentDraft?.request : undefined;
   const awaitedId = awaitingReceipt?.id;
   useEffect(() => {
     onReceiptRequest(awaitedId ? { botId, requestId: awaitedId } : null);
@@ -395,9 +398,13 @@ function MobileBot({
     void acknowledgeAttachmentDraft([computerId, botId], awaitingReceipt.id, { onlyCurrentDraft: true })
       .then(cleared => {
         if (!cleared || !active) return;
-        setDraft(current => (current === awaitingReceipt.text ? '' : current));
-        resetReply();
-        setAttachmentDraft(current => (current?.request?.id === awaitingReceipt.id ? { sources: [] } : current));
+        if (awaitingReceipt.questionAnswer && awaitingReceipt.reply) {
+          answeredQuestions.current.add(awaitingReceipt.reply.attention_id);
+        } else {
+          setDraft(current => (current === awaitingReceipt.text ? '' : current));
+          resetReply();
+        }
+        setAttachmentDraft(current => (current?.request?.id === awaitingReceipt.id ? { sources: awaitingReceipt.questionAnswer ? current.sources : [] } : current));
         setError('');
         setAttachmentSaveError(false);
       })
@@ -448,18 +455,21 @@ function MobileBot({
     if (draftLifetime.current === lifetime) setReadingFiles(false);
   }
 
-  async function send() {
-    if (!draft.trim() || busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
+  async function send(answer?: NonNullable<AttachmentDraft['request']>) {
+    if (sendLock.current || busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
+    if (answer ? pendingRequest : !pendingRequest && !draft.trim()) return;
+    if (pendingRequest && pendingRequest.id === rejectedReply) return;
     const lifetime = draftLifetime.current;
-    const { sources } = attachmentDraft;
-    const request = pendingRequest ?? { text: draft, id: crypto.randomUUID(), reply };
+    const request = answer ?? pendingRequest ?? { text: draft, id: crypto.randomUUID(), reply };
+    const sources = request.questionAnswer ? [] : attachmentDraft.sources;
+    sendLock.current = true;
     setBusy(true);
     setError('');
     setFileError('');
     setRejectedReply(undefined);
     try {
       if (browserBotAttachments) {
-        const staged = { sources, request };
+        const staged = { sources: attachmentDraft.sources, request };
         try {
           await saveAttachmentDraft(attachmentKey, staged);
         } catch {
@@ -471,7 +481,7 @@ function MobileBot({
       } else submission.current = request;
       await api(`bots/${botId}/messages`, 'POST', {
         request_id: request.id,
-        content: draft,
+        content: request.text,
         ...(sources.length ? { sources } : {}),
         ...(request.reply ? { reply_to_question: request.reply } : {}),
       });
@@ -491,21 +501,25 @@ function MobileBot({
         }
       } else {
         try {
-          if (localStorage.getItem(key) === request.text) localStorage.removeItem(key);
+          if (!request.questionAnswer && localStorage.getItem(key) === request.text) localStorage.removeItem(key);
         } catch {
           if (draftLifetime.current === lifetime) setDraftError(true);
         }
       }
       if (draftLifetime.current === lifetime) {
-        setDraft('');
-        resetReply();
-        setAttachmentDraft({ sources: [] });
+        if (request.questionAnswer && request.reply) {
+          answeredQuestions.current.add(request.reply.attention_id);
+        } else {
+          setDraft('');
+          resetReply();
+        }
+        setAttachmentDraft({ sources: request.questionAnswer ? attachmentDraft.sources : [] });
         submission.current = undefined;
         refresh();
       }
     } catch (e) {
       if (draftLifetime.current === lifetime) {
-        if (request.reply && e instanceof RequestError && [404, 409, 422].includes(e.status)) setRejectedReply(request.id);
+        if (request.reply && e instanceof RequestError && [400, 403, 404, 409, 413, 422].includes(e.status)) setRejectedReply(request.id);
         setError(
           sources.length && e instanceof RequestError && e.status === 413
             ? '附件总大小超出电脑接收上限，请移除部分附件后重试。'
@@ -513,12 +527,20 @@ function MobileBot({
         );
       }
     } finally {
+      sendLock.current = false;
       if (draftLifetime.current === lifetime) setBusy(false);
     }
   }
 
   async function chooseReply(card: Attention | null, suggestedChoice?: string) {
-    if (busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
+    if (sendLock.current || busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
+    const target = card ? questionReply(card) : null;
+    if (target && suggestedChoice) {
+      if (!pendingRequest && !answeredQuestions.current.has(target.attention_id)) {
+        await send({ text: suggestedChoice, id: crypto.randomUUID(), reply: target, questionAnswer: true });
+      }
+      return;
+    }
     if (pendingRequest) {
       if (pendingRequest.id !== rejectedReply) return;
       try {
@@ -533,20 +555,8 @@ function MobileBot({
       setRejectedReply(undefined);
       setError('');
     }
-    const target = card ? questionReply(card) : null;
-    if (card && suggestedChoice && (!draft.trim() || draft === seededChoice.current)) {
-      seededChoice.current = suggestedChoice;
-      saveReply(suggestedChoice, target);
-      setDraft(suggestedChoice);
-      try {
-        localStorage.setItem(key, suggestedChoice);
-        setDraftError(false);
-      } catch {
-        setDraftError(true);
-      }
-    } else {
-      saveReply(draft, target);
-    }
+    if (inlineAnswer) return;
+    saveReply(draft, target);
     requestAnimationFrame(() => composerInput.current?.focus());
   }
 
@@ -666,9 +676,9 @@ function MobileBot({
         </p>
       ) : null}
 
-      {readError || error ? (
+      {readError || (error && !inlineAnswer) ? (
         <p className="notice error mobile-bot-banner" role="alert">
-          {error || readError}
+          {(!inlineAnswer ? error : '') || readError}
           {draft.trim() && !draftError && !attachmentSaveError ? ' · 草稿已保留' : ''}
         </p>
       ) : null}
@@ -736,7 +746,12 @@ function MobileBot({
               messageText={message?.content}
               workTitle={view.work.find(work => work.id === card.work_id)?.title}
               onOpenObservation={showObservation}
+              choicesDisabled={busy || readingFiles || !attachmentDraft || !!pendingRequest || archived}
               onReply={choice => void chooseReply(card, choice)}
+              answerDelivery={inlineAnswer && answerId === card.id ? {
+                attentionId: card.id, busy, error, rejected: pendingRequest?.id === rejectedReply,
+              } : undefined}
+              onRecoverAnswer={rejected => void (rejected ? chooseReply(null) : send())}
             />
           ) : null;
           const sourceIds =
@@ -863,7 +878,7 @@ function MobileBot({
         className="mobile-bot-composer"
         onSubmit={event => {
           event.preventDefault();
-          void send();
+          if (!inlineAnswer) void send();
         }}
       >
         {displayedReply ? (
@@ -873,7 +888,7 @@ function MobileBot({
             onNewTopic={!pendingRequest || pendingRequest.id === rejectedReply ? () => void chooseReply(null) : undefined}
           />
         ) : null}
-        {!busy && !error && !attachmentSaveError && attachmentDraft?.request?.text === draft ? (
+        {!busy && !error && !attachmentSaveError && pendingRequest && !inlineAnswer ? (
           <p className="notice" role="status">
             发送状态待确认，可直接重试。
           </p>
@@ -952,7 +967,7 @@ function MobileBot({
           ) : null}
           <button
             className="primary mobile-bot-send"
-            disabled={busy || readingFiles || !attachmentDraft || !draft.trim() || view.bot.lifecycle === 'archived'}
+            disabled={busy || readingFiles || !attachmentDraft || (!pendingRequest && !draft.trim()) || archived || inlineAnswer}
           >
             {busy ? '正在保存' : '发送'}
           </button>

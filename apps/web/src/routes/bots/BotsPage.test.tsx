@@ -259,7 +259,7 @@ it('populates the composer from welcome starter tiles without auto-sending or ov
   });
   expect(input.value).toBe('');
 });
-it('seeds inline question choice chips into the reply composer and validates order edit price bands', async () => {
+it('sends a selected answer once with its question revision, preserves the draft, and validates price bands', async () => {
   const view: api.Snapshot = {
     ...snapshot,
     messages: [{ message_id: 'm1', role: 'assistant', content: '请选择观察周期：', timestamp: '2026-12-03T02:00:00Z', metadata: { attention_id: 'q-chip' } }],
@@ -281,16 +281,33 @@ it('seeds inline question choice chips into the reply composer and validates ord
       },
     ],
   };
-  vi.mocked(api.botApi).mockImplementation(async (path='') => (path ? view : {
-    bots: [bot], runtime: { running: true, model_configured: true, automatic: true },
-  }) as never);
+  vi.mocked(api.botApi).mockImplementation(async (path='', method) => {
+    if (method === 'POST') throw new Error('网络断开');
+    return (path ? view : {
+      bots: [bot], runtime: { running: true, model_configured: true, automatic: true },
+    }) as never;
+  });
+  vi.mocked(submissions.stageSubmission).mockImplementation(async (_id, request) => ({ request }));
+  const draft = '留给下一条的草稿';
+  localStorage.setItem(submissions.botDraftKey(bot.id), draft);
   await render();
   const chip = [...container.querySelectorAll<HTMLButtonElement>('#bot-attention-q-chip .bot-choice-chip')].find(b => b.textContent === '20 个交易日')!;
-  await act(async () => chip.click());
+  await act(async () => { chip.click(); chip.click(); });
   await act(settle);
-  const input = container.querySelector('textarea')!;
-  expect(input.value).toBe('20 个交易日');
-  expect(container.querySelector('.bot-question-reply')?.textContent).toContain('请选择观察周期');
+  const writes = () => vi.mocked(api.botApi).mock.calls.filter(call => call[1] === 'POST');
+  expect(writes()).toHaveLength(1);
+  const request = writes()[0][2];
+  expect(request).toEqual({
+    request_id: expect.any(String), content: '20 个交易日', sources: [],
+    reply_to_question: { attention_id: 'q-chip', expected_revision: 2 },
+  });
+  const input = container.querySelector<HTMLTextAreaElement>('[aria-label="给 Bot 发消息"]')!;
+  expect(input.value).toBe(draft);
+  const retry = [...container.querySelectorAll<HTMLButtonElement>('#bot-attention-q-chip button')].find(button => button.textContent === '重试回答')!;
+  await act(async () => retry.click());
+  await act(settle);
+  expect(writes()).toHaveLength(2);
+  expect(writes()[1][2]).toEqual(request);
   const orderCard = container.querySelector('#bot-attention-o-band')!;
   expect(orderCard.textContent).toContain('新浪实时行情');
   expect(orderCard.textContent).not.toContain('sina_realtime');
@@ -303,7 +320,7 @@ it('seeds inline question choice chips into the reply composer and validates ord
   });
   await act(async () => orderCard.querySelector('form.bot-order-edit-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
   expect(orderCard.querySelector('[role="alert"]')?.textContent).toContain('价格区间下限不能高于上限');
-  expect(vi.mocked(api.botApi).mock.calls.some(call => call[1] === 'POST')).toBe(false);
+  expect(writes()).toHaveLength(2);
   await act(async () => orderCard.querySelector('form.bot-order-edit-form')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
   expect(orderCard.querySelector('form.bot-order-edit-form')).toBeNull();
 });
@@ -360,4 +377,62 @@ it('shows a floating top-right overview card and opens a non-modal split pane wh
   const workTab = [...pane.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(t => t.textContent === '工作')!;
   await act(async () => workTab.click());
   expect(pane.textContent).not.toContain('暂停全部工作');
+});
+
+it('keeps a custom answer at the question through a reload and an uncertain send', async () => {
+  const card = {
+    id: 'q-inline', kind: 'question' as const, title: '确认范围', question: '观察哪个窗口？',
+    choices: ['20 天', '60 天'], state: 'open' as const, revision: 4, work_id: null,
+    created_at: '2026-12-03T02:00:00Z', expires_at: null, dedupe_key: 'q-inline', uncertainty: '',
+    payload: null, resolution: null,
+  };
+  const messages = [{
+    message_id: 'm1', role: 'assistant', content: card.question, timestamp: card.created_at, metadata: { attention_id: card.id },
+  }];
+  let saved: submissions.StoredSubmission | null = null;
+  vi.mocked(submissions.loadSubmission).mockImplementation(async () => saved);
+  vi.mocked(submissions.stageSubmission).mockImplementation(async (_id, request) => saved ??= { request });
+  vi.mocked(api.botApi).mockImplementation(async (path = '', method) => {
+    if (method === 'POST') throw new Error('连接中断');
+    return (path ? { ...snapshot, attentions: [card], messages } : {
+      bots: [bot], runtime: { running: true, model_configured: true, automatic: true },
+    }) as never;
+  });
+  const main = () => container.querySelector<HTMLTextAreaElement>('[aria-label="给 Bot 发消息"]')!;
+  const inline = () => container.querySelector<HTMLTextAreaElement>('#bot-attention-q-inline textarea')!;
+  const type = async (input: HTMLTextAreaElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await render();
+  expect(container.querySelector('.bot-question-reply')).toBeNull();
+  expect(inline().form?.querySelector('button')?.disabled).toBe(true);
+  await type(main(), '独立的新话题草稿');
+  const blockedStorage = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+    throw new Error('storage is unavailable');
+  });
+  await type(inline(), '未保存的回答');
+  expect(inline().value).toBe('未保存的回答');
+  expect(container.querySelector('#bot-attention-q-inline [role="alert"]')?.textContent).toContain('回答草稿尚未保存');
+  blockedStorage.mockRestore();
+  await type(inline(), '只观察最近 35 个交易日');
+  await act(async () => root.unmount()); container.remove();
+  await render();
+  expect(inline().value).toBe('只观察最近 35 个交易日');
+  const send = inline().form!.querySelector('button')!;
+  await act(async () => { send.click(); send.click(); });
+  await act(settle);
+  const target = container.querySelector('#bot-attention-q-inline')!;
+  expect(target.querySelector('[role="alert"]')?.textContent).toBe('连接中断');
+  expect(main().value).toBe('独立的新话题草稿');
+  const retry = [...target.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === '重试回答')!;
+  await act(async () => retry.click());
+  await act(settle);
+  const writes = vi.mocked(api.botApi).mock.calls.filter(call => call[1] === 'POST');
+  expect(writes).toHaveLength(2);
+  expect(writes[0][2]).toEqual({
+    request_id: expect.any(String), content: '只观察最近 35 个交易日', sources: [],
+    reply_to_question: { attention_id: card.id, expected_revision: card.revision },
+  });
+  expect(writes[1][2]).toEqual(writes[0][2]);
 });
