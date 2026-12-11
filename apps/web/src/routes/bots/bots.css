@@ -1127,7 +1127,8 @@
 }
 
 .bot-hud-card {
-  width: 214px;
+  width: 244px;
+  max-width: 100%;
   border-radius: 14px;
   border: 1px solid oklch(var(--border) / 0.46);
   background: oklch(var(--card) / 0.84);
@@ -1141,7 +1142,7 @@
   .bot-main-column[data-hud-open="true"] .bot-banners,
   .bot-main-column[data-hud-open="true"] .bot-messages,
   .bot-main-column[data-hud-open="true"] .bot-pending-bar {
-    padding-right: 246px;
+    padding-right: 276px;
   }
 }
 
@@ -1169,19 +1170,6 @@
   font-weight: 620;
 }
 
-.bot-hud-dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  background: oklch(var(--muted-foreground) / 0.5);
-}
-
-.bot-hud-dot[data-busy="true"] {
-  background: oklch(var(--primary));
-  box-shadow: 0 0 0 3px oklch(var(--primary) / 0.18);
-}
-
 .bot-hud-head-actions {
   display: inline-flex;
   align-items: center;
@@ -1203,10 +1191,47 @@
   color: oklch(var(--foreground));
 }
 
-.bot-hud-grid {
+.bot-hud-work-list {
   display: grid;
-  padding: 4px;
-  gap: 1px;
+  padding: 3px 12px 5px;
+  margin: 0;
+  list-style: none;
+}
+
+.bot-hud-work-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6.5px 0;
+}
+
+.bot-hud-work-row + .bot-hud-work-row {
+  border-top: 1px solid oklch(var(--border) / 0.34);
+}
+
+.bot-hud-work-name {
+  display: -webkit-box;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 12px;
+  line-height: 1.44;
+  color: oklch(var(--foreground) / 0.9);
+}
+
+.bot-hud-work-row .bot-state-chip {
+  padding: 1.5px 7px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.bot-hud-empty {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: oklch(var(--muted-foreground));
 }
 
 .bot-hud-cell {
@@ -1304,15 +1329,6 @@
   font-size: 12px;
   font-weight: 580;
   color: oklch(var(--foreground));
-}
-
-.bot-hud-mini-count {
-  padding: 0 6px;
-  border-radius: 999px;
-  background: oklch(var(--primary) / 0.14);
-  color: oklch(var(--primary));
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
 }
 
 .bot-hud-pill-sep {
@@ -2170,10 +2186,6 @@
   .bot-hud-floating {
     top: 10px;
     right: 12px;
-  }
-
-  .bot-hud-card {
-    width: 212px;
   }
 
   .bot-pending-bar,

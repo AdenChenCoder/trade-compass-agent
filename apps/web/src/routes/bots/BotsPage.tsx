@@ -88,9 +88,33 @@ const responsibilityLabels: Partial<Record<ResponsibilityTrigger['kind'], string
   announcement: '公告观察',
   work_events: '事件订阅',
 };
+const overviewWorkLimit = 4;
 const requestId = () => crypto.randomUUID();
 const date = (value: string) =>
   new Date(value).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+function recentOverviewWork(view: Snapshot) {
+  const responsibilities = view.responsibilities.map(item => ({
+    id: `responsibility:${item.id}`,
+    title: item.spec.objective,
+    state: item.state,
+    status: item.subscription_problem ? '待核对' : item.state === 'active' ? '已启用' : stateName(item.state),
+    createdAt: item.created_at ?? '',
+  }));
+  const responsibilityIds = new Set(view.responsibilities.map(item => item.id));
+  const work = view.work
+    .filter(item => !item.responsibility_id || !responsibilityIds.has(item.responsibility_id))
+    .map(item => ({
+      id: `work:${item.id}`,
+      title: item.title,
+      state: item.state,
+      status: workOutcomeLabel(item) ?? stateName(item.state),
+      createdAt: item.created_at ?? item.updated_at,
+    }));
+  return [...work, ...responsibilities]
+    .sort((first, second) => second.createdAt.localeCompare(first.createdAt))
+    .slice(0, overviewWorkLimit);
+}
 
 function Prose({ text, openArtifact }: { text: string; openArtifact?: (id: string) => void }) {
   return (
@@ -460,6 +484,7 @@ function BotStation({
   }
 
   const view = query.data;
+  const overviewWork = !drawer && !hudFolded ? recentOverviewWork(view) : [];
   const bot = view.bot;
   const sources = view.sources.filter(source => source.collection !== 'conversation');
   const pending = view.attentions.filter(card => card.state === 'open' && !card.deadline_reached && !isConversationAttention(card.kind));
@@ -482,8 +507,6 @@ function BotStation({
   const running = view.runs.some(run => run.status === 'running');
   const inProgress = view.work.filter(work => ['queued', 'active', 'waiting_specialist'].includes(work.state)).length;
   const activeResponsibilities = view.responsibilities.filter(item => item.state === 'active').length;
-  const activeLabs = view.labs.filter(item => item.state !== 'archived');
-  const enabledDecisions = view.decisions.filter(item => item.enabled !== false).length;
   const headerSeats = roster.filter(seat => seat.lifecycle !== 'archived' || seat.id === id);
   const allSeatsInHeader = headerSeats.length > 1 && headerSeats.length <= 4 && headerSeats.length === roster.length;
   const hasManageableWork =
@@ -560,11 +583,7 @@ function BotStation({
               {hudFolded ? (
                 <div className="bot-hud-pill">
                   <button type="button" className="bot-hud-pill-expand" onClick={() => setHudFolded(false)} title="展开概览小卡片">
-                    <i className="bot-hud-dot" data-busy={isBusy || waiting.length > 0 || undefined} aria-hidden="true" />
                     <span>概览</span>
-                    {inProgress + waiting.length > 0 ? (
-                      <strong className="bot-hud-mini-count">{inProgress + waiting.length}</strong>
-                    ) : null}
                   </button>
                   <span className="bot-hud-pill-sep" aria-hidden="true" />
                   <button
@@ -581,7 +600,6 @@ function BotStation({
                 <div className="bot-hud-card">
                   <div className="bot-hud-head">
                     <div className="bot-hud-title">
-                      <i className="bot-hud-dot" data-busy={isBusy || waiting.length > 0 || undefined} aria-hidden="true" />
                       <strong>运行概览</strong>
                     </div>
                     <div className="bot-hud-head-actions">
@@ -606,66 +624,18 @@ function BotStation({
                     </div>
                   </div>
 
-                  <div className="bot-hud-grid">
-                    <button type="button" className="bot-hud-cell" onClick={() => openSplitPane('work')}>
-                      <span className="bot-hud-label">
-                        <BellRing size={12.5} aria-hidden="true" />
-                        <span>工作与职责</span>
-                      </span>
-                      <span className="bot-hud-val">
-                        <strong data-highlight={inProgress > 0 || waiting.length > 0 || activeResponsibilities > 0 || undefined}>
-                          {inProgress
-                            ? `${inProgress} 项进行中`
-                            : waiting.length
-                              ? `${waiting.length} 张条件单`
-                              : activeResponsibilities
-                                ? `${activeResponsibilities} 项盯盘`
-                                : '待命'}
-                        </strong>
-                        <ChevronRight size={12} className="bot-hud-arrow" aria-hidden="true" />
-                      </span>
-                    </button>
-                    <button type="button" className="bot-hud-cell" onClick={() => openSplitPane('labs')}>
-                      <span className="bot-hud-label">
-                        <FlaskConical size={12.5} aria-hidden="true" />
-                        <span>实验模拟仓</span>
-                      </span>
-                      <span className="bot-hud-val">
-                        <strong data-highlight={activeLabs.length > 0 || undefined} data-muted={!view.labs.length || undefined}>
-                          {activeLabs.length
-                            ? `${activeLabs.length} 个运行中`
-                            : view.labs.length
-                              ? `${view.labs.length} 个归档`
-                              : '0'}
-                        </strong>
-                        <ChevronRight size={12} className="bot-hud-arrow" aria-hidden="true" />
-                      </span>
-                    </button>
-                    <button type="button" className="bot-hud-cell" onClick={() => openSplitPane('artifacts')}>
-                      <span className="bot-hud-label">
-                        <FileSpreadsheet size={12.5} aria-hidden="true" />
-                        <span>研究报告</span>
-                      </span>
-                      <span className="bot-hud-val">
-                        <strong data-highlight={view.artifacts.length > 0 || undefined} data-muted={!view.artifacts.length || undefined}>
-                          {view.artifacts.length ? `${view.artifacts.length} 份` : '0'}
-                        </strong>
-                        <ChevronRight size={12} className="bot-hud-arrow" aria-hidden="true" />
-                      </span>
-                    </button>
-                    <button type="button" className="bot-hud-cell" onClick={() => openSplitPane('decisions')}>
-                      <span className="bot-hud-label">
-                        <ShieldCheck size={12.5} aria-hidden="true" />
-                        <span>我的决定</span>
-                      </span>
-                      <span className="bot-hud-val">
-                        <strong data-highlight={enabledDecisions > 0 || undefined} data-muted={!enabledDecisions || undefined}>
-                          {enabledDecisions ? `${enabledDecisions} 条生效` : '0'}
-                        </strong>
-                        <ChevronRight size={12} className="bot-hud-arrow" aria-hidden="true" />
-                      </span>
-                    </button>
-                  </div>
+                  {overviewWork.length ? (
+                    <ul className="bot-hud-work-list">
+                      {overviewWork.map(item => (
+                        <li className="bot-hud-work-row" key={item.id}>
+                          <span className="bot-hud-work-name" title={item.title}>{item.title}</span>
+                          <span className="bot-state-chip" data-state={item.state}>{item.status}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="bot-hud-empty">暂无工作</p>
+                  )}
                 </div>
               )}
             </aside>
