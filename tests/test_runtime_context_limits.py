@@ -9,6 +9,7 @@ from trade_compass_agent.runtime.exceptions import AgentTurnError
 from trade_compass_agent.runtime.session import SessionMessageRecord
 
 
+@pytest.mark.usefixtures("structured_report_model")
 def test_context_error_never_restarts_a_turn_or_replays_completed_mutations(tmp_path, monkeypatch):
     from trade_compass_agent.runtime.loop import AgentLoop
 

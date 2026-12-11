@@ -9,6 +9,7 @@ import zipfile
 
 import pytest
 
+
 from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.llm.connection import check_connection
 from trade_compass_agent.llm.codex_transport import CodexTransport
@@ -22,6 +23,8 @@ from trade_compass_agent.runtime.loop import AgentLoop
 from trade_compass_agent.portability import create_portable_export, import_portable_export
 from trade_compass_agent.recovery import RecoveryLayout, create_backup, restore_backup
 from test_native_agents import FAKE_CODEX
+
+pytestmark = pytest.mark.usefixtures("structured_report_model")
 
 
 def test_agent_continuation_uses_private_runtime_without_inheriting_desktop_identity(tmp_path, monkeypatch):

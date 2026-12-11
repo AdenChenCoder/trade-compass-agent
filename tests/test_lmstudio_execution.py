@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import time
 import threading
@@ -16,7 +16,7 @@ import pytest
 from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.llm.providers import (
     ChatMessage, LLMRequest, OpenAIChatClient, create_llm_provider, llm_maintenance_mode, llm_request_deadline,
-    _remaining_request_time, LLMExecutionCancelled,
+    _remaining_request_time, LLMExecutionCancelled, llm_reasoning_mode,
 )
 from trade_compass_agent.ops.job_definition import JobDefinition, JobRegistry, StepOutput
 from trade_compass_agent.ops.job_executor import JobExecutor
@@ -61,6 +61,69 @@ def test_maintenance_uses_closed_thinking_template_in_raw_endpoint(monkeypatch, 
     assert body["prompt"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     assert "<|im_start|>system\n整理<|im_end|>" in body["prompt"]
     assert body["stream"] is True and body["max_tokens"] == 4096
+
+
+@pytest.mark.parametrize('model', ['qwen3.6-35b-a3b', 'qwen3.8-27b'])
+@pytest.mark.parametrize('parent_cap,expected', [(None, 8192), (4096, 4096)])
+def test_semantic_review_uses_chat_reasoning_with_original_output_cap_and_restores_formatting(monkeypatch, tmp_path, model, parent_cap, expected):
+    from contextlib import nullcontext
+    requests = []
+    def handler(request):
+        requests.append(request)
+        choices = ({'index': 0, 'delta': {'reasoning_content': 'private review'}, 'finish_reason': None},
+                   {'index': 0, 'delta': {'content': '{"reviews":[]}'}, 'finish_reason': 'stop'})
+        if request.url.path == '/v1/completions':
+            choices = ({'index': 0, 'text': '{}', 'finish_reason': 'stop'},)
+        return httpx.Response(200, text=_sse(*choices), headers={'content-type': 'text/event-stream'})
+    monkeypatch.setattr('trade_compass_agent.llm.providers._usage_http_client',
+                        lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    client = OpenAIChatClient(model=model, api_key='unit', name='lmstudio',
+                             base_url='http://localhost:1234/v1', usage_db_path=tmp_path/'usage.db')
+    normal_limit = client.response_token_limit
+    with llm_reasoning_mode(max_tokens=parent_cap) if parent_cap is not None else nullcontext():
+        with llm_maintenance_mode(max_tokens=2048):
+            with llm_reasoning_mode(max_tokens=8192):
+                result = client.complete([ChatMessage(role='user', content='核对事实与身份')])
+            client.complete([ChatMessage(role='user', content='整理格式')])
+    client.complete([ChatMessage(role='user', content='普通任务')])
+    assert result.content == '{"reviews":[]}' and 'private review' not in result.content
+    bodies = [json.loads(request.content) for request in requests]
+    assert requests[0].url.path == '/v1/chat/completions' and bodies[0]['max_tokens'] == expected
+    assert bodies[0]['temperature'] == 1.0
+    assert bodies[0]['presence_penalty'] == (0.0 if 'qwen3.8' in model else 1.5)
+    assert requests[1].url.path == '/v1/completions' and bodies[1]['max_tokens'] == 2048
+    assert requests[2].url.path == '/v1/chat/completions' and bodies[2]['max_tokens'] == normal_limit
+    assert bodies[2]['temperature'] == 1.0
+    assert bodies[2]['presence_penalty'] == (0.0 if 'qwen3.8' in model else 1.5)
+
+
+@pytest.mark.parametrize('reasoning', [False, True])
+@pytest.mark.parametrize('partial', ['', '{"reviews":['])
+def test_output_limit_retains_safe_cause_and_never_accepts_partial_audit_or_replays_request(monkeypatch, tmp_path, reasoning, partial):
+    from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, LLMOutputLimitError
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, text=_sse(
+            {'index': 0, 'delta': {'reasoning_content': 'private thought' if reasoning else None, 'content': partial}, 'finish_reason': None},
+            {'index': 0, 'delta': {}, 'finish_reason': 'length'}), headers={'content-type': 'text/event-stream'})
+    monkeypatch.setattr('trade_compass_agent.llm.providers._usage_http_client',
+                        lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    client = OpenAIChatClient(model='qwen3.6-35b-a3b', api_key='unit', name='lmstudio',
+                             base_url='http://localhost:1234/v1', usage_db_path=tmp_path/'usage.db', max_retries=2)
+    with pytest.raises(LLMIncompleteResponseError if reasoning and not partial else LLMOutputLimitError) as captured:
+        with llm_reasoning_mode(max_tokens=8192):
+            client.complete([ChatMessage(role='user', content='核对事实')])
+    error = captured.value.__cause__ if isinstance(captured.value, LLMIncompleteResponseError) else captured.value
+    assert isinstance(error, LLMOutputLimitError)
+    assert error.output_limit == 8192 and error.final_content_chars == len(partial)
+    assert error.reasoning_started is reasoning and len(requests) == 1
+    assert 'private thought' not in str(error)
+    if partial:
+        assert partial not in str(error)
+    import pickle
+    restored = pickle.loads(pickle.dumps(error))
+    assert isinstance(restored, LLMOutputLimitError) and restored.__dict__ == error.__dict__
 
 
 @pytest.mark.parametrize("model", ["qwen3.5-35b-a3b", "qwen3.8-27b"])
@@ -411,8 +474,9 @@ def test_autonomous_hallucinated_fill_is_not_published_or_learned(tmp_path, monk
     monkeypatch.setattr(loop, "curate_turn_insight", lambda **kwargs: learned.append(kwargs))
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     AutonomousTradingStore(config.data_dir).set_enabled(True)
-    with pytest.raises(AgentTurnError, match="缺少本轮成交回执"):
-        ScheduledAgentSession(config, job_id="autonomous_trading").run("检查并执行交易", timeout=5)
+    scheduled = ScheduledAgentSession(config, job_id="autonomous_trading")
+    scheduled.run("检查并执行交易", timeout=5)
+    assert scheduled.degraded and scheduled.verification["report"] == "unavailable"
     assert not learned and not (config.data_dir / "paper_trades.jsonl").exists()
     session = next((config.data_dir / "agent_sessions").glob("*.jsonl"))
     assert claim not in session.read_text()
@@ -432,6 +496,20 @@ def test_reasoning_only_finish_uses_one_readonly_finalization_without_replaying_
 
     def handler(request):
         requests.append(request)
+        from report_contract_helpers import report_reply
+        payload = json.loads(request.content)
+        messages = [SimpleNamespace(content=message.get("content", "")) for message in payload.get("messages", [])]
+        if "prompt" in payload:
+            assert payload["max_tokens"] == (8192 if model.startswith("qwen3.5") else 16384)
+            user_json = payload["prompt"].split("<|im_start|>user\n", 1)[1].split("<|im_end|>", 1)[0]
+            messages = [SimpleNamespace(content=user_json)]
+        publication = report_reply(messages) if messages else None
+        if publication:
+            if "prompt" in payload:
+                body = 'data: ' + json.dumps({"choices": [{"text": publication.content, "finish_reason": "stop"}]}) + '\n\ndata: [DONE]\n\n'
+                return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+            return httpx.Response(200, text=_sse({"index": 0, "delta": {"content": publication.content}, "finish_reason": "stop"}),
+                                  headers={"content-type": "text/event-stream"})
         if len(requests) == 1:
             body = _sse({"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "order", "type": "function",
                 "function": {"name": "place_paper_trade", "arguments": json.dumps({"symbol": "000001", "side": "buy",
@@ -449,7 +527,7 @@ def test_reasoning_only_finish_uses_one_readonly_finalization_without_replaying_
         assert name == "place_paper_trade"
         orders.append(args)
         return json.dumps({"status": "executed", "trade_id": "actual-receipt", "symbol": "000001",
-                           "quantity": 100, "price": 10, "account": "short_stock", "side": "buy"})
+                           "quantity": 100, "price": 10, "account": "short_stock", "side": "buy", "timestamp": "2026-11-10T10:00:00+08:00"})
 
     monkeypatch.setattr("trade_compass_agent.llm.providers._usage_http_client",
                         lambda: httpx.Client(transport=httpx.MockTransport(handler)))
@@ -460,8 +538,9 @@ def test_reasoning_only_finish_uses_one_readonly_finalization_without_replaying_
     AutonomousTradingStore(config.data_dir).set_enabled(True)
     reply = ScheduledAgentSession(config, job_id="autonomous_trading").run("买入000001100股", timeout=5)
     assert len(orders) == 1 and "actual-receipt" in reply
-    assert [r.url.path for r in requests] == ["/v1/chat/completions"] * 3
-    finalization = json.loads(requests[-1].content)
+    assert [r.url.path for r in requests] == ["/v1/chat/completions"] * 3 + ["/v1/completions"] * 2
+    finalization = json.loads(requests[2].content)
+    assert all("tools" not in json.loads(request.content) for request in requests[2:])
     final_messages = json.dumps(finalization["messages"])
     assert "tools" not in finalization and "actual-receipt" in final_messages
     assert "private reasoning" not in final_messages and "private" not in reply
@@ -540,6 +619,8 @@ def test_job_deadline_stops_current_llm_and_prevents_memory_fallback(tmp_path, m
                        steps=(engine.WorkflowStep(id="dreaming", type="tool", uses="tool:builtin.run_dreaming",
                            with_inputs={"job_id": "probe", "as_of": "2026-10-16"}),), timeout_seconds=30)
     stack = engine.MarketStack.from_config(config)
+    # Admission and execution must use the same frozen workflow definition.
+    monkeypatch.setattr(engine, "load_workflow_assets", lambda: {manifest.id: manifest})
     monkeypatch.setattr(engine, "run_workflow_asset_by_id", lambda _id, inputs, **kwargs:
                         engine.run_workflow_asset(manifest, inputs, stack=stack, **kwargs))
     store = SqliteRunStore(config.data_dir / "scheduler.db")
@@ -551,8 +632,16 @@ def test_job_deadline_stops_current_llm_and_prevents_memory_fallback(tmp_path, m
     assert run.status == "timed_out" and closed and len(requests) == 1
     assert not (tmp_path / "incorrect-fallback").exists()
     assert not (tmp_path / "late-write").exists()
-    record = json.loads((config.data_dir / "workflow_runs" / run.id / "run.json").read_text())
+    # The scheduler's terminal record is authoritative; its daemon may flush
+    # the derived workflow diagnostic immediately after returning.
+    record_path = config.data_dir / "workflow_runs" / run.id / "run.json"
+    flush_deadline = time.monotonic() + .5
+    while not record_path.exists() and time.monotonic() < flush_deadline:
+        time.sleep(.005)
+    record = json.loads(record_path.read_text())
     assert record["status"] == "timed_out"
+    assert not (tmp_path / "incorrect-fallback").exists()
+    assert not (tmp_path / "late-write").exists()
 
 
 def test_qwen38_vision_keeps_explicit_output_limit(monkeypatch, tmp_path):

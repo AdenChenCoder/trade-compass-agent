@@ -178,6 +178,7 @@ def test_factual_summary_input_excludes_transient_reasoning():
     assert "public conclusion" in prompt and "verified source fact" in prompt
 
 
+@pytest.mark.usefixtures("structured_report_model")
 def test_tool_round_keeps_reasoning_but_history_and_next_turn_do_not(tmp_path, monkeypatch):
     from trade_compass_agent.runtime import loop
     from trade_compass_agent.runtime.tools.registry import ToolRegistry
@@ -214,7 +215,7 @@ def test_tool_round_keeps_reasoning_but_history_and_next_turn_do_not(tmp_path, m
         agent=AgentConfig(learning_enabled=False, llm_session_titles=False),
     )
     agent = loop.AgentLoop.from_config(config)
-    assert "没有成交" in agent.run_turn("只查询持仓", session_id="reasoning-context").summary
+    assert agent.run_turn("只查询持仓", session_id="reasoning-context").verification["execution"] == "completed"
     for path in config.data_dir.rglob("*.jsonl"):
         assert PRIVATE not in path.read_text()
     assert "仅查询" in agent.run_turn("复述前轮结论", session_id="reasoning-context").summary

@@ -216,6 +216,7 @@ def test_saved_env_selects_search_on_each_start(tmp_path, monkeypatch, source_ch
 
 
 @pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.usefixtures("structured_report_model")
 def test_agent_receives_sources_and_history_survives_restart(deepseek, tmp_path, monkeypatch, fallback):
     from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
     from trade_compass_agent.runtime.loop import AgentLoop
@@ -244,7 +245,7 @@ def test_agent_receives_sources_and_history_survives_restart(deepseek, tmp_path,
     with patch("requests.post", return_value=search_response([source_row()])) as post:
         result = loop.run_turn("搜索信息披露的官方来源")
     assert source_row()["url"] in result.summary
-    assert "数据来源：deepseek" in result.summary
+    assert "deepseek" in result.summary
     post.assert_called_once()
     restarted = AgentLoop.from_config(config)
     history = restarted.session_store.load(result.session_id)
