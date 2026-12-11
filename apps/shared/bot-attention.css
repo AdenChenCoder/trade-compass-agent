@@ -1876,3 +1876,43 @@ html[data-theme="glacier"] {
   display: grid;
   gap: 10px;
 }
+
+.bot-work-history {
+  display: grid;
+  gap: 15px;
+  overflow-wrap: anywhere;
+}
+
+.bot-work-history h3 {
+  margin: 0;
+}
+
+.bot-work-timeline {
+  margin: 0;
+  list-style: none;
+}
+
+.bot-work-timeline .bot-replay-record p {
+  white-space: pre-wrap;
+  margin: 0;
+}
+
+
+.bot-work-history-heading,
+.bot-work-timeline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+
+.bot-work-timeline-actions {
+  padding: 0;
+  list-style: none;
+}
+
+.bot-work-timeline .bot-replay-record button,
+.bot-work-timeline-actions button {
+  justify-self: start;
+  margin-block-start: 4px;
+}

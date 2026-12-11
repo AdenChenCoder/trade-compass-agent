@@ -132,7 +132,7 @@ it('shows first-use pairing only after an explicit disconnected response', async
   expect(element.querySelector('input[placeholder="我的手机"]')).not.toBeNull();
 });
 
-it('shows active long-term responsibilities and removes an observation only after the computer ends it', async () => {
+it('retains observation history and removes its end action after the computer ends the duty', async () => {
   network = true;
   const original = vi.mocked(fetch).getMockImplementation()!;
   const price = { id: 'watch-price', state: 'active', spec: {
@@ -164,7 +164,9 @@ it('shows active long-term responsibilities and removes an observation only afte
   expect(element.querySelector('.mobile-bot-sheet [role="alert"]')?.textContent).toContain('暂时无法结束观察');
   expect(responsibilities.textContent).toContain(price.spec.objective);
   await click('结束观察');
-  expect(responsibilities.textContent).not.toContain(price.spec.objective);
+  expect(responsibilities.textContent).toContain(price.spec.objective);
+  expect(responsibilities.textContent).toContain('查看观察记录');
+  expect(responsibilities.textContent).not.toContain('结束观察');
   expect(responsibilities.textContent).toContain(schedule.spec.objective);
   expect(requests).toEqual(Array.from({ length: 2 }, () => ({
     action: 'end_responsibility', target_id: price.id, expected_revision: 8, request_id: expect.any(String),

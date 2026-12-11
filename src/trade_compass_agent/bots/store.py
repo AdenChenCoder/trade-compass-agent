@@ -932,7 +932,7 @@ class BotService:
                 try:
                     result["labs"].append(snapshot_lab(self, bot_id, lab))
                 except (OSError, ValueError, KeyError, TypeError):
-                    result.setdefault("unavailable_labs", []).append({"id": lab["id"], "name": lab["name"]})
+                    result.setdefault("unavailable_labs", []).append({"id": lab["id"], "name": lab["name"], "work_id": lab["work_id"]})
             result["runs"] = [
                 dict(r)
                 for r in db.execute(
