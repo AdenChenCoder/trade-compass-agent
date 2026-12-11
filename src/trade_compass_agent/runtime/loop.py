@@ -451,6 +451,7 @@ class AgentLoop:
         is_cancelled: Callable[[], bool] | None = None,
     ) -> TurnResponse:
         from contextlib import nullcontext
+        from trade_compass_agent.runtime.tool_dispatch_guard import tool_dispatch_scope
         from trade_compass_agent.llm.native_session import native_session_guard
         from trade_compass_agent.llm.providers import llm_request_deadline
 
@@ -465,7 +466,7 @@ class AgentLoop:
         budget_guard = (llm_request_deadline(time.monotonic() + self.config.llm.agent_timeout,
                                              is_cancelled=is_cancelled)
                         if self.config.llm.provider == "codex" else nullcontext())
-        with guard, budget_guard, llm_usage_context(session_id=resolved_session.session_id):
+        with guard, budget_guard, tool_dispatch_scope(), llm_usage_context(session_id=resolved_session.session_id):
             self._nudge.bind_session(self.config.data_dir, resolved_session.session_id)
             return self._run_turn(
                 message,

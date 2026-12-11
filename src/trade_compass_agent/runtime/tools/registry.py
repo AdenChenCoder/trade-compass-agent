@@ -1158,10 +1158,16 @@ class ToolRegistry:
                     return json.dumps({"error": "Instrument is outside this research task's scope"})
             except (ValueError, AttributeError, TypeError):
                 return json.dumps({"error": "Invalid research instrument arguments"})
-        try:
+        from trade_compass_agent.runtime.tool_dispatch_guard import dispatch_tool_call
+
+        def execute():
             result = self._execute(name, arguments)
             if self.bot_context is not None and name in PUBLIC_TEXT_TOOLS:
                 result = self.bot_context.capture_external_result(name, result)
+            return result
+
+        try:
+            result = dispatch_tool_call(self, name, arguments, execute)
             if self._trade_user_message and name in {"analyze_portfolio", "get_market_constraints", "image_ocr", "image_analyze", "fetch_url"}:
                 self._trade_context_evidence["tool_results"].append({"tool": name, "arguments": arguments, "result": result})
             if name in {"place_paper_trade", "batch_paper_trades"} and self._trade_authorization:
@@ -1399,6 +1405,7 @@ class ToolRegistry:
             return tool_web_search(
                 query=str(args.get("query", "")),
                 limit=int(args.get("limit", 5)),
+                data_dir=self.stack.config.data_dir,
             )
         if name == "search_market_flash":
             return tool_search_market_flash(

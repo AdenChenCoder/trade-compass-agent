@@ -16,4 +16,4 @@ SCOPED_TEXT_TOOLS = {
     "bot_read_watchlists_and_catalysts": "自选股催化资料",
 }
 
-AUTHORITY_ACTIONS = frozenset({"create_responsibility", "propose_rules", "propose_skill", "remember", "propose_order"})
+AUTHORITY_ACTIONS = frozenset({"create_responsibility", "propose_rules", "propose_skill", "remember", "propose_order", "stop_work"})

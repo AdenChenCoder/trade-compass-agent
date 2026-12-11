@@ -1299,9 +1299,24 @@ class BotService:
             ).fetchone()
         return card["kind"] if card else None
 
+    @staticmethod
+    def _stop_work(db, work_id):
+        from trade_compass_agent.bots.work_events import end_work_subscriptions
+
+        stamp = now()
+        db.execute("UPDATE job_runs SET status='skipped',finished_at=?,error='用户停止' WHERE status='running' "
+                   "AND id IN (SELECT run_id FROM bot_runs WHERE work_id=?)", (stamp, work_id))
+        db.execute("UPDATE bot_work_items SET state='cancelled',continuation_count=0,updated_at=? WHERE id=?",
+                   (stamp, work_id))
+        end_work_subscriptions(db, work_id)
+        db.execute("UPDATE bot_close_checks SET state='withdrawn' WHERE work_id=? AND state='queued'", (work_id,))
+        db.execute("UPDATE bot_attentions SET state='superseded',updated_at=? WHERE work_id=? "
+                   "AND state='open' AND kind='question'", (stamp, work_id))
+        cascades.withdraw_timers(db, work_id)
+
     def control(self, bot_id, request: ControlInput, *, config=None):
         from trade_compass_agent.bots import model_recovery
-        from trade_compass_agent.bots.work_events import end_work_subscriptions, withdraw
+        from trade_compass_agent.bots.work_events import withdraw
 
         payload = {"op": "control", "bot": bot_id, **request.model_dump(mode="json")}
         lock = nullcontext()
@@ -1376,14 +1391,14 @@ class BotService:
                         work.update(revision=work["revision"] + 1, state="queued", continuation_count=0, updated_at=now())
                         db.execute("UPDATE bot_work_items SET revision=? WHERE id=?", (work["revision"], work["id"]))
                         db.execute("INSERT INTO bot_work_revisions VALUES(?,?,?,?)", (work["id"], work["revision"], encode(work), work["updated_at"]))
-                db.execute("UPDATE job_runs SET status='skipped',finished_at=?,error='用户停止' WHERE status='running' AND id IN (SELECT run_id FROM bot_runs WHERE work_id=?)", (now(), work["id"]))
-                state = "cancelled" if action == "stop_work" else self._queue_state(db, work["id"])
-                db.execute("UPDATE bot_work_items SET state=?,continuation_count=0,updated_at=? WHERE id=?", (state, now(), work["id"]))
                 if action == "stop_work":
-                    end_work_subscriptions(db, work["id"])
-                    db.execute("UPDATE bot_close_checks SET state='withdrawn' WHERE work_id=? AND state='queued'", (work["id"],))
-                db.execute("UPDATE bot_attentions SET state='superseded',updated_at=? WHERE work_id=? AND state='open' AND kind='question'", (now(), work["id"]))
-                cascades.withdraw_timers(db, work["id"], keep_recurring=action == "resume_work")
+                    self._stop_work(db, work["id"])
+                else:
+                    db.execute("UPDATE job_runs SET status='skipped',finished_at=?,error='用户停止' WHERE status='running' AND id IN (SELECT run_id FROM bot_runs WHERE work_id=?)", (now(), work["id"]))
+                    state = self._queue_state(db, work["id"])
+                    db.execute("UPDATE bot_work_items SET state=?,continuation_count=0,updated_at=? WHERE id=?", (state, now(), work["id"]))
+                    db.execute("UPDATE bot_attentions SET state='superseded',updated_at=? WHERE work_id=? AND state='open' AND kind='question'", (now(), work["id"]))
+                    cascades.withdraw_timers(db, work["id"], keep_recurring=True)
             elif action == "set_primary":
                 if bot["lifecycle"] == "archived":
                     raise BotError("archived", "请先恢复这位 Bot，再设为主幕僚")
@@ -3024,7 +3039,7 @@ class BotService:
         return announcement_id if announcement_new else None, None, announcement_new, detail
 
     def finish(self, claim, action: Action, *, degraded=False, verification=None, config=None,
-               skill_proposal=None, paired_drawdown=None, file_lab_report=False, accepted_follow_up=False):
+               skill_proposal=None, paired_drawdown=None, file_lab_report=False, accepted_follow_up=False, flush=True):
         from trade_compass_agent.bots.close_review import settle as settle_close
         from trade_compass_agent.bots.work_events import end_work_subscriptions, finish_batch, run_batch
 
@@ -3032,6 +3047,10 @@ class BotService:
                 or action.kind != "create_responsibility"
                 or not isinstance(action.responsibility.trigger, HoldingAnnouncementsTrigger)):
             raise BotError("scope_violation", "复合观察需要从对话直接交办", 403)
+        if action.kind == "stop_work" and (
+            claim["purpose"] != "coordinate" or claim["work"] or (claim.get("event") or {}).get("kind") != "user_message"
+        ):
+            raise BotError("scope_violation", "只能在用户对话中停止指定工作", 403)
         if claim["purpose"] == "assessment":
             raise BotError("assessment_scope", "观察研判只记录获批范围内的核对结果", 403)
         if claim.get("delegation") and (
@@ -3133,7 +3152,7 @@ class BotService:
                     raise BotError("delegation_scope", "这项委派只能按你同意的范围继续。", 403)
                 if work and selected["id"] != work["id"]:
                     raise BotError("scope_violation", "后台执行不能修改其他工作")
-                if cascades.stopped(db, selected):
+                if action.kind != "stop_work" and cascades.stopped(db, selected):
                     raise BotError("cascade_stopped", cascades.STOPPED_MESSAGE)
                 work = selected
             work_id = work["id"] if work else None
@@ -3289,6 +3308,17 @@ class BotService:
                 if source["id"] != event["payload"]["source_ids"][0] or action.memory_quote not in self._read_verified(source):
                     raise BotError("invalid_evidence", "记忆原文不属于当前用户消息")
                 db.execute("INSERT INTO bot_memories VALUES(?,?,?,?,?,?,?,?,?)", (uuid4().hex, bot["id"], 1, action.memory_quote, 0, "active", action.memory_source_id, now(), now()))
+            elif action.kind == "stop_work":
+                linked_work = event["payload"].get("work_id")
+                if linked_work and linked_work != work_id:
+                    raise BotError("scope_violation", "这条消息已绑定另一项工作", 409)
+                if work["state"] in {"cancelled", "completed"}:
+                    raise BotError("work_closed", "这项工作已结束", 409)
+                if action.work_reference.revision != work["revision"]:
+                    raise BotError("stale_work_revision", f"工作版本已变更，当前版本为 {work['revision']}", 409)
+                self._stop_work(db, work_id)
+                action.text = f"已停止「{work['title']}」。"
+                action.material_change = True
             elif action.kind == "revise_work":
                 if not work or not event or event["kind"] != "user_message":
                     raise BotError("scope_violation", "修订需要用户输入和明确工作")
@@ -3524,4 +3554,7 @@ class BotService:
                     **({"taint": "external"} if self._evidence_tainted(db, claim["run_id"]) else {}),
                     notify=action.kind != "offer_follow_up" and (automatic or must_ask or action.kind == "finish_work"),
                 )
-        self.flush_outbox()
+        if flush:
+            self.flush_outbox()
+        if action.kind == "stop_work":
+            return {"state": "cancelled", "work_id": work_id, "message": action.text}
