@@ -179,6 +179,8 @@ const eventNames: Record<string, string> = {
   cascade_stopped: '自动跟进达到上限',
   observation_gap: '观察缺口',
   price_observation: '价格观察',
+  intraday_watch_registered: '已登记盘中盯盘',
+  intraday_watch_observation: '盘中行情核验',
   risk_observation: '风控观察',
   signal_observation: '信号复盘',
   announcement: '公告原始记录',

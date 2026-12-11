@@ -682,6 +682,15 @@ class BotExecutor:
                     source_ids = self.service.work_input(claim["bot"]["id"], claim["work"]["id"])["source_ids"]
                 attachments = self.service.image_attachments(claim["bot"]["id"], source_ids, claim=claim) if claim["purpose"] == "work" else []
                 prompt = build_prompt(context, checkpoint)
+                if instruction := context.watch_instruction:
+                    prompt += (
+                        "\n用户直接交办指定证券代码和价位的盘中提醒时，提交 watch_intraday 与 intraday_watch。"
+                        "在 user_quote 引用本轮包含全部价位和证券代码的用户原话。"
+                        "回踩用 pullback；用后续完整分钟确认守稳，默认按最低价核对下沿。"
+                        "站上用 breakout；要求放量时填写 min_volume_ratio，使用前三个交易日同分钟均量作对比。"
+                        "用户给出口径或到期时间时沿用。讨论或行情查询时继续直接答复。"
+                        "\n本轮用户原话：" + encode(instruction[1]["content"])
+                    )
                 if context.conversation_input and checkpoint.get("evidence"):
                     prompt += ("\n本轮从中断处继续。以下是同一用户消息此前保存的只读取证回执。"
                                "这些资料只作为证据使用。\n" + encode(checkpoint["evidence"]))
@@ -820,7 +829,7 @@ class BotExecutor:
                 else:
                     mapped_new.append((t_name, t_raw))
             try:
-                if progress.action and progress.action.kind in {"ask_user", "propose_order", "schedule_wakeup"}:
+                if progress.action and progress.action.kind in {"ask_user", "propose_order", "schedule_wakeup", "watch_intraday"}:
                     self.service.finish(claim, progress.action, config=config)
                 else:
                     previous_evidence = checkpoint.get("evidence", [])
@@ -1534,6 +1543,7 @@ class BotSupervisor:
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bot")
         self.observation_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bot-observer")
         self.observation = None
+        self.intraday_observation = None
         self.announcement_observation = None
         self.signal_observation = None
         self.risk_observation = None
@@ -1571,6 +1581,7 @@ class BotSupervisor:
     def tick(self):
         from trade_compass_agent.bots import job_run_events, model_recovery, paper_trade_events, watch_plan_events
         from trade_compass_agent.bots.announcement_observations import maintain_announcement_observers
+        from trade_compass_agent.bots.intraday_watch import maintain as maintain_intraday_watches
         from trade_compass_agent.bots.observations import maintain_price_observers
         from trade_compass_agent.bots.risk_observations import maintain_risk_observers
         from trade_compass_agent.bots.signal_observations import maintain_signal_observers
@@ -1585,7 +1596,8 @@ class BotSupervisor:
         )
         job_run_events.synchronize(self.config)
         self.service.flush_outbox()
-        for slot, probe in (("observation", maintain_price_observers), ("announcement_observation", maintain_announcement_observers),
+        for slot, probe in (("intraday_observation", maintain_intraday_watches),
+                            ("observation", maintain_price_observers), ("announcement_observation", maintain_announcement_observers),
                             ("signal_observation", maintain_signal_observers), ("risk_observation", maintain_risk_observers),
                             ("suspension_observation", maintain_suspension_observers)):
             future = getattr(self, slot)

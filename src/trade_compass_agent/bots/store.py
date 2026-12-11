@@ -169,6 +169,16 @@ CREATE TABLE IF NOT EXISTS bot_price_observers(
  responsibility_id TEXT PRIMARY KEY REFERENCES bot_responsibilities(id),
  next_due_at TEXT NOT NULL, last_match INTEGER, last_state TEXT);
 CREATE INDEX IF NOT EXISTS bot_price_observers_due ON bot_price_observers(next_due_at);
+CREATE TABLE IF NOT EXISTS bot_intraday_watches(
+ work_id TEXT PRIMARY KEY REFERENCES bot_work_items(id), work_revision INTEGER NOT NULL,
+ bot_id TEXT NOT NULL REFERENCES bots(id), event_id TEXT NOT NULL REFERENCES bot_events(id), spec TEXT NOT NULL,
+ next_due_at TEXT NOT NULL, started_at TEXT NOT NULL, cursor TEXT,
+ progress TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'awaiting_data');
+CREATE INDEX IF NOT EXISTS bot_intraday_watch_due ON bot_intraday_watches(next_due_at);
+CREATE TABLE IF NOT EXISTS bot_price_observers(
+ responsibility_id TEXT PRIMARY KEY REFERENCES bot_responsibilities(id),
+ next_due_at TEXT NOT NULL, last_match INTEGER, last_state TEXT);
+CREATE INDEX IF NOT EXISTS bot_price_observers_due ON bot_price_observers(next_due_at);
 CREATE TABLE IF NOT EXISTS bot_announcement_observers(
  responsibility_id TEXT PRIMARY KEY REFERENCES bot_responsibilities(id),
  next_due_at TEXT NOT NULL, cursor TEXT, last_state TEXT);
@@ -852,6 +862,9 @@ class BotService:
                 if receipt:
                     receipt_message_id = receipt[0]
             followup_states = cascades.work_states(db, bot_id)
+            watches = {row["work_id"]: row for row in db.execute(
+                "SELECT work_id,work_revision,status FROM bot_intraday_watches WHERE bot_id=?", (bot_id,),
+            )}
             tracking_times = dict(db.execute(
                 "SELECT work_id,next_due_at FROM bot_triggers WHERE bot_id=? AND enabled=1 "
                 "AND work_id IS NOT NULL AND json_extract(spec,'$.kind')='daily'", (bot_id,),
@@ -899,6 +912,8 @@ class BotService:
                     if key == "work" and record["id"] in followup_states:
                         record["has_followup_history"] = True
                         record["cascade_stopped"] = bool(followup_states[record["id"]])
+                    if key == "work" and (watch := watches.get(record["id"])) and record["revision"] == watch["work_revision"]:
+                        record["intraday_watch_status"] = watch["status"]
                     if key == "work" and record["id"] in tracking_times:
                         record["next_review_at"] = tracking_times[record["id"]]
                     if key == "work" and record.get("origin_event_id"):
@@ -1242,6 +1257,7 @@ class BotService:
 
     def flush_outbox(self):
         from trade_compass_agent.bots.announcement_alerts import flush
+        from trade_compass_agent.bots.intraday_watch import materialize_notice
         from trade_compass_agent.bots.observations import settle_unauthorized_price_alert
         from trade_compass_agent.bots.premarket import deliver as deliver_premarket
         from trade_compass_agent.bots.private_skills import flush as flush_skills
@@ -1254,7 +1270,7 @@ class BotService:
                 pending = [
                     dict(r)
                     for r in db.execute(
-                        "SELECT * FROM bot_outbox WHERE state!='delivered' AND (next_retry_at IS NULL OR next_retry_at<=?) ORDER BY created_at,id LIMIT 100",
+                        "SELECT * FROM bot_outbox WHERE state NOT IN ('delivered','withdrawn') AND (next_retry_at IS NULL OR next_retry_at<=?) ORDER BY created_at,id LIMIT 100",
                         (now(),),
                     )
                 ]
@@ -1269,7 +1285,12 @@ class BotService:
                         continue
                     if settle_unauthorized_price_alert(self, row, payload):
                         continue
-                    bot = self._materialize_publication(row, payload)
+                    if payload.get("watch_revision") is not None:
+                        bot = materialize_notice(self, row, payload)
+                        if bot is None:
+                            continue
+                    else:
+                        bot = self._materialize_publication(row, payload)
                     if bot is not None:
                         self._notify_external_im_reminder(
                             bot_id=row["bot_id"], attention_id=payload.get("attention_id"), message_id=row["id"],
@@ -1365,6 +1386,9 @@ class BotService:
                         "OR (o.state='completed' AND j.status NOT IN ('running','completed'))))))",
                         (bot_id, bot_id, *_MODEL_RESUME_REVIEW_TOOLS),
                     )
+                    from trade_compass_agent.bots.intraday_watch import resume_for_bot
+
+                    resume_for_bot(db, bot_id, now())
             elif action in {"stop_work", "resume_work"}:
                 from trade_compass_agent.bots.delegation import for_work
 
@@ -1395,7 +1419,9 @@ class BotService:
                     self._stop_work(db, work["id"])
                 else:
                     db.execute("UPDATE job_runs SET status='skipped',finished_at=?,error='用户停止' WHERE status='running' AND id IN (SELECT run_id FROM bot_runs WHERE work_id=?)", (now(), work["id"]))
-                    state = self._queue_state(db, work["id"])
+                    from trade_compass_agent.bots.intraday_watch import resume as resume_watch
+
+                    state = "waiting_source" if resume_watch(db, work, now()) else self._queue_state(db, work["id"])
                     db.execute("UPDATE bot_work_items SET state=?,continuation_count=0,updated_at=? WHERE id=?", (state, now(), work["id"]))
                     db.execute("UPDATE bot_attentions SET state='superseded',updated_at=? WHERE work_id=? AND state='open' AND kind='question'", (now(), work["id"]))
                     cascades.withdraw_timers(db, work["id"], keep_recurring=True)
@@ -3199,7 +3225,13 @@ class BotService:
             new_attention = False
             suppressed_decision = None
 
-            if action.kind == "offer_follow_up":
+            if action.kind == "watch_intraday":
+                from trade_compass_agent.bots.intraday_watch import register
+
+                self.require_internal_authority(db, claim)
+                work_id, action.text = register(self, db, claim, action.intraday_watch)
+                action.material_change = True
+            elif action.kind == "offer_follow_up":
                 if claim["purpose"] != "coordinate" or not event or event["kind"] != "user_message":
                     raise BotError("follow_up_scope", "只在当前用户对话中建议后续研究", 403)
                 self.require_internal_authority(db, claim)
