@@ -42,6 +42,7 @@ def specialist_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MarketS
     monkeypatch.setenv("TRADE_COMPASS_MEMORY_DIR", str(tmp_path / "memory"))
     monkeypatch.setenv("TRADE_COMPASS_DATA_PROVIDER", "sample")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.market._fetch_major_indices", lambda: [])
 
     config = load_app_config()
     return MarketStack.from_config(config)
@@ -510,7 +511,8 @@ def test_multi_agent_engine_runs_debate_team_strategy(
         )
     )
 
-    assert "PM 决策" in result.output
+    assert json.loads(result.output)["status"] == "needs_review"
+    assert json.loads(result.output)["verification"]["status"] == "incomplete"
     assert result.metadata["symbols"] == ["600519"]
     assert result.metadata["plan_asset"] == "debate_v2"
     event_names = [event.event for event in events]
