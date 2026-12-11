@@ -960,6 +960,8 @@ class AgentLoop:
                             pass
                         persist_receipt(tc, result)
                         record_tool_effects(tc.name, tc.arguments, result)
+                    if self.bot_context and self.bot_context.conversation_input:
+                        self.bot_context.save_conversation_evidence(tool_calls_log)
                     if self.bot_context and self.bot_context.claim["purpose"] == "work":
                         from trade_compass_agent.bots.context import BotCheckpoint
                         raise BotCheckpoint(tool_calls_log, self.bot_context.action)

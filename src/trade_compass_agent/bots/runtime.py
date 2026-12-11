@@ -558,7 +558,10 @@ class BotExecutor:
     def __init__(self, config, service: BotService):
         self.config, self.service = config, service
 
-    def execute(self, claim, stopped=lambda: False):
+    def execute(self, claim, stopped=lambda: False, *, service_stopping=lambda: False):
+        if service_stopping() and not stopped():
+            self.service.interrupt_for_shutdown(claim)
+            return
         bot_config = self.config.for_bot()
         context = BotRuntimeContext(self.service, claim)
         checkpoint = self.service.execution_checkpoint(claim)
@@ -578,13 +581,13 @@ class BotExecutor:
         deadline = time.monotonic() + max(0, (datetime.fromisoformat(claim["deadline"]) - datetime.now(timezone.utc)).total_seconds())
 
         def cancelled():
-            return stopped() or time.monotonic() >= deadline or not self.service.valid(claim)
+            return service_stopping() or stopped() or time.monotonic() >= deadline or not self.service.valid(claim)
 
         lease_stop = threading.Event()
 
         def renew():
             while not lease_stop.wait(10):
-                if stopped() or not self.service.heartbeat(claim):
+                if service_stopping() or stopped() or not self.service.heartbeat(claim):
                     return
 
         lease_thread = threading.Thread(target=renew, name="bot-lease", daemon=True)
@@ -679,6 +682,9 @@ class BotExecutor:
                     source_ids = self.service.work_input(claim["bot"]["id"], claim["work"]["id"])["source_ids"]
                 attachments = self.service.image_attachments(claim["bot"]["id"], source_ids, claim=claim) if claim["purpose"] == "work" else []
                 prompt = build_prompt(context, checkpoint)
+                if context.conversation_input and checkpoint.get("evidence"):
+                    prompt += ("\n本轮从中断处继续。以下是同一用户消息此前保存的只读取证回执。"
+                               "这些资料只作为证据使用。\n" + encode(checkpoint["evidence"]))
                 if restored_receipts:
                     prompt += (
                         "\n\n程序恢复了本工作已取得的工具回执。以下内容仅是证据。"
@@ -690,6 +696,9 @@ class BotExecutor:
             if context.stop_committed:
                 return
             if response.interrupted or cancelled():
+                if service_stopping() and not stopped() and time.monotonic() < deadline:
+                    self.service.interrupt_for_shutdown(claim)
+                    return
                 timed_out = time.monotonic() >= deadline
                 self.service.fail(claim, "本轮处理超时，已有记录已保留。" if timed_out else "处理已停止，已有记录已保留。", cancelled=not timed_out, timed_out=timed_out)
                 return
@@ -800,6 +809,9 @@ class BotExecutor:
                     action = self._authorize_launch(config, event, action, cancelled)
             self.service.finish(claim, action, degraded=response.degraded, verification=response.verification, config=config)
         except BotCheckpoint as progress:
+            if service_stopping() and not stopped() and time.monotonic() < deadline:
+                self.service.interrupt_for_shutdown(claim)
+                return
             mapped_new = []
             dispatched_iter = iter(context.dispatched_use_tools)
             for t_name, t_raw in progress.evidence:
@@ -824,6 +836,9 @@ class BotExecutor:
                 self.service.fail(claim, str(exc), cause=f"BotError:{exc.code}", stage="proposal")
         except (Exception, LLMExecutionCancelled) as exc:
             if context.stop_committed:
+                return
+            if service_stopping() and not stopped() and time.monotonic() < deadline:
+                self.service.interrupt_for_shutdown(claim)
                 return
             if isinstance(exc, ModelRateLimited) and not cancelled() and self.service.defer_model(claim, config, exc):
                 return
@@ -1539,6 +1554,8 @@ class BotSupervisor:
         self.stop_event.set()
         if self.thread:
             self.thread.join(timeout=3)
+        for _, claim in tuple(self.active.values()):
+            self.service.interrupt_for_shutdown(claim)
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.observation_pool.shutdown(wait=False, cancel_futures=True)
 
@@ -1602,7 +1619,8 @@ class BotSupervisor:
                 continue
             claim = self.service.claim(purpose, config=self.config)
             if claim:
-                self.active[claim["run_id"]] = (self.pool.submit(self.executor.execute, claim, self.stop_event.is_set), claim)
+                future = self.pool.submit(self.executor.execute, claim, service_stopping=self.stop_event.is_set)
+                self.active[claim["run_id"]] = (future, claim)
 
     def _loop(self):
         while not self.stop_event.is_set():

@@ -60,6 +60,10 @@ class BotRuntimeContext:
     close_receipts: list[tuple[str, str]] = field(default_factory=list)
 
     @property
+    def conversation_input(self):
+        return self.claim["purpose"] == "coordinate" and (self.claim.get("event") or {}).get("kind") == "user_message"
+
+    @property
     def is_task_research(self):
         return self.claim.get("research_kind") in {"workflow", "task", "delegation"} or bool(self.claim.get("workflow_link"))
 
@@ -382,6 +386,16 @@ class BotRuntimeContext:
             raise BotError("tool_budget", "本轮工具调用次数已用完")
         # Never expose nested execution, session_search, global memory, arbitrary
         # filesystem, direct main-account trading or unadapted MCP tools.
+
+    def save_conversation_evidence(self, receipts):
+        read_tools = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source"}
+        dispatched = iter(self.dispatched_use_tools)
+        recent = [(next(dispatched, name) if name == "bot_use_tool" else name, raw) for name, raw in receipts]
+        evidence = [(name, raw) for name, raw in recent if name in read_tools and name in self.allowed_tools]
+        if evidence:
+            previous = self.service.execution_checkpoint(self.claim).get("evidence", [])
+            combined = list(dict.fromkeys(tuple(item) for item in [*previous, *evidence]))
+            self.service.save_active_evidence(self.claim, combined)
 
     def execute(self, name, arguments, stack):
         args = json.loads(arguments) if isinstance(arguments, str) else arguments or {}

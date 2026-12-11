@@ -307,3 +307,55 @@ def test_launch_review_recovers_only_output_exhaustion_without_replaying_coordin
         assert "继续讨论" in view["messages"][-1]["content"]
     else:
         assert view["runs"][0]["status"] == ("skipped" if review_outcome == "cancelled" else "failed")
+
+
+def test_supervisor_shutdown_requeues_original_conversation_with_saved_receipts(scene, monkeypatch):
+    from concurrent.futures import Future
+
+    from trade_compass_agent.bots.runtime import BotSupervisor
+
+    service, bot, at = scene
+    at[0] = datetime.now(SHANGHAI)
+    sent = send(service, bot, "整理资料后在这里发给我。")
+    claim = service.claim("coordinate")
+    receipt = ("get_bars", '{"as_of":"2026-12-04","symbol":"518880"}')
+    service.save_active_evidence(claim, [receipt])
+    config = AppConfig(data_dir=service.data_dir, memory_dir=service.memory_dir)
+    closing = BotSupervisor(config)
+    closing.active[claim["run_id"]] = (Future(), claim)
+    closing.stop()
+    closing.executor.execute(claim, service_stopping=closing.stop_event.is_set)
+    reopened = BotService(service.data_dir, service.memory_dir)
+    assert len(reopened.snapshot(bot)["messages"]) == 1
+    retry = reopened.claim("coordinate")
+    assert retry["event"]["id"] == sent["event_id"]
+    checkpoint = reopened.execution_checkpoint(retry)
+    assert checkpoint["evidence"] == [list(receipt)]
+    assert checkpoint["cause"] == "ServiceShutdown"
+    assert checkpoint["stage"] == "tools"
+
+    def resume_loop(prompt, **kwargs):
+        assert "本轮从中断处继续" in prompt and "2026-12-04" in prompt
+        return TurnResponse(session_id=retry["session_id"], summary="已根据保存的资料完成整理。")
+
+    monkeypatch.setattr(AgentLoop, "from_config", lambda *args, **kwargs: SimpleNamespace(run_turn=resume_loop))
+    monkeypatch.setattr(BotExecutor, "_review_coordination_reply", lambda *args, **kwargs: None)
+    BotExecutor(config, reopened).execute(retry)
+    reopened.flush_outbox()
+    assert [m["content"] for m in reopened.snapshot(bot)["messages"]] == [
+        "整理资料后在这里发给我。", "已根据保存的资料完成整理。",
+    ]
+    assert reopened.claim("coordinate") is None
+
+
+def test_shutdown_leaves_uncertain_operation_paused(scene):
+    service, bot, _ = scene
+    send(service, bot, "在原验证仓核对记录。")
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="原验证仓", objective="核对记录"))
+    claim = service.claim("work")
+    with service.connect(write=True) as db:
+        db.execute("INSERT INTO bot_operations(id,run_id,tool,args_digest,state,created_at) VALUES(?,?,?,?,?,?)",
+                   ("test-operation", claim["run_id"], "bot_trade_lab", "operation", "unknown", store.now()))
+    service.interrupt_for_shutdown(claim)
+    assert service.snapshot(bot)["work"][0]["state"] == "paused"
+    assert service.claim("work") is None

@@ -2204,7 +2204,7 @@ class BotService:
     def _retry_state(self, db, run):
         if run["event_id"]:
             attempts = db.execute(
-                "SELECT COUNT(*) FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.event_id=? AND j.status!='model_limited'",
+                "SELECT COUNT(*) FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.event_id=? AND j.status NOT IN ('model_limited','interrupted')",
                 (run["event_id"],),
             ).fetchone()[0]
         else:
@@ -2653,12 +2653,25 @@ class BotService:
             return True
 
     def execution_checkpoint(self, claim):
-        if not claim["work"]:
-            return {}
         with self.connect() as db:
+            if not claim["work"]:
+                event = claim.get("event")
+                if claim["purpose"] != "coordinate" or not event or event["kind"] != "user_message":
+                    return {}
+                for row in db.execute(
+                    "SELECT r.checkpoint FROM bot_runs r JOIN job_runs j ON j.id=r.run_id "
+                    "WHERE r.bot_id=? AND r.event_id=? AND r.purpose='coordinate' "
+                    "AND j.status IN ('interrupted','timed_out','running') "
+                    "ORDER BY j.created_at DESC,r.rowid DESC",
+                    (claim["bot"]["id"], event["id"]),
+                ):
+                    checkpoint = json.loads(row["checkpoint"])
+                    if checkpoint.get("stage") == "tools" and checkpoint.get("policy") == self._checkpoint_policy(claim):
+                        return checkpoint
+                return {}
             rows = db.execute(
                 "SELECT r.checkpoint,v.snapshot FROM bot_runs r JOIN job_runs j ON j.id=r.run_id JOIN bot_revisions v ON v.bot_id=r.bot_id AND v.revision=r.bot_revision "
-                "WHERE r.work_id=? AND r.work_revision=? AND j.status='completed' ORDER BY j.created_at DESC,r.rowid DESC",
+                "WHERE r.work_id=? AND r.work_revision=? AND j.status IN ('completed','interrupted') ORDER BY j.created_at DESC,r.rowid DESC",
                 (claim["work"]["id"], claim["work"]["revision"]),
             ).fetchall()
             for row in rows:
@@ -2687,6 +2700,13 @@ class BotService:
         if batch_id := claim.get("event_batch"):
             policy = {**policy, "event_batch": batch_id}
         return digest(policy)
+
+    def save_active_evidence(self, claim, evidence):
+        with self.connect(write=True) as db:
+            if not self._valid(db, claim):
+                raise BotError("stale_run", "执行要求已改变，旧结果不发布")
+            checkpoint = {"stage": "tools", "evidence": evidence, "policy": self._checkpoint_policy(claim), "action": None}
+            db.execute("UPDATE bot_runs SET checkpoint=? WHERE run_id=?", (encode(checkpoint), claim["run_id"]))
 
     def checkpoint(self, claim, evidence, action=None, *, experiment=None, publication=None):
         from trade_compass_agent.bots.delegation import reconcile
@@ -2803,7 +2823,10 @@ class BotService:
                               limited_until=until)
             return True
 
-    def fail(self, claim, reason, *, cancelled=False, timed_out=False, cause="", stage=None):
+    def interrupt_for_shutdown(self, claim):
+        self.fail(claim, "服务正在重启，已有进度已保存。", interrupted=True, cause="ServiceShutdown")
+
+    def fail(self, claim, reason, *, cancelled=False, timed_out=False, interrupted=False, cause="", stage=None):
         from trade_compass_agent.bots.delegation import reconcile
         from trade_compass_agent.bots.announcement_review import PENDING, RUNNING
         from trade_compass_agent.bots.market_assessment import KIND as MARKET_ASSESSMENT, reset_running
@@ -2811,19 +2834,34 @@ class BotService:
 
         with self.connect(write=True) as db:
             row = db.execute("SELECT r.*,j.status FROM job_runs j JOIN bot_runs r ON r.run_id=j.id WHERE j.id=? AND r.lease_token=?", (claim["run_id"], claim["token"])).fetchone()
-            if not row or row["status"] != "running":
+            if not row or row["status"] != "running" or (interrupted and not self._valid(db, claim)):
                 return
             batch = run_batch(db, claim["run_id"])
             review = row["purpose"] == "assessment"
             interrupted_assignment = claim.get("delegation") and cancelled and self._valid(db, claim)
             review_lab_trade = self._lab_trade_in_run(db, claim["run_id"])
-            retry = not review_lab_trade and (review or not cancelled or interrupted_assignment) and self._retry_state(db, row)
+            if interrupted:
+                unsafe = db.execute(
+                    "SELECT 1 FROM bot_operations WHERE run_id=? AND (state='unknown' OR tool IN (?,?))",
+                    (claim["run_id"], *_MODEL_RESUME_REVIEW_TOOLS),
+                ).fetchone() is not None
+                retry = not unsafe
+                if unsafe and not review_lab_trade:
+                    reason = "服务中断前有待核对的操作，请核对结果后再继续。"
+                status = "interrupted"
+            else:
+                unsafe = False
+                retry = not review_lab_trade and (review or not cancelled or interrupted_assignment) and self._retry_state(db, row)
+                status = "timed_out" if timed_out else "skipped" if cancelled else "failed"
             stamp = now()
-            db.execute("UPDATE job_runs SET status=?,error=?,finished_at=? WHERE id=?", ("timed_out" if timed_out else "skipped" if cancelled else "failed", reason, stamp, claim["run_id"]))
-            db.execute("UPDATE bot_runs SET checkpoint=? WHERE run_id=?", (encode({"cause": cause, "stage": stage or claim["purpose"], "failed_at": stamp}), claim["run_id"]))
+            db.execute("UPDATE job_runs SET status=?,error=?,finished_at=? WHERE id=?", (status, reason, stamp, claim["run_id"]))
+            checkpoint = json.loads(row["checkpoint"]) if interrupted else {}
+            checkpoint.setdefault("stage", stage or claim["purpose"])
+            checkpoint.update(cause=cause, failed_at=stamp)
+            db.execute("UPDATE bot_runs SET checkpoint=? WHERE run_id=?", (encode(checkpoint), claim["run_id"]))
             if claim["work"]:
                 work = claim["work"]
-                state = ("paused" if review_lab_trade else self._queue_state(db, work["id"])
+                state = ("paused" if review_lab_trade or unsafe else self._queue_state(db, work["id"])
                          if retry or (batch and cancelled) else "failed")
                 db.execute("UPDATE bot_work_items SET state=?,outcome=?,updated_at=? WHERE id=? AND revision=? AND state IN ('active','delegation_active')",
                            (state, _LAB_TRADE_REVIEW if review_lab_trade else reason, stamp, work["id"], work["revision"]))
@@ -2836,7 +2874,7 @@ class BotService:
                     reset_running(db, claim["event"]["id"], PENDING if retry else "failed")
             if claim.get("delegation"):
                 reconcile(self, db, now())
-            elif not review and batch is None and not claim.get("close_review"):
+            elif not review and batch is None and not claim.get("close_review") and not (interrupted and retry):
                 bot = self._bot(db, claim["bot"]["id"])
                 self._publish(db, bot, f"failed:{claim['run_id']}", "assistant", _LAB_TRADE_REVIEW if review_lab_trade else reason,
                               work_id=claim["work"]["id"] if claim["work"] else None)
