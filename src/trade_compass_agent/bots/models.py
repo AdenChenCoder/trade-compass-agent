@@ -505,7 +505,7 @@ class FollowUpOffer(Contract):
 
 
 class WorkReference(Contract):
-    quote: str = Field(min_length=1, max_length=160, description="逐字摘录本轮用户点名的工作主题")
+    quote: str | None = Field(default=None, min_length=1, max_length=160, description="修改工作时填写用户原话")
     revision: int = Field(ge=1)
 
 
@@ -517,6 +517,7 @@ class Action(Contract):
         "accept_follow_up",
         "continue_work",
         "revise_work",
+        "stop_work",
         "ask_user",
         "propose_order",
         "schedule_wakeup",
@@ -552,7 +553,7 @@ class Action(Contract):
     tracking: ResearchTracking | None = Field(default=None, description="明确交办的持续只读研究。仅 start_work 时提交。")
     offered_research: FollowUpOffer | None = Field(default=None, description="仅 offer_follow_up 时提交")
     related_inputs: UserMessageIds = Field(default_factory=list, description="该工作依赖的较早用户消息，填写 recent_conversation 里的 message_id")
-    work_reference: WorkReference | None = Field(default=None, description="自然语言修改工作时，填写用户使用的称呼及该工作的当前版本")
+    work_reference: WorkReference | None = Field(default=None, description="修改或停止工作时填写该工作的当前版本")
 
     @model_serializer(mode="wrap")
     def preserve_action_shape(self, serialize):
@@ -583,8 +584,12 @@ class Action(Contract):
             raise ValueError("研究建议需要独立提交")
         if self.related_inputs and self.kind not in {"start_work", "offer_follow_up"}:
             raise ValueError("前文引用用于交办或建议")
-        if self.work_reference and self.kind != "revise_work":
-            raise ValueError("工作引用仅用于修改已有工作")
+        if self.work_reference and self.kind not in {"revise_work", "stop_work"}:
+            raise ValueError("工作引用仅用于修改或停止已有工作")
+        if self.kind == "revise_work" and self.work_reference and not self.work_reference.quote:
+            raise ValueError("修改工作需要引用用户使用的称呼")
+        if self.kind == "stop_work" and (not self.work_id or self.work_reference is None or self.study or self.order):
+            raise ValueError("停止工作需要工作编号及当前版本")
         if self.kind == "ask_user" and not self.question.strip():
             raise ValueError("需要具体的问题")
         if self.requested_data_quotes and self.kind != "ask_user":

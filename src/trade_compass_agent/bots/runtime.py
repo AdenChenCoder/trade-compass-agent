@@ -506,6 +506,7 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
         "若建议一段时间的观察，给有限的交易日数 sessions；建议只读一次的研究则省略 sessions。"
         "问候、概念解释和已在跟进的同一主题无需额外建议。用户没有委托或接受建议时无需启动后台工作。"
         "修改已有工作时给出 work_id 与 work_reference，引用用户本轮用来指向该工作的确切主题，并填写该工作的当前版本。"
+        "用户要求停止某项工作时直接提交 stop_work，停止无需先取证，也不能用 revise_work、start_work 或口头回复代替。收到 cancelled 回执才算停止。"
         "根据当前工作 ID 继续或修订，避免为同一工作重复建项。当前工作为空时，纯概念问答 reply，涉及数据核实或研究委托 start_work。"
         + _TRACKING_GUIDE +
         "用户明确指定固定触发条件、例行报告时点或主动提醒时，用 create_responsibility，把目标写入 responsibility.objective，"
@@ -686,6 +687,8 @@ class BotExecutor:
                     )
                 with llm_reasoning_mode(max_tokens=8192) if claim["purpose"] == "coordinate" else nullcontext():
                     response = loop.run_turn(prompt, attachments=attachments, session_id=claim["session_id"], turn_id=claim["run_id"], is_cancelled=cancelled)
+            if context.stop_committed:
+                return
             if response.interrupted or cancelled():
                 timed_out = time.monotonic() >= deadline
                 self.service.fail(claim, "本轮处理超时，已有记录已保留。" if timed_out else "处理已停止，已有记录已保留。", cancelled=not timed_out, timed_out=timed_out)
@@ -820,6 +823,8 @@ class BotExecutor:
             except BotError as exc:
                 self.service.fail(claim, str(exc), cause=f"BotError:{exc.code}", stage="proposal")
         except (Exception, LLMExecutionCancelled) as exc:
+            if context.stop_committed:
+                return
             if isinstance(exc, ModelRateLimited) and not cancelled() and self.service.defer_model(claim, config, exc):
                 return
             logger.warning("Bot run failed bot=%s run=%s cause=%s", claim["bot"]["id"], claim["run_id"], type(exc).__name__)

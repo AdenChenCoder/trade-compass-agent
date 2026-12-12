@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -161,6 +161,42 @@ def test_multiturn_handoff_and_conflicting_task_selection(scene):
     service.finish(service.claim("coordinate"), Action(kind="revise_work", work_id=gold["work"]["id"],
                                                        work_reference={"quote": "黄金研究", "revision": 1}))
     assert not service.valid(gold)
+
+
+@pytest.mark.parametrize("command_text", ["停止", "黄金那项先别跟了"])
+def test_conversation_stop_cancels_work_and_preserves_other_research(scene, command_text):
+    service, bot, at = scene
+    send(service, bot, "跟踪黄金反转")
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="黄金研究", objective="持续核对黄金"))
+    worker = service.claim("work")
+    gold = worker["work"]["id"]
+    send(service, bot, "另外核对原油")
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="原油", objective="核对原油"))
+    other = next(w for w in service.snapshot(bot)["work"] if w["id"] != gold)
+    send(service, bot, command_text)
+    claim = service.claim("coordinate")
+    context = BotRuntimeContext(service, claim)
+    tools = ToolRegistry(MarketStack.from_config(AppConfig(
+        data_dir=service.data_dir, memory_dir=service.memory_dir, data_provider="sample",
+    )), bot_context=context, memory_actor="bot")
+    call = {"kind": "stop_work", "work_id": gold, "work_reference": {"revision": 2},
+            "text": "这项工作还在研究。"}
+    assert json.loads(tools.execute("bot_decide", call))["code"] == "stale_work_revision"
+    assert context.action is None and service.valid(worker)
+    call["work_reference"]["revision"] = 1
+    receipt = json.loads(tools.execute("bot_decide", call))
+    assert receipt == {"state": "cancelled", "work_id": gold, "message": "已停止「黄金研究」。"}
+    assert context.stop_committed and not service.valid(worker)
+
+    reopened = BotService(service.data_dir, service.memory_dir)
+    reopened.flush_outbox()
+    at[0] += timedelta(days=1)
+    reopened.maintain()
+    view = reopened.snapshot(bot)
+    assert view["messages"][-1]["content"] == receipt["message"]
+    assert {w["id"]: w["state"] for w in view["work"]} == {gold: "cancelled", other["id"]: "queued"}
+    assert reopened.claim("work")["work"]["id"] == other["id"]
+    assert reopened.claim("work") is None
 
 
 def test_foreign_or_later_message_id_cannot_become_user_authority(scene):

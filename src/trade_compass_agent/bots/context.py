@@ -52,6 +52,7 @@ class BotRuntimeContext:
     claim: dict
     action: Action | None = None
     calls: int = 0
+    stop_committed: bool = False
     receipts: list[dict] = field(default_factory=list)
     discovered_tools: set[str] = field(default_factory=set)
     dispatched_use_tools: list[str] = field(default_factory=list)
@@ -189,6 +190,8 @@ class BotRuntimeContext:
             action_schema["$defs"] = {"CloseJudgment": action_schema["$defs"]["CloseJudgment"]}
         elif self.claim["purpose"] == "coordinate":
             action_schema["properties"]["kind"]["enum"] = ["reply", "start_work", "revise_work", "ask_user", "create_responsibility", "propose_rules", "remember"]
+            if (self.claim.get("event") or {}).get("kind") == "user_message":
+                action_schema["properties"]["kind"]["enum"].append("stop_work")
             if capabilities.get("market_data") or capabilities.get("web_research"):
                 action_schema["properties"]["kind"]["enum"].append("offer_follow_up")
             from trade_compass_agent.bots.private_skills import authorized
@@ -413,6 +416,14 @@ class BotRuntimeContext:
                 raise BotError("tracking_scope", "持续研究只允许查询、分析和记录结果", 403)
             if self.claim.get("lab_trade_review") and (action.kind not in {"finish_work", "wait"} or action.study is not None):
                 raise BotError("lab_trade_review", "请只提交原实验仓的流水核对结果。", 409)
+            if action.kind == "stop_work":
+                try:
+                    receipt = self.service.finish(self.claim, action, flush=False)
+                except BotError as exc:
+                    return encode({"error": str(exc), "code": exc.code, "execution": "not_applied", "tool": name})
+                self.stop_committed = True
+                self.action = action
+                return encode(receipt)
             if action.kind in AUTHORITY_ACTIONS:
                 with self.service.connect() as db:
                     self.service.require_internal_authority(db, self.claim)
@@ -498,6 +509,8 @@ class BotRuntimeContext:
         return source
 
     def capture_external_result(self, name, raw):
+        from datetime import datetime
+
         label = PUBLIC_TEXT_TOOLS.get(name) or SCOPED_TEXT_TOOLS.get(name)
         if not label:
             return raw
@@ -508,7 +521,29 @@ class BotRuntimeContext:
         if isinstance(payload, dict) and payload.get("error"):
             # Provider errors can embed untrusted text too. Keep the original
             # in the provider boundary and expose only the absence of evidence.
-            return encode({"error": "本次没有取得可用的外部资料", "tool": name})
+            error = {"error": "本次没有取得可用的外部资料", "tool": name}
+            if name == "web_search":
+                failures = []
+                allowed_sources = {"brave", "duckduckgo", "yahoo", "google", "google_news", "deepseek", "tavily"}
+                allowed_codes = {"rate_limited", "timeout", "empty_results", "http_error", "provider_error"}
+                for item in payload.get("source_failures") or []:
+                    if not isinstance(item, dict) or item.get("provider") not in allowed_sources or item.get("code") not in allowed_codes:
+                        continue
+                    status = {key: item[key] for key in ("provider", "code")}
+                    if type(item.get("http_status")) is int:
+                        status["http_status"] = item["http_status"]
+                    if type(item.get("request_skipped")) is bool:
+                        status["request_skipped"] = item["request_skipped"]
+                    try:
+                        stamp = datetime.fromisoformat(item.get("retry_at", ""))
+                        if stamp.tzinfo is not None:
+                            status["retry_at"] = stamp.isoformat()
+                    except (ValueError, TypeError):
+                        pass
+                    failures.append(status)
+                error.update(data_status="unavailable", source_failures=failures,
+                             error="搜索未取得可用资料，请根据各来源的失败原因继续。")
+            return encode(error)
         if not isinstance(payload, dict):
             payload = {"content": payload}
         if name == "bot_read_watchlists_and_catalysts" and not payload.get("catalyst_calendar_available"):

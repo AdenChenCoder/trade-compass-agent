@@ -262,7 +262,9 @@ def test_news_search_fallback_is_free_dated_and_explicitly_scoped(monkeypatch):
     monkeypatch.setenv("WEB_SEARCH_PROVIDER", "free")
     monkeypatch.setattr(search, "_web_search_ddg", lambda **kw: json.dumps({"error": "unavailable"}))
     feed = b'<rss><channel><item><title>Market report</title><link>https://example.com/news</link><pubDate>Tue, 20 Oct 2026 16:00:00 GMT</pubDate><source>Publisher</source></item></channel></rss>'
-    monkeypatch.setattr("requests.get", lambda *a, **kw: SimpleNamespace(content=feed, raise_for_status=lambda: None))
+    monkeypatch.setattr("requests.get", lambda *a, **kw: SimpleNamespace(
+        content=feed, status_code=200, raise_for_status=lambda: None,
+    ))
     result = json.loads(search.tool_web_search(query="market", limit=1))
     assert result["provider"] == "google_news" and result["data_scope"] == "news"
     assert result["data_status"] == "fallback" and result["warnings"]
