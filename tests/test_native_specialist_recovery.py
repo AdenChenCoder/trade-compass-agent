@@ -174,7 +174,7 @@ def test_native_specialist_interrupted_tool_ends_with_error_without_replay(tmp_p
 
     assert calls == [("get_bars", {"symbol": "600519"})]
     assert [event.event for event in events] == ["tool_start", "tool_end"]
-    assert events[-1].data["status"] == "error"
+    assert events[-1].data["status"] == "unknown"
     assert events[-1].data["duration_ms"] == 750
     assert json.loads(events[-1].data["preview"])["execution_unconfirmed"]
     assert json.loads(result) == {

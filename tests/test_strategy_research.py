@@ -43,7 +43,11 @@ def test_future_bars_cannot_change_earlier_signals():
 def test_api_tool_restart_and_offline_replay_agree(client, monkeypatch):
     stack = replace(MarketStack.from_config(), provider=SampleProvider())
     registry = ToolRegistry(stack)
-    saved = json.loads(registry.execute("save_strategy_research", definition().model_dump()))
+    create = client.post("/api/research/strategies", json=definition(
+        knowledge_refs=["strategy-research", "strategy-validation-review"],
+    ).model_dump())
+    assert create.status_code == 200, create.text
+    saved = create.json()
     listed = client.get("/api/research/strategies").json()["strategies"]
     assert listed[0]["version"] == saved["version"]
     request = {"strategy_id": "box-trend", "version": saved["version"], "symbol": "600519", "limit": 60}
