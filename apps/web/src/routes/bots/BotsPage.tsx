@@ -1064,7 +1064,7 @@ function BotStation({
                           !work.cascade_stopped &&
                           !work.delegation_state &&
                           (!work.close_review || work.close_review.state === 'queued') &&
-                          ['failed', 'paused', 'waiting_source'].includes(work.state) ? (
+                          (['failed', 'paused'].includes(work.state) || (work.state === 'waiting_source' && !work.intraday_watch_status)) ? (
                             <Button
                               variant="outline"
                               size="sm"

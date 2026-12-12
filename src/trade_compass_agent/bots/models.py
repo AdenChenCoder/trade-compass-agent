@@ -173,6 +173,45 @@ class PriceTrigger(Contract):
     threshold: float = Field(gt=0, allow_inf_nan=False)
 
 
+class PullbackWatch(Contract):
+    kind: Literal["pullback"]
+    floor: float = Field(gt=0, allow_inf_nan=False)
+    ceiling: float = Field(gt=0, allow_inf_nan=False)
+    floor_basis: Literal["low", "close"] = "low"
+    confirmation_bars: int = Field(1, ge=1, le=10, description="触达之后收在区间上方的连续完整分钟数")
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.floor >= self.ceiling:
+            raise ValueError("回踩区间下沿必须小于上沿")
+        return self
+
+
+class BreakoutWatch(Contract):
+    kind: Literal["breakout"]
+    threshold: float = Field(gt=0, allow_inf_nan=False)
+    confirmation_bars: int = Field(2, ge=1, le=10, description="连续收在价位上方的完整分钟数")
+    min_volume_ratio: float | None = Field(None, gt=1, allow_inf_nan=False, description="要求放量时必填，采用此前三个交易日同分钟平均成交量")
+
+
+IntradayWatchRule = Annotated[PullbackWatch | BreakoutWatch, Field(discriminator="kind")]
+
+
+class IntradayWatch(Contract):
+    symbol: str = Field(pattern=r"^[0-9]{6}$")
+    user_quote: str = Field(min_length=3, max_length=4000, description="逐字引用本轮交办里包含证券代码和价位的原话。")
+    rules: list[IntradayWatchRule] = Field(min_length=1, max_length=2)
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def distinct_rules(self):
+        if len({rule.kind for rule in self.rules}) != len(self.rules):
+            raise ValueError("同一盯盘任务内的条件类型不得重复")
+        if self.expires_at is not None and self.expires_at.utcoffset() is None:
+            raise ValueError("盯盘截止时间需要时区")
+        return self
+
+
 class AnnouncementTrigger(Contract):
     kind: Literal["announcement"]
     symbol: str = Field(pattern=r"^[0-9]{6}$")
@@ -521,6 +560,7 @@ class Action(Contract):
         "ask_user",
         "propose_order",
         "schedule_wakeup",
+        "watch_intraday",
         "publish_finding",
         "finish_work",
         "wait",
@@ -550,6 +590,7 @@ class Action(Contract):
     memory_source_id: str | None = None
     memory_quote: str = Field(default="", max_length=4000)
     requested_data_quotes: DelegationDataQuotes = Field(default_factory=list)
+    intraday_watch: IntradayWatch | None = None
     tracking: ResearchTracking | None = Field(default=None, description="明确交办的持续只读研究。仅 start_work 时提交。")
     offered_research: FollowUpOffer | None = Field(default=None, description="仅 offer_follow_up 时提交")
     related_inputs: UserMessageIds = Field(default_factory=list, description="该工作依赖的较早用户消息，填写 recent_conversation 里的 message_id")
@@ -560,6 +601,8 @@ class Action(Contract):
         action = serialize(self)
         if not self.requested_data_quotes:
             action.pop("requested_data_quotes", None)
+        if self.intraday_watch is None:
+            action.pop("intraday_watch", None)
         if self.tracking is None:
             action.pop("tracking", None)
         if self.offered_research is None:
@@ -590,6 +633,10 @@ class Action(Contract):
             raise ValueError("修改工作需要引用用户使用的称呼")
         if self.kind == "stop_work" and (not self.work_id or self.work_reference is None or self.study or self.order):
             raise ValueError("停止工作需要工作编号及当前版本")
+        if (self.kind == "watch_intraday") != (self.intraday_watch is not None):
+            raise ValueError("只有盘中盯盘动作可以提交观察条件")
+        if self.kind == "watch_intraday" and (self.work_id or self.study or self.order):
+            raise ValueError("盘中盯盘只允许登记只读观察")
         if self.kind == "ask_user" and not self.question.strip():
             raise ValueError("需要具体的问题")
         if self.requested_data_quotes and self.kind != "ask_user":

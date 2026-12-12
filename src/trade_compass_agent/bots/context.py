@@ -68,6 +68,16 @@ class BotRuntimeContext:
         return self.claim.get("research_kind") in {"workflow", "task", "delegation"} or bool(self.claim.get("workflow_link"))
 
     @property
+    def watch_instruction(self):
+        if (self.claim.get("close_review") or self.claim.get("event_batch") or self.is_task_research
+                or not self.claim["bot"]["spec"]["capabilities"].get("market_data")):
+            return None
+        from trade_compass_agent.bots.intraday_watch import direct_instruction
+
+        with self.service.connect() as db:
+            return direct_instruction(db, self.claim)
+
+    @property
     def private_memory_root(self) -> Path:
         return self.service.memory_dir / "bots" / self.claim["bot"]["id"]
 
@@ -244,6 +254,12 @@ class BotRuntimeContext:
             action_schema = DelegationResearchAction.model_json_schema()
         elif self.is_task_research:
             action_schema = WorkflowResearchAction.model_json_schema()
+        if self.watch_instruction and not self.is_task_research:
+            action_schema["properties"]["kind"]["enum"].append("watch_intraday")
+        else:
+            action_schema["properties"].pop("intraday_watch", None)
+            for name in ("IntradayWatch", "PullbackWatch", "BreakoutWatch"):
+                action_schema.get("$defs", {}).pop(name, None)
         order_action = " / propose_order" if can_propose_order else ""
         description = (
             "提交当前研究的正文、具体问题或下一步。finish_work 提交研究正文并交由服务核验；ask_user 提问；continue_work 继续；wait 等待资料。"
@@ -450,6 +466,14 @@ class BotRuntimeContext:
                     action = action.model_copy(update={"kind": "finish_work"})
                 elif action.kind in {"start_work", "create_responsibility", "propose_rules", "propose_skill", "revise_work", "remember"}:
                     raise BotError("invalid_action", "后台工作需要明确完成、出卡、等待或下一步")
+            if action.kind == "watch_intraday":
+                if not self.watch_instruction:
+                    raise BotError("watch_scope", "当前执行范围无法登记盘中提醒。", 403)
+                from trade_compass_agent.bots.intraday_watch import validate_registration
+
+                with self.service.connect() as db:
+                    self.service.require_internal_authority(db, self.claim)
+                    validate_registration(self.service, db, self.claim, action.intraday_watch)
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)
@@ -457,6 +481,7 @@ class BotRuntimeContext:
                 action.text = {
                     "start_work": f"已接手「{action.title}」，核实后向你汇报或递交卡片。",
                     "ask_user": action.question,
+                    "watch_intraday": "正在登记盘中盯盘。",
                     "remember": f"已记住：{action.memory_quote}",
                     "create_responsibility": "请确认这项长期职责的范围和跟进时间。",
                     "propose_rules": "请确认人类规则的修改。",

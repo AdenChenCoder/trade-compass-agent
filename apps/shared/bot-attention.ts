@@ -56,7 +56,19 @@ export function closeWorkLabel(review?: CloseReviewWork) {
   return undefined;
 }
 
-export function workOutcomeLabel(work: { state: string; evidence_state?: string; close_review?: CloseReviewWork; next_review_at?: string }) {
+const intradayWatchLabels = {
+  awaiting_data: '等待行情',
+  quote_gap: '行情待恢复',
+  volume_gap: '量能待核验',
+  watching: '盘中盯盘',
+};
+export type IntradayWatchStatus = keyof typeof intradayWatchLabels;
+
+export function workOutcomeLabel(work: { state: string; evidence_state?: string; close_review?: CloseReviewWork; next_review_at?: string; intraday_watch_status?: IntradayWatchStatus }) {
+  if (work.state === 'waiting_source' && work.intraday_watch_status) {
+    return intradayWatchLabels[work.intraday_watch_status];
+  }
+
   if (work.state === 'waiting_source' && work.next_review_at) return '等待下次复查';
   return closeWorkLabel(work.close_review)
     ?? (work.state === 'completed' && work.evidence_state === 'partial' ? '部分待核实' : undefined);
