@@ -511,8 +511,10 @@ def test_multi_agent_engine_runs_debate_team_strategy(
         )
     )
 
-    assert json.loads(result.output)["status"] == "needs_review"
-    assert json.loads(result.output)["verification"]["status"] == "incomplete"
+    report = json.loads(result.output)
+    assert report["status"] == "needs_review"
+    assert report["verification"]["status"] == "incomplete"
+    assert report["decisions"][0]["rating"] is None
     assert result.metadata["symbols"] == ["600519"]
     assert result.metadata["plan_asset"] == "debate_v2"
     event_names = [event.event for event in events]
