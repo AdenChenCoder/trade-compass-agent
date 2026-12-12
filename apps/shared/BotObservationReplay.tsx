@@ -45,6 +45,8 @@ type AnnouncementReview = {
 
 type Observation = {
   event_id: string;
+  responsibility_id?: string;
+  observed_at?: string;
   outcome: keyof typeof outcomes;
   price_analysis?: PriceAssessment;
   work_routes?: {
@@ -128,7 +130,8 @@ export function isBotObservationTrigger(kind: string) {
   return ['announcement', 'holding_announcements', 'holding_suspension', 'price_condition', 'signal_review', 'account_drawdown', 'holding_stop'].includes(kind);
 }
 
-function ObservationTime({ value }: { value: string }) {
+function ObservationTime({ value }: { value?: string }) {
+  if (!value || Number.isNaN(Date.parse(value))) return <span className="bot-observation-time">时间未记录</span>;
   return <time className="bot-observation-time" dateTime={value}>{shanghaiTime(value)}（上海）</time>;
 }
 
@@ -150,7 +153,7 @@ const gapReasons: Record<string, string> = {
   announcement_unavailable: '公告来源暂时无法访问',
   announcement_unverified: '公告回应无法核实',
   announcement_continuity: '公告列表与上次记录无法衔接',
-  announcement_coverage_unconfirmed: '来源返回空列表，证券覆盖无法确认',
+  announcement_coverage_unconfirmed: '公告来源这次没有返回列表，无法确认有无新增',
   announcement_window_exceeded: '公告超出本次检查可覆盖的范围',
   announcement_sample: '当前使用示例数据，无法观察真实公告',
   missed_announcement_check: '计划公告检查未执行',
@@ -233,8 +236,8 @@ export function BotObservationReplay({
   openApproval,
   eventId,
   duty,
-  showAll,
-  whySelection,
+  openDuty,
+  canOpenDuty,
   jobRunLink,
 }: {
   request: BotRequest;
@@ -243,8 +246,8 @@ export function BotObservationReplay({
   openApproval: (id: string) => void;
   eventId?: string | null;
   duty?: { id: string; title: string };
-  showAll?: () => void;
-  whySelection?: WhySelection;
+  openDuty: (id: string) => void;
+  canOpenDuty: (id: string) => boolean;
   jobRunLink?: JobRunLink;
 }) {
   const [replay, setReplay] = useState<Replay | null>(null);
@@ -256,8 +259,13 @@ export function BotObservationReplay({
   const [changeError, setChangeError] = useState('');
   const command = useRef<{ key: string; id: string } | null>(null);
   const traceAnchor = useRef<HTMLDivElement>(null);
-  const [traceSelection, setTraceSelection] = useState<WhySelection | undefined>(whySelection);
-  useEffect(() => setTraceSelection(whySelection), [whySelection]);
+  const [traceSelection, setTraceSelection] = useState<WhySelection>();
+  const linkedDutyId = eventId ? replay?.records[0]?.responsibility_id : undefined;
+  const scopedRule = duty ? replay?.rules?.find(item => item.id === duty.id) : undefined;
+  const remindersEnabled = scopedRule && (
+    ('alerts_enabled' in scopedRule && scopedRule.alerts_enabled) ||
+    ('alerts' in scopedRule && scopedRule.alerts?.enabled)
+  );
   const selectedTitle = detailTitles[replay?.records[0]?.evidence.condition.kind ?? ''] ?? '观察记录';
 
   useEffect(() => {
@@ -267,7 +275,7 @@ export function BotObservationReplay({
     if (eventId) setReplay(null);
     const params = new URLSearchParams();
     if (eventId) params.set('event', eventId);
-    if (duty) params.set('responsibility', duty.id);
+    else if (duty) params.set('responsibility', duty.id);
     if (before !== null) params.set('before', String(before));
     request<Replay>(params.size ? `/why?${params}` : '/why')
       .then(value => {
@@ -326,22 +334,20 @@ export function BotObservationReplay({
       <div className="bot-replay-toolbar">
         <div>
           <h3>{duty?.title ?? (eventId ? selectedTitle : '观察记录')}</h3>
-          {!eventId ? <p className="bot-replay-meta">最近 {replay?.window_days ?? 7} 天 · 上海时间</p> : null}
+          {!eventId && replay ? (
+            <p className="bot-replay-meta">
+              最近 {replay.window_days} 天 · 上海时间
+              {scopedRule ? ` · ${!scopedRule.monitoring ? '观察已暂停' : remindersEnabled ? '提醒已开启' : '仅观察'}` : ''}
+            </p>
+          ) : null}
         </div>
         <div className="bot-replay-toolbar-actions">
           <button type="button" className={buttonClass} disabled={pending} onClick={refresh}>
             {pending ? '更新中…' : '刷新记录'}
           </button>
-          {(eventId || duty) && showAll ? (
-            <button
-              type="button"
-              className={buttonClass}
-              onClick={() => {
-                refresh();
-                showAll();
-              }}
-            >
-              查看全部观察
+          {linkedDutyId && canOpenDuty(linkedDutyId) ? (
+            <button type="button" className={buttonClass} onClick={() => openDuty(linkedDutyId)}>
+              查看本职责记录
             </button>
           ) : null}
         </div>
@@ -387,7 +393,7 @@ export function BotObservationReplay({
         if (evidence.condition.kind === 'signal_review') {
           return (
             <article className="bot-replay-record" key={record.event_id} data-outcome={record.outcome}>
-              <ObservationTime value={evidence.actual_wake_at} />
+              <ObservationTime value={evidence.actual_wake_at || record.observed_at} />
               <div className="bot-replay-head">
                 <h4>
                   {evidence.symbol && evidence.horizon
@@ -422,13 +428,12 @@ export function BotObservationReplay({
         }
         return (
           <article className="bot-replay-record" key={record.event_id} data-outcome={record.outcome}>
-            <ObservationTime value={evidence.actual_wake_at} />
-            <div className="bot-replay-head">
-              <h4>
-                {evidence.symbol ? `${evidence.symbol} · ` : ''}
-                {triggerLabel(evidence.condition)}
-              </h4>
-            </div>
+            <ObservationTime value={evidence.actual_wake_at || record.observed_at} />
+            {!duty || evidence.symbol ? (
+              <div className="bot-replay-head">
+                <h4>{duty && evidence.symbol ? evidence.symbol : triggerLabel(evidence.condition)}</h4>
+              </div>
+            ) : null}
             {!duty ? <p className="bot-replay-objective">{evidence.objective}</p> : null}
             <p className="bot-replay-headline">
               <strong>{headline}</strong>
@@ -717,7 +722,7 @@ export function BotObservationReplay({
         </details>
       ) : null}
 
-      {(!duty || traceSelection) ? (
+      {traceSelection ? (
         <div ref={traceAnchor}>
           <BotWhyPanel
             key={traceSelection?.value ?? ''}

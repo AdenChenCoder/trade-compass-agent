@@ -5,7 +5,7 @@ import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { ConfirmButton } from "@/components/ui/ConfirmButton";
 import { ComposerTextarea, composerShortcut } from "@/components/ui/ComposerTextarea";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
@@ -62,7 +62,7 @@ import { useBotQuestionDraft } from '../../../../shared/use-bot-question-draft';
 import { BotArtifactReference } from '../../../../shared/BotArtifactReference';
 import { BotFollowupReplay } from '../../../../shared/BotFollowupReplay';
 import { BotObservationReplay, isBotObservationTrigger } from '../../../../shared/BotObservationReplay';
-import type { WhySelection } from '../../../../shared/BotWhyPanel';
+import { BotWhyPanel, type WhySelection } from '../../../../shared/BotWhyPanel';
 import { BotModelCooldown } from '../../../../shared/BotModelCooldown';
 import { BotDecisions } from '../../../../shared/BotDecisions';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments, type BotAttachment } from '../../../../shared/bot-attachments';
@@ -339,6 +339,54 @@ function jobRunLink(jobId: string, runId: string) {
   );
 }
 
+const MIN_BOT_PANEL_SIZE = 36;
+const MAX_BOT_PANEL_SIZE = 58;
+
+function BotPanelDivider({ size, onResize }: { size: number; onResize: (size: number) => void }) {
+  const drag = useRef<{ pointer: number; x: number; size: number; width: number } | null>(null);
+  function resize(value: number) {
+    onResize(Math.max(MIN_BOT_PANEL_SIZE, Math.min(MAX_BOT_PANEL_SIZE, Math.round(value))));
+  }
+
+  return (
+    <div
+      className="bot-panel-divider"
+      role="separator"
+      tabIndex={0}
+      aria-label="调整工作与设置面板宽度"
+      aria-orientation="vertical"
+      aria-controls="bot-work-panel"
+      aria-valuemin={MIN_BOT_PANEL_SIZE}
+      aria-valuemax={MAX_BOT_PANEL_SIZE}
+      aria-valuenow={size}
+      aria-valuetext={`工作与设置占 ${size}%`}
+      onPointerDown={event => {
+        if (event.button !== 0 || !event.isPrimary) return;
+        const width = event.currentTarget.parentElement?.getBoundingClientRect().width;
+        if (!width) return;
+        drag.current = { pointer: event.pointerId, x: event.clientX, size, width };
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={event => {
+        const start = drag.current;
+        if (start?.pointer === event.pointerId) resize(start.size + (start.x - event.clientX) * 100 / start.width);
+      }}
+      onLostPointerCapture={() => { drag.current = null; }}
+      onKeyDown={event => {
+        const values: Record<string, number> = {
+          ArrowLeft: size + 2,
+          ArrowRight: size - 2,
+          Home: MIN_BOT_PANEL_SIZE,
+          End: MAX_BOT_PANEL_SIZE,
+        };
+        if (!Object.prototype.hasOwnProperty.call(values, event.key)) return;
+        event.preventDefault();
+        resize(values[event.key]);
+      }}
+    />
+  );
+}
+
 function BotStation({
   id,
   runtime,
@@ -370,7 +418,14 @@ function BotStation({
   const [drawer, setDrawer] = useState(params.has('work') || params.has('observation'));
   const [hudFolded, setHudFolded] = useState(false);
   const [tab, setTab] = useState(params.has('observation') ? 'observations' : 'work');
+  const returnControl = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!drawer || tab !== 'work' || !returnControl.current) return;
+    document.getElementById(returnControl.current)?.focus();
+    returnControl.current = undefined;
+  }, [drawer, tab]);
   const [labId, setLabId] = useState<string | null>(null);
+  const [labWork, setLabWork] = useState<{ id: string; title: string }>();
   const labQuery = useQuery({
     queryKey: ['bots', id, 'lab', labId],
     queryFn: ({ signal }) => botApi<Lab>(`/${id}/labs/${labId}`, 'GET', undefined, signal),
@@ -388,6 +443,8 @@ function BotStation({
 
   const [editing, setEditing] = useState(false);
   const [viewing, setViewing] = useState<{ kind: 'artifacts' | 'sources'; id: string } | null>(null);
+  const [resizedPanel, setResizedPanel] = useState<number>();
+  const panelSize = resizedPanel ?? (viewing ? 48 : 42);
   const [steer, setSteer] = useState<{ id: string; revision?: number } | null>(null);
   const [atBottom, setAtBottom] = useState(true);
   const [sendingMessage, setSendingMessage] = useState(false);
@@ -460,12 +517,13 @@ function BotStation({
   }
 
   const view = query.data;
+  const historyWork = whySelection?.kind === 'work' ? view.work.find(work => work.id === whySelection.value) : undefined;
   const bot = view.bot;
   const sources = view.sources.filter(source => source.collection !== 'conversation');
   const pending = view.attentions.filter(card => card.state === 'open' && !card.deadline_reached && !isConversationAttention(card.kind));
   const entries = timeline(view.messages, view.attentions);
-  function openObservationDuty(duty?: { id: string; spec: { objective: string } }) {
-    setObservationDuty(duty ? { id: duty.id, title: duty.spec.objective } : undefined);
+  function openObservationDuty(duty: { id: string; spec: { objective: string } }) {
+    setObservationDuty({ id: duty.id, title: duty.spec.objective });
     setWhySelection(undefined);
     setObservation(null);
     setTab('observations');
@@ -483,6 +541,20 @@ function BotStation({
   const inProgress = view.work.filter(work => ['queued', 'active', 'waiting_specialist'].includes(work.state)).length;
   const activeResponsibilities = view.responsibilities.filter(item => item.state === 'active').length;
   const activeLabs = view.labs.filter(item => item.state !== 'archived');
+  const unavailableLabs = view.unavailable_labs ?? [];
+  const hasOwningWork = (workId?: string | null) => !!workId && view.work.some(work => work.id === workId);
+  const matchesLabWork = (workId?: string | null) => labWork ? workId === labWork.id : !hasOwningWork(workId);
+  const relatedLabs = view.labs.filter(item => matchesLabWork(item.work_id));
+  const relatedUnavailableLabs = unavailableLabs.filter(item => matchesLabWork(item.work_id));
+  const hasUnlinkedLabs = [...view.labs, ...unavailableLabs].some(item => !hasOwningWork(item.work_id));
+
+  function openWorkLabs(work?: { id: string; title: string }) {
+    setLabWork(work);
+    const available = view.labs.filter(item => work ? item.work_id === work.id : !hasOwningWork(item.work_id));
+    setLabId(available.length === 1 ? available[0].lab_id : null);
+    setTab('labs');
+  }
+
   const enabledDecisions = view.decisions.filter(item => item.enabled !== false).length;
   const headerSeats = roster.filter(seat => seat.lifecycle !== 'archived' || seat.id === id);
   const allSeatsInHeader = headerSeats.length > 1 && headerSeats.length <= 4 && headerSeats.length === roster.length;
@@ -553,7 +625,11 @@ function BotStation({
         </div>
       </header>
 
-      <div className="bot-workspace-split" data-split-open={drawer || undefined}>
+      <div
+        className="bot-workspace-split"
+        data-split-open={drawer || undefined}
+        style={drawer ? { '--bot-panel-size': `${panelSize}%` } as CSSProperties : undefined}
+      >
         <div className="bot-main-column" data-hud-open={!drawer && !hudFolded ? 'true' : undefined}>
           {!drawer ? (
             <aside className="bot-hud-floating" aria-label="运行概览">
@@ -625,7 +701,7 @@ function BotStation({
                         <ChevronRight size={12} className="bot-hud-arrow" aria-hidden="true" />
                       </span>
                     </button>
-                    <button type="button" className="bot-hud-cell" onClick={() => openSplitPane('labs')}>
+                    <button type="button" className="bot-hud-cell" onClick={() => openSplitPane('work')}>
                       <span className="bot-hud-label">
                         <FlaskConical size={12.5} aria-hidden="true" />
                         <span>实验模拟仓</span>
@@ -910,32 +986,17 @@ function BotStation({
             </motion.div>
           ) : null}
         </AnimatePresence>
+      </div>
+      </div>
 
-        <Composer
-          id={id}
-          inputRef={composer}
-          archived={bot.lifecycle === 'archived'}
-          work={steer}
-          workItems={view.work}
-          seedRef={seedDraft}
-          questionRef={chooseQuestion}
-          suggestedQuestion={latestQuestion(entries, view.attentions)}
-          attentions={view.attentions}
-          onSelectWork={setSteer}
-          onSentWork={finishSteering}
-          onSendingChange={setSendingMessage}
-          receipt={view.message_receipt}
-          onReceiptRequest={setReceiptRequest}
-        />
-      </div>
-      </div>
+      {drawer ? <BotPanelDivider size={panelSize} onResize={setResizedPanel} /> : null}
 
       {drawer ? (
         <aside
+          id="bot-work-panel"
           role="dialog"
           aria-modal="false"
           className="bot-split-pane bot-drawer"
-          data-reading={viewing ? 'true' : undefined}
           aria-label="Bot 工作与设置"
         >
           <div className="bot-drawer-surface">
@@ -959,7 +1020,8 @@ function BotStation({
             </div>
 
             {viewing ? (
-              <ArtifactView botId={id} item={viewing} onBack={() => setViewing(null)} />
+              <ArtifactView botId={id} item={viewing} onBack={() => setViewing(null)}
+                backLabel={tab === 'observations' && whySelection?.kind === 'work' ? '返回工作记录' : undefined} />
             ) : (
             <Tabs defaultValue="work" value={tab === 'decisions' || tab === 'memory' ? 'seats' : tab === 'labs' || tab === 'observations' ? 'work' : tab} onValueChange={setTab} className="bot-drawer-tabs">
               <div className="bot-drawer-tablist-wrap">
@@ -983,10 +1045,6 @@ function BotStation({
                   <Button className="bot-panel-back" size="sm" variant="ghost" onClick={() => setTab('work')}>返回工作</Button>
                 ) : null}
                 {tab === 'work' ? (<>
-                <div className="bot-actions">
-                  <Button variant="outline" size="sm" onClick={() => openObservationDuty()}>观察记录</Button>
-                  <Button variant="outline" size="sm" onClick={() => setTab('labs')}>实验仓</Button>
-                </div>
                 <div className="bot-section-title">
                   <div>
                     <h2>正在负责</h2>
@@ -1011,7 +1069,8 @@ function BotStation({
                   <div className="bot-card-stack">
                     {view.work.map(work => {
                       const artifact = view.artifacts.find(item => item.work_id === work.id);
-                      const lab = view.labs.find(item => item.work_id === work.id);
+                      const labs = [...view.labs, ...unavailableLabs].filter(item => item.work_id === work.id);
+                      const duty = view.responsibilities.find(item => item.id === work.responsibility_id && isBotObservationTrigger(item.spec.trigger.kind));
                       return (
                       <article className="bot-work-card" key={work.id} data-state={work.state}>
                         <div className="bot-row-spread">
@@ -1028,20 +1087,25 @@ function BotStation({
                           {artifact ? (
                             <Button size="sm" variant="outline" onClick={() => openReader({ kind: 'artifacts', id: artifact.id })}>查看成果</Button>
                           ) : null}
-                          {lab ? (
-                            <Button size="sm" variant="outline" onClick={() => { setLabId(lab.lab_id); setTab('labs'); }}>查看实验仓</Button>
+                          {labs.length ? (
+                            <Button size="sm" variant="outline" id={`bot-work-labs-${work.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openWorkLabs(work); }}>查看实验仓{labs.length > 1 ? `（${labs.length}）` : ''}</Button>
+                          ) : null}
+                          {duty ? (
+                            <Button size="sm" variant="outline" id={`bot-work-observation-${work.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openObservationDuty(duty); }}>查看观察记录</Button>
                           ) : null}
                           <Button
                             variant="outline"
                             size="sm"
-                            onClick={() => {
+                            id={`bot-work-history-${work.id}`}
+                            onClick={event => {
+                              returnControl.current = event.currentTarget.id;
                               setObservation(null);
                               setObservationDuty(undefined);
                               setWhySelection({ kind: 'work', value: work.id });
                               setTab('observations');
                             }}
                           >
-                            查看工作去向
+                            查看工作记录
                           </Button>
                           {!['completed', 'cancelled'].includes(work.state) && (!work.delegation_state || work.delegation_state === 'pending') ? (
                             <>
@@ -1099,7 +1163,7 @@ function BotStation({
                               <p className="bot-notice bot-inline-notice">实验仓持仓暂时无法读取，事件已保留待核对。</p>
                             ) : null}
                             {isBotObservationTrigger(kind) ? (
-                              <Button size="sm" variant="outline" onClick={() => openObservationDuty(r)}>查看观察记录</Button>
+                              <Button size="sm" variant="outline" id={`bot-duty-observation-${r.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openObservationDuty(r); }}>查看观察记录</Button>
                             ) : null}
                             {r.state === 'active' ? (
                               <div className="bot-actions">
@@ -1134,8 +1198,17 @@ function BotStation({
                     </div>
                   </div>
                 ) : null}
+                {hasUnlinkedLabs ? (
+                  <Button variant="outline" size="sm" onClick={() => openWorkLabs()}>查看未关联工作的历史实验仓</Button>
+                ) : null}
                 </>) : null}
-                {tab === 'observations' ? (<>
+                {tab === 'observations' && whySelection ? (
+                  <BotWhyPanel key={whySelection.value} request={request} buttonClass="bot-text-link"
+                    initial={whySelection} work={historyWork ? { ...historyWork, stateLabel: workOutcomeLabel(historyWork) ?? stateName(historyWork.state) } : undefined}
+                    openApproval={openApproval} openArtifact={id => setViewing({ kind: 'artifacts', id })} jobRunLink={jobRunLink}
+                    />
+                ) : null}
+                {tab === 'observations' && !whySelection && (observation || observationDuty) ? (
                 <BotObservationReplay
                   key={observation ?? observationDuty?.id ?? 'all'}
                   request={request}
@@ -1144,42 +1217,31 @@ function BotStation({
                   openApproval={openApproval}
                   eventId={observation}
                   duty={observationDuty}
-                  whySelection={whySelection}
-                  showAll={() => openObservationDuty()}
+                  openDuty={id => {
+                    const duty = view.responsibilities.find(item => item.id === id);
+                    if (duty) openObservationDuty(duty);
+                  }}
+                  canOpenDuty={id => view.responsibilities.some(item => item.id === id)}
                   jobRunLink={jobRunLink}
                 />
-                </>) : null}
+                ) : null}
                 {tab === 'labs' ? (<>
                 <div className="bot-section-title">
                   <div>
-                    <h2>实验模拟仓</h2>
+                    <h2>{labWork ? `${labWork.title} · 实验仓` : '历史实验仓'}</h2>
                     <p className="bot-section-subtitle">与主账户完全隔离的策略验证沙盒。</p>
                   </div>
                 </div>
-                {view.unavailable_labs?.map(lab => (
+                {relatedUnavailableLabs.map(lab => (
                   <p className="bot-notice bot-inline-notice" key={lab.id}>
                     「{lab.name}」暂时无法读取。
                   </p>
                 ))}
-                {!view.labs.length && !view.unavailable_labs?.length ? (
-                  <div className="bot-panel-empty">
-                    <FlaskConical size={20} aria-hidden="true" />
-                    <p className="bot-muted">还没有实验模拟仓。需要隔离验证策略假设时，Bot 会在此建立独立沙盒。</p>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        setDrawer(false);
-                        seedDraft.current('我想在一个独立实验模拟仓里验证一条交易假设，先帮我梳理验证口径。');
-                        requestAnimationFrame(() => composer.current?.focus());
-                      }}
-                    >
-                      去交办策略验证
-                    </Button>
-                  </div>
+                {!relatedLabs.length && !relatedUnavailableLabs.length ? (
+                  <p className="bot-muted">这里暂无可查看的实验仓。</p>
                 ) : (
                   <div className="bot-card-stack">
-                    {view.labs.map(lab => {
+                    {relatedLabs.map(lab => {
                       const expanded = labId === lab.lab_id;
                       return (
                         <article className="bot-work-card" key={lab.lab_id}>
@@ -1398,6 +1460,23 @@ function BotStation({
           </div>
         </aside>
       ) : null}
+
+        <Composer
+          id={id}
+          inputRef={composer}
+          archived={bot.lifecycle === 'archived'}
+          work={steer}
+          workItems={view.work}
+          seedRef={seedDraft}
+          questionRef={chooseQuestion}
+          suggestedQuestion={latestQuestion(entries, view.attentions)}
+          attentions={view.attentions}
+          onSelectWork={setSteer}
+          onSentWork={finishSteering}
+          onSendingChange={setSendingMessage}
+          receipt={view.message_receipt}
+          onReceiptRequest={setReceiptRequest}
+        />
       </div>
 
       {editing ? (
@@ -2136,10 +2215,12 @@ function ArtifactView({
   botId,
   item,
   onBack,
+  backLabel,
 }: {
   botId: string;
   item: { kind: 'artifacts' | 'sources'; id: string };
   onBack: () => void;
+  backLabel?: string;
 }) {
   const query = useQuery({
     queryKey: ['bots', botId, item.kind, item.id],
@@ -2156,7 +2237,7 @@ function ArtifactView({
       <div className="bot-reader-nav">
         <button type="button" className="bot-reader-back" onClick={onBack}>
           <ArrowLeft size={14} />
-          <span>{item.kind === 'artifacts' ? '返回成果列表' : '返回资料列表'}</span>
+          <span>{backLabel ?? (item.kind === 'artifacts' ? '返回成果列表' : '返回资料列表')}</span>
         </button>
       </div>
       <div className="bot-reader-header">

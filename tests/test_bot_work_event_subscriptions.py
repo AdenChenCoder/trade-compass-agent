@@ -219,6 +219,7 @@ def test_lab_scope_uses_actual_holdings_and_leaves_waiting_approval_alone(scene)
     service.maintain(config=config)
     snapshot = service.snapshot(bot_id)
     assert snapshot["unavailable_labs"][0]["id"] == lab["lab_id"]
+    assert snapshot["unavailable_labs"][0]["work_id"] == work_id
     assert next(row for row in snapshot["responsibilities"] if row["id"] == subscription)["subscription_problem"] == "lab_ledger_unavailable"
     assert all("work_routes" not in row for row in service.why(bot_id)["records"])
     ledger.write_text(valid_ledger)

@@ -100,6 +100,7 @@ type Event = ObservationTiming & {
   paper_trade?: PaperTradeTrace;
   job_run?: JobRunTrace;
   attention_id?: string;
+  artifact_id?: string;
   work_id?: string;
 };
 type Trace = {
@@ -173,6 +174,7 @@ const eventNames: Record<string, string> = {
   workflow_assignment: '任务交办',
   work_plan: '工作已安排',
   work_updated: '工作结果已记录',
+  delegation_result: '专员已回传处理结果',
   work_instruction: '已关联用户补充',
   work_wakeup: '预约自动跟进',
   work_wakeup_released: '自动跟进已唤醒',
@@ -334,12 +336,16 @@ export function BotWhyPanel({
   openApproval,
   buttonClass,
   jobRunLink,
+  work,
+  openArtifact,
 }: {
   request: BotRequest;
   initial?: WhySelection;
   openApproval: (id: string) => void;
   buttonClass: string;
   jobRunLink?: JobRunLink;
+  work?: { title: string; outcome?: string; stateLabel: string };
+  openArtifact?: (id: string) => void;
 }) {
   const [kind, setKind] = useState<WhySelection['kind']>(initial?.kind ?? 'date');
   const [date, setDate] = useState(initial?.kind === 'date' ? initial.value : today);
@@ -386,6 +392,26 @@ export function BotWhyPanel({
     setKind(selection.kind);
     if (selection.kind !== 'date') setId(selection.value);
     setQuery(selection);
+  }
+
+  if (initial?.kind === 'work') {
+    const trace = result && 'trace' in result ? result.trace : null;
+    return (
+      <section className="bot-work-history" aria-label="工作记录">
+        <div className="bot-work-history-heading">
+          <h3>{trace?.target.title ?? work?.title ?? '工作记录'}</h3>
+          {work ? <span className="bot-replay-meta">{work.stateLabel}</span> : null}
+        </div>
+        {error ? (
+          <>
+            <p role="alert" className="bot-inline-alert">暂时无法读取这项工作的记录。</p>
+            <button type="button" className={buttonClass} onClick={() => setQuery({ ...initial })}>重试</button>
+          </>
+        ) : !trace ? <p role="status" className="bot-replay-status">正在读取工作记录…</p> : (
+          <WorkTimeline trace={trace} outcome={work?.outcome} openArtifact={openArtifact} openApproval={openApproval} buttonClass={buttonClass} />
+        )}
+      </section>
+    );
   }
 
   return (
@@ -487,6 +513,95 @@ export function BotWhyPanel({
         ) : null}
       </div>
     </details>
+  );
+}
+
+function WorkTimeline({
+  trace,
+  outcome,
+  openArtifact,
+  openApproval,
+  buttonClass,
+}: {
+  trace: Trace;
+  outcome?: string;
+  openArtifact?: (id: string) => void;
+  openApproval: (id: string) => void;
+  buttonClass: string;
+}) {
+  const steps = trace.events.map(event => ({
+    id: event.id,
+    at: event.created_at,
+    title: event.kind === 'user_message' ? '你的委托或补充' : titleFor(event),
+    summary: event.kind === 'delegation_result' ? outcome : event.summary,
+    truncated: event.summary_truncated,
+    artifactId: event.artifact_id,
+    artifactLabel: event.kind === 'delegation_result' ? '查看研究报告' : '查看成果',
+  }));
+  for (const run of trace.runs) {
+    if (run.started_at) {
+      steps.push({
+        id: run.run_id,
+        at: run.started_at,
+        title: run.purpose === 'coordinate' ? 'Bot 开始处理委托' : 'Bot 开始执行工作',
+        summary: undefined,
+        truncated: undefined,
+        artifactId: undefined,
+        artifactLabel: '',
+      });
+    }
+    const status = executionLabels[run.status];
+    if (run.finished_at && status && !['completed', 'ok'].includes(run.status)) {
+      steps.push({
+        id: `${run.run_id}-finished`,
+        at: run.finished_at,
+        title: status,
+        summary: undefined,
+        truncated: undefined,
+        artifactId: undefined,
+        artifactLabel: '',
+      });
+    }
+  }
+  steps.sort((first, second) => Date.parse(first.at) - Date.parse(second.at));
+
+  const linkedArtifacts = new Set(steps.map(step => step.artifactId));
+  const otherArtifacts = openArtifact ? trace.artifacts.filter(artifact => !linkedArtifacts.has(artifact.id)) : [];
+  const pendingApprovals = trace.attentions.filter(card => card.state === 'open');
+  return (
+    <>
+      {outcome && !trace.events.some(event => event.kind === 'delegation_result') ? <p>{outcome}</p> : null}
+      {steps.length ? (
+        <ol className="bot-observation-timeline bot-work-timeline" role="list" aria-label="工作时间线">
+          {steps.map(({ artifactId, artifactLabel, ...step }) => (
+            <li className="bot-replay-record" key={step.id}>
+              <time className="bot-observation-time" dateTime={step.at}>{shanghaiTime(step.at)}</time>
+              <strong>{step.title}</strong>
+              {step.summary ? <p>{step.summary}{step.truncated ? '…' : ''}</p> : null}
+              {artifactId && openArtifact ? (
+                <button type="button" className={buttonClass} onClick={() => openArtifact(artifactId)}>
+                  {artifactLabel}
+                </button>
+              ) : null}
+            </li>
+          ))}
+        </ol>
+      ) : <p className="bot-replay-status">暂无可展示的时间线记录。</p>}
+      {otherArtifacts.length || pendingApprovals.length ? (
+        <ul className="bot-work-timeline-actions" aria-label="成果与待确认事项">
+          {otherArtifacts.map(artifact => (
+            <li key={artifact.id}>
+              <button type="button" className={buttonClass} onClick={() => openArtifact?.(artifact.id)}>{artifact.title}</button>
+            </li>
+          ))}
+          {pendingApprovals.map(card => (
+            <li key={card.id}>
+              <button type="button" className={buttonClass} onClick={() => openApproval(card.id)}>{card.title}</button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
   );
 }
 

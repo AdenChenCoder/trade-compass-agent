@@ -1,5 +1,5 @@
 import { executionLabels } from '../../shared/execution-labels';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, browserBotAttachments, RequestError } from './native';
 import { Markdown, type ReportRun } from './Markdown';
 import { Icon } from './Icon';
@@ -11,7 +11,7 @@ import { useBotQuestionDraft } from '../../shared/use-bot-question-draft';
 import { BotArtifactReference } from '../../shared/BotArtifactReference';
 import { BotFollowupReplay } from '../../shared/BotFollowupReplay';
 import { BotObservationReplay, isBotObservationTrigger } from '../../shared/BotObservationReplay';
-import type { WhySelection } from '../../shared/BotWhyPanel';
+import { BotWhyPanel, type WhySelection } from '../../shared/BotWhyPanel';
 import { BotModelCooldown } from '../../shared/BotModelCooldown';
 import { BotDecisions } from '../../shared/BotDecisions';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments } from '../../shared/bot-attachments';
@@ -223,7 +223,14 @@ function MobileBot({
   const [tab, setTab] = useState(observation ? 'observations' : 'work');
   const [drawer, setDrawer] = useState(Boolean(observation));
   const [approvalTarget, setApprovalTarget] = useState<string | null>(null);
+  const returnControl = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!drawer || tab !== 'work' || !returnControl.current) return;
+    document.getElementById(returnControl.current)?.focus();
+    returnControl.current = undefined;
+  }, [drawer, tab]);
   const [labId, setLabId] = useState<string | null>(null);
+  const [labWork, setLabWork] = useState<{ id: string; title: string }>();
   const [lab, setLab] = useState<Lab | null>(null);
   const [labError, setLabError] = useState('');
   const [archivingLab, setArchivingLab] = useState<string | null>(null);
@@ -254,6 +261,8 @@ function MobileBot({
   const [rejectedReply, setRejectedReply] = useState<string>();
   const draftLifetime = useRef<object | null>(null);
   const [artifactId, setArtifactId] = useState<string | null>(null);
+  const [artifactFromWork, setArtifactFromWork] = useState(false);
+  const readingWorkArtifact = tab === 'observations' && whySelection?.kind === 'work' && artifactFromWork && Boolean(artifactId);
   const [artifact, setArtifact] = useState<{
     title: string;
     evidence_state?: string;
@@ -576,9 +585,10 @@ function MobileBot({
     refresh();
   }
 
+  const historyWork = whySelection?.kind === 'work' ? view.work.find(work => work.id === whySelection.value) : undefined;
   const pending = view.attentions.filter(card => card.state === 'open' && !card.deadline_reached && !isConversationAttention(card.kind));
-  function openObservationDuty(duty?: { id: string; spec: { objective: string } }) {
-    setObservationDuty(duty ? { id: duty.id, title: duty.spec.objective } : undefined);
+  function openObservationDuty(duty: { id: string; spec: { objective: string } }) {
+    setObservationDuty({ id: duty.id, title: duty.spec.objective });
     setWhySelection(undefined);
     setObservation(null);
     setTab('observations');
@@ -595,8 +605,23 @@ function MobileBot({
     (view.sources ?? []).filter(source => source.collection !== 'conversation').map(source => [source.id, source.name]),
   );
   const waiting = view.attentions.filter(card => card.state === 'waiting_price' && !card.deadline_reached);
-  const responsibilities = (view.responsibilities ?? []).filter(item => item.state === 'active');
+  const responsibilities = (view.responsibilities ?? []).filter(item => item.state === 'active' || isBotObservationTrigger(item.spec.trigger.kind));
   const archived = view.bot.lifecycle === 'archived';
+  const availableLabs = view.labs ?? [];
+  const unavailableLabs = view.unavailable_labs ?? [];
+  const hasOwningWork = (workId?: string | null) => !!workId && view.work.some(work => work.id === workId);
+  const matchesLabWork = (workId?: string | null) => labWork ? workId === labWork.id : !hasOwningWork(workId);
+  const relatedLabs = availableLabs.filter(item => matchesLabWork(item.work_id));
+  const relatedUnavailableLabs = unavailableLabs.filter(item => matchesLabWork(item.work_id));
+  const hasUnlinkedLabs = [...availableLabs, ...unavailableLabs].some(item => !hasOwningWork(item.work_id));
+
+  function openWorkLabs(work?: { id: string; title: string }) {
+    setLabWork(work);
+    const available = availableLabs.filter(item => work ? item.work_id === work.id : !hasOwningWork(item.work_id));
+    setLabId(available.length === 1 ? available[0].lab_id : null);
+    setTab('labs');
+  }
+
   const paused = view.bot.lifecycle === 'paused';
   const autonomy = view.bot.spec.autonomy_enabled;
   const running = (view.runs ?? []).some(run => run.status === 'running');
@@ -1013,10 +1038,6 @@ function MobileBot({
 
               {tab === 'work' ? (
                 <>
-                  <div className="mobile-bot-card-actions">
-                    <button type="button" className="secondary" onClick={() => openObservationDuty()}>观察记录</button>
-                    <button type="button" className="secondary" onClick={() => setTab('labs')}>实验仓</button>
-                  </div>
                   <BotConditionalOrders
                     cards={view.attentions}
                     request={request}
@@ -1030,7 +1051,8 @@ function MobileBot({
                   {view.work.length ? (
                     view.work.map(work => {
                       const artifact = view.artifacts.find(item => item.work_id === work.id);
-                      const lab = view.labs.find(item => item.work_id === work.id);
+                      const labs = [...availableLabs, ...unavailableLabs].filter(item => item.work_id === work.id);
+                      const duty = responsibilities.find(item => item.id === work.responsibility_id && isBotObservationTrigger(item.spec.trigger.kind));
                       return (
                       <article className="task-card mobile-bot-work-card" key={work.id}>
                         <div className="section-heading">
@@ -1045,8 +1067,11 @@ function MobileBot({
                           {artifact ? (
                             <button type="button" className="secondary" onClick={() => { setArtifactId(artifact.id); setTab('artifacts'); }}>查看成果</button>
                           ) : null}
-                          {lab ? (
-                            <button type="button" className="secondary" onClick={() => { setLabId(lab.lab_id); setTab('labs'); }}>查看实验仓</button>
+                          {labs.length ? (
+                            <button type="button" className="secondary" id={`bot-work-labs-${work.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openWorkLabs(work); }}>查看实验仓{labs.length > 1 ? `（${labs.length}）` : ''}</button>
+                          ) : null}
+                          {duty ? (
+                            <button type="button" className="secondary" id={`bot-work-observation-${work.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openObservationDuty(duty); }}>查看观察记录</button>
                           ) : null}
                           {['queued', 'active', 'waiting_input', 'waiting_source', 'waiting_specialist'].includes(work.state) ? (
                             <button className="secondary" disabled={busy} onClick={() => void control('stop_work', work.id)}>
@@ -1055,14 +1080,17 @@ function MobileBot({
                           ) : null}
                           <button
                             className="secondary"
-                            onClick={() => {
+                            id={`bot-work-history-${work.id}`}
+                            onClick={event => {
+                              returnControl.current = event.currentTarget.id;
                               setObservation(null);
                               setObservationDuty(undefined);
+                              setArtifactFromWork(false);
                               setWhySelection({ kind: 'work', value: work.id });
                               setTab('observations');
                             }}
                           >
-                            查看工作去向
+                            查看工作记录
                           </button>
                           {view.bot.lifecycle === 'active' &&
                           !work.cascade_stopped &&
@@ -1089,15 +1117,19 @@ function MobileBot({
                         const scheduled = 'collection' in trigger || trigger.kind === 'close_review';
                         return (
                           <article className="task-card mobile-bot-work-card" key={item.id}>
-                            <h4>{item.spec.objective}</h4>
+                            <div className="section-heading">
+                              <h4>{item.spec.objective}</h4>
+                              {item.state === 'ended' ? <span className="mobile-work-badge" data-state="ended">已结束</span> : null}
+                            </div>
                             <p className="mobile-bot-trigger">{triggerLabel(trigger)}</p>
                             {item.subscription_problem ? (
                               <p className="notice">实验仓持仓暂时无法读取，事件已保留待核对。</p>
                             ) : null}
                             <div className="mobile-bot-card-actions">
                               {isBotObservationTrigger(trigger.kind) ? (
-                                <button type="button" className="secondary" onClick={() => openObservationDuty(item)}>查看观察记录</button>
+                                <button type="button" className="secondary" id={`bot-duty-observation-${item.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openObservationDuty(item); }}>查看观察记录</button>
                               ) : null}
+                              {item.state === 'active' ? (
                               <button
                                 type="button"
                                 className="secondary"
@@ -1106,6 +1138,7 @@ function MobileBot({
                               >
                                 {trigger.kind === 'work_events' ? '结束订阅' : scheduled ? '结束职责' : '结束观察'}
                               </button>
+                              ) : null}
                             </div>
                           </article>
                         );
@@ -1113,6 +1146,9 @@ function MobileBot({
                     </section>
                   ) : null}
 
+                  {hasUnlinkedLabs ? (
+                    <button type="button" className="secondary" onClick={() => openWorkLabs()}>查看未关联工作的历史实验仓</button>
+                  ) : null}
                   <div className="mobile-bot-work-controls">
                     {archived ? (
                       <button type="button" className="secondary" disabled={busy} onClick={() => void control('restore')}>
@@ -1145,7 +1181,12 @@ function MobileBot({
                 </>
               ) : null}
 
-              {tab === 'observations' ? (
+              {tab === 'observations' && whySelection && !readingWorkArtifact ? (
+                <BotWhyPanel key={whySelection.value} request={request} buttonClass="secondary"
+                  initial={whySelection} work={historyWork ? { ...historyWork, stateLabel: workOutcomeLabel(historyWork) ?? status(historyWork.state) } : undefined}
+                  openApproval={openApproval} openArtifact={id => { setArtifactId(id); setArtifactFromWork(true); }} />
+              ) : null}
+              {tab === 'observations' && !whySelection && (observation || observationDuty) ? (
                 <BotObservationReplay
                   key={observation ?? observationDuty?.id ?? 'all'}
                   request={request}
@@ -1153,25 +1194,29 @@ function MobileBot({
                   rowClass="task-card"
                   eventId={observation}
                   duty={observationDuty}
-                  whySelection={whySelection}
-                  showAll={() => openObservationDuty()}
+                  openDuty={id => {
+                    const duty = responsibilities.find(item => item.id === id);
+                    if (duty) openObservationDuty(duty);
+                  }}
+                  canOpenDuty={id => view.responsibilities.some(item => item.id === id)}
                   openApproval={openApproval}
                 />
               ) : null}
 
-              {tab === 'artifacts' ? (
+              {tab === 'artifacts' || readingWorkArtifact ? (
                 artifactId ? (
                   <article className="task-card mobile-bot-artifact-reader">
                     <button
                       className="mobile-bot-back-link"
                       onClick={() => {
                         setArtifactId(null);
+                        setArtifactFromWork(false);
                         setArtifact(null);
                         setArtifactError('');
                       }}
                     >
                       <Icon name="back" />
-                      返回成果
+                      {readingWorkArtifact ? '返回工作记录' : '返回成果'}
                     </button>
                     {artifact ? (
                       <>
@@ -1218,13 +1263,14 @@ function MobileBot({
 
               {tab === 'labs' ? (
                 <>
-                  {view.unavailable_labs?.map(item => (
+                  <h3>{labWork ? `${labWork.title} · 实验仓` : '历史实验仓'}</h3>
+                  {relatedUnavailableLabs.map(item => (
                     <p className="notice" key={item.id}>
                       「{item.name}」暂时无法读取。
                     </p>
                   ))}
-                  {view.labs.length ? (
-                    view.labs.map(item => (
+                  {relatedLabs.length ? (
+                    relatedLabs.map(item => (
                       <article className="task-card mobile-bot-lab-card" key={item.lab_id}>
                         <button
                           className="mobile-bot-file mobile-lab-toggle"
@@ -1288,7 +1334,7 @@ function MobileBot({
                         ) : null}
                       </article>
                     ))
-                  ) : !view.unavailable_labs?.length ? (
+                  ) : !relatedUnavailableLabs.length ? (
                     <p className="empty">还没有实验仓</p>
                   ) : null}
                 </>
