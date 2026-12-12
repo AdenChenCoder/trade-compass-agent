@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import json
+import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 from trade_compass_agent.config import AppConfig, MemoryGovernanceConfig
 from trade_compass_agent.memory.memory_store import MemoryStore, _content_hash
 from trade_compass_agent.ops.reflection import PendingReflection
-from trade_compass_agent.ops.reflection_resolver import extract_alerts
+from trade_compass_agent.ops.reflection_resolver import extract_alert_records
 
 logger = logging.getLogger(__name__)
 
@@ -118,7 +119,8 @@ def enrich_actuals_with_outcome_advisor(
     if not advised.get("outcomes"):
         return actuals
     merged = dict(actuals)
-    merged["outcomes"] = list(actuals.get("outcomes") or []) + list(advised["outcomes"])
+    # Model proposals are retained for review, never promoted to actual outcomes.
+    merged["advisory_outcomes"] = list(advised["outcomes"])
     return merged
 
 
@@ -241,11 +243,18 @@ def is_disproven(
 
     reasons: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
-    alerted = parse_alert_symbols(extract_alerts(pending.predictions))
+    alerted = {row["symbol"] for row in extract_alert_records(pending.predictions)}
 
     for pos in actuals.get("positions", []):
-        symbol = pos.get("symbol", "")
-        delta_pnl = float(pos.get("delta_pnl_pct", 0))
+        if not isinstance(pos, dict) or pos.get("basis") == "position_snapshot_change":
+            continue  # A change in account valuation is not a failed forecast.
+        values = [pos.get(key) for key in ("predicted_pnl_pct", "actual_pnl_pct", "delta_pnl_pct")]
+        if (not isinstance(pos.get("symbol"), str) or not pos["symbol"]
+                or any(type(value) not in {int, float} or not math.isfinite(value) for value in values)
+                or not math.isclose(values[2], values[1] - values[0], abs_tol=.011)):
+            continue
+        symbol = pos["symbol"]
+        delta_pnl = pos["delta_pnl_pct"]
         if _signal_pnl_deviation(pos, gov.disproof_pnl_delta):
             key = (symbol, "pnl_deviation")
             if key not in seen:
@@ -357,9 +366,10 @@ def _structured_outcome_reasons(
 
 def _maybe_float(value: Any) -> float | None:
     try:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
 

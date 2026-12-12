@@ -64,10 +64,14 @@ def write_memory_chunk(memory_dir: Path, scope: str, content: str) -> MemoryChun
     return MemoryTreeStore(memory_dir).write(scope, content)
 
 
+class InvalidMemoryScope(ValueError):
+    """The requested archive location is outside the scope-name contract."""
+
+
 def _normalize_scope(scope: str) -> str:
     cleaned = scope.strip().lower().replace(" ", "_")
     if not _SCOPE_RE.match(cleaned):
-        raise ValueError(f"invalid memory scope: {scope}")
+        raise InvalidMemoryScope(f"invalid memory scope: {scope}")
     return cleaned
 
 

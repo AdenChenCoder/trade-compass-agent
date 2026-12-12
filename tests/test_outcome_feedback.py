@@ -377,7 +377,7 @@ class TestApplyOutcomeFeedback:
             fake_llm,
             max_candidates=5,
         )
-        assert actuals["outcomes"] == [
+        assert actuals["advisory_outcomes"] == [
             {
                 "type": "missed_upside",
                 "target": "半导体",
@@ -390,8 +390,8 @@ class TestApplyOutcomeFeedback:
         ]
 
         results = apply_outcome_feedback(pending, actuals, "lesson", store, config)
-        assert len(results) == 1
-        assert results[0]["outcome_report"]["signals"][0]["advisor_source"] == "llm"
+        assert results == []
+        assert not actuals.get("outcomes")
 
     def test_advisor_respects_zero_max_candidates(self, config: AppConfig):
         pending = PendingReflection(job_id="close", run_id="r1", run_date="2026-06-01")
@@ -459,10 +459,10 @@ class TestApplyOutcomeFeedback:
             config=cfg,
         )
 
-        assert resolved[0].actuals["outcomes"][0]["advisor_source"] == "llm"
+        assert resolved[0].actuals["advisory_outcomes"][0]["advisor_source"] == "llm"
         meta = store._meta["memory"][0]
-        assert meta["disproof_count"] == 1
-        assert meta["confidence"] == pytest.approx(0.70)
+        assert meta["disproof_count"] == 0
+        assert meta["confidence"] == pytest.approx(0.85)
 
 
 class TestReflectionHook:
@@ -494,7 +494,7 @@ class TestReflectionHook:
         )
 
         pos = __import__("unittest.mock", fromlist=["MagicMock"]).MagicMock(
-            symbol="600183", avg_cost=100.0, last_price=80.0,
+            symbol="600183", account="short_stock", price_is_fresh=True, avg_cost=100.0, last_price=80.0,
         )
         monkeypatch.setattr(
             "trade_compass_agent.portfolio.JsonPaperPortfolio",
@@ -517,5 +517,13 @@ class TestReflectionHook:
         )
 
         meta = mem_store._meta["memory"][0]
-        assert meta["disproof_count"] == 1
-        assert meta["confidence"] == pytest.approx(0.55)
+        assert meta["disproof_count"] == 0
+        assert meta["confidence"] == pytest.approx(0.85)
+        assert reflection.pending_count("close") == 0  # Comparison archived, not a disproven forecast.
+
+
+@pytest.fixture(autouse=True)
+def isolated_outcome_model(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr("trade_compass_agent.llm.providers.create_chat_client",
+                        lambda *_: SimpleNamespace(complete=lambda *a, **k: SimpleNamespace(content='{"outcomes":[]}')))

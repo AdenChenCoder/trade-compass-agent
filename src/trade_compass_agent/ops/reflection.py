@@ -93,7 +93,7 @@ class JobReflection:
         """Resolve all pending reflections for a job.
 
         resolve_fn(pending) -> (actuals_dict, lesson_str) or None to skip.
-        If no resolve_fn, reflections are auto-resolved with empty actuals.
+        Without observed outcomes, keep the original reflection pending.
         """
         pending_path = self._job_dir(job_id) / "pending.jsonl"
         if not pending_path.exists():
@@ -112,6 +112,11 @@ class JobReflection:
             filtered = {k: v for k, v in raw.items() if k in _pending_fields}
             pending = PendingReflection(**filtered)
 
+            from trade_compass_agent.runtime.report_contract import incomplete
+            workflow = pending.predictions.get("workflow", {})
+            if workflow.get("degraded") or incomplete(workflow.get("verification")):
+                remaining.append(line)
+                continue
             if resolve_fn:
                 result = resolve_fn(pending)
                 if result is None:
@@ -119,7 +124,8 @@ class JobReflection:
                     continue
                 actuals, lesson = result
             else:
-                actuals, lesson = {}, f"Auto-resolved: {pending.summary}"
+                remaining.append(line)
+                continue
 
             feedback_actuals = actuals
             if mem_store is not None and config is not None:
