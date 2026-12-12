@@ -81,10 +81,10 @@ test('task cards open complete, accessible details and return to the same list',
     await phone.keyboard.press('Escape');
     await expect(sheet).toHaveCount(0);
     const failureCard = phone.getByRole('button', { name: `查看任务详情：${failure.title}`, exact: true });
-    await expect(failureCard.locator('..').locator('.result-badge')).toHaveText('任务失败');
+    await expect(failureCard.locator('..').locator('.result-badge')).toHaveText('执行失败');
     await failureCard.click();
     const failureSheet = phone.getByRole('dialog', { name: failure.title, exact: true });
-    await expect(failureSheet).toContainText('任务失败');
+    await expect(failureSheet).toContainText('执行失败');
     await phone.screenshot({ path: testInfo.outputPath('task-failure-detail.png'), animations: 'disabled' });
     await phone.mouse.click(10, 10);
     await expect(failureSheet).toHaveCount(0);

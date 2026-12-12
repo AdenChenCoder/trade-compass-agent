@@ -52,3 +52,43 @@ def test_user_rules_prompt_order(tmp_path) -> None:
     assert grounding_idx < rules_idx
     assert "禁止追涨停。" in prompt
     assert "mutable-by=\"human-only\"" in prompt
+
+
+def test_disabled_rule_keeps_identity_through_duplicate_edits_and_restart(tmp_path) -> None:
+    store = RulesStore(tmp_path)
+    store.add("相同规则", actor="user")
+    store.add("相同规则", actor="user")
+    first, second = store.list_entries()
+    assert first.id != second.id
+    with pytest.raises(PermissionError):
+        store.set_enabled(second.id, False, actor="agent")
+    assert store.set_enabled(second.id, False, actor="web")["ok"]
+    assert store.read_for_prompt() == first.text
+    assert store.remove(first.id, actor="cli")["ok"]
+    assert store.replace(second.id, "修改后的停用规则", actor="cli")["ok"]
+
+    restarted = RulesStore(tmp_path)
+    assert restarted.read_document() == "修改后的停用规则"
+    assert restarted.read_for_prompt() == ""
+    assert restarted.list_entries()[0].id == second.id
+    assert restarted.set_enabled(second.id, True, actor="web")["ok"]
+    assert "修改后的停用规则" in build_system_prompt(memory_dir=tmp_path, skills=[])
+
+
+def test_failed_text_edit_cannot_reactivate_a_disabled_rule(tmp_path, monkeypatch) -> None:
+    store = RulesStore(tmp_path)
+    store.add("原规则", actor="user")
+    entry = store.list_entries()[0]
+    store.set_enabled(entry.id, False, actor="user")
+
+    def fail(_entries):
+        raise OSError("metadata write failed")
+
+    with monkeypatch.context() as context:
+        context.setattr(store, "_save_meta", fail)
+        with pytest.raises(OSError, match="metadata write failed"):
+            store.replace(entry.id, "改写规则", actor="web")
+
+    restarted = RulesStore(tmp_path)
+    assert restarted.read_document() == "原规则"
+    assert restarted.read_for_prompt() == ""

@@ -1,16 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/agent-api";
-import { fetchForecast, saveResearchStrategy } from "@/lib/workbench-api";
-import type { StrategyDefinition } from "@/lib/research-types";
+import { fetchForecast, postTrade } from "@/lib/workbench-api";
 
 afterEach(() => vi.unstubAllGlobals());
 
-it("shows the server's research validation reason when a save is rejected", async () => {
+it("shows the server's validation reason when a trade is rejected", async () => {
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
-    detail: [{ loc: ["body", "parameters"], msg: "快均线窗口必须小于慢均线窗口" }],
+    detail: [{ loc: ["body", "quantity"], msg: "数量必须为正数" }],
   }), { status: 422, statusText: "Unprocessable Entity" })));
-  await expect(saveResearchStrategy({} as StrategyDefinition)).rejects.toMatchObject({
-    message: "快均线窗口必须小于慢均线窗口", status: 422,
+  await expect(postTrade({ symbol: "600519", account: "short_stock", side: "buy", quantity: 0, price: 10 })).rejects.toMatchObject({
+    message: "数量必须为正数", status: 422,
   });
 });
 

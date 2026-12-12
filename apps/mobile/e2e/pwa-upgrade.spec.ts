@@ -22,6 +22,7 @@ test('existing cached install upgrades without removing pairing, drafts or an op
     const device = (await (await page.request.get('/api/mobile/devices')).json()).devices.find((d: any) => d.device_id === claim.device_id);
     expect((await page.request.post(`/api/mobile/devices/${device.device_id}/approve`, { data: { verification_code: device.verification_code } })).ok()).toBe(true);
     await phone.reload();
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await phone.getByRole('button', { name: /消费行业观察/ }).click();
     await phone.getByLabel('消息', { exact: true }).fill('升级前保留的草稿');
     const originalCookies = await context.cookies();
@@ -29,9 +30,11 @@ test('existing cached install upgrades without removing pairing, drafts or an op
     const oldWorker = await phone.evaluate(() => navigator.serviceWorker.controller!.scriptURL);
     // Keep a second old document alive, as can happen with a suspended installed PWA.
     const other = await context.newPage(); await other.goto('https://localhost:19746/mobile/');
+    await other.getByRole('button', { name: '对话', exact: true }).click();
     await expect(other.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     const otherScope = await context.newPage(); await otherScope.goto('https://localhost:19746/phone/');
     await expect.poll(() => otherScope.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
+    await otherScope.getByRole('button', { name: '对话', exact: true }).click();
     await expect(otherScope.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     await release('before-fix');
     await phone.evaluate(async () => { await (await navigator.serviceWorker.getRegistration())!.update(); });
@@ -40,6 +43,7 @@ test('existing cached install upgrades without removing pairing, drafts or an op
     expect(await phone.locator('link[rel="stylesheet"]').getAttribute('href')).toBe(oldCSS);
     await expect.poll(() => phone.evaluate(async () => !!(await navigator.serviceWorker.getRegistration())?.waiting)).toBe(true);
     // Let this document finish its bounded startup before publishing another fixture release.
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await expect(phone.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     // Reproduced: installing new files and refreshing did not replace the cached application.
     await release('current');
@@ -53,6 +57,7 @@ test('existing cached install upgrades without removing pairing, drafts or an op
     // A reload uses the new complete shell even though the other old page remains open.
     await phone.reload();
     await expect(phone.locator('meta[name="compass-version"]')).toHaveAttribute('content', /^[a-f0-9]{12}$/);
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await phone.getByRole('button', { name: /消费行业观察/ }).click();
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('升级前保留的草稿');
     expect(await context.cookies()).toEqual(originalCookies);
@@ -65,27 +70,29 @@ test('existing cached install upgrades without removing pairing, drafts or an op
     await release('incomplete');
     await phone.evaluate(async () => { await (await navigator.serviceWorker.getRegistration())!.update(); });
     await expect.poll(() => phone.evaluate(async () => !(await navigator.serviceWorker.getRegistration())?.installing)).toBe(true);
-    await expect(phone.getByRole('button', { name: '确定', exact: true })).toHaveCount(0);
+    await expect(phone.getByRole('button', { name: '立即更新', exact: true })).toHaveCount(0);
     expect(await phone.locator('meta[name="compass-version"]').getAttribute('content')).toBe(currentVersion);
     await release('next');
     await phone.evaluate(async () => { await (await navigator.serviceWorker.getRegistration())!.update(); });
-    await expect(phone.getByRole('button', { name: '确定', exact: true })).toBeVisible();
-    await expect(phone.locator('.app-update')).toHaveText('检测到新的版本，是否更新？确定');
-    await expect(phone.locator('.app-update button')).toHaveCount(1);
+    await expect(phone.getByRole('button', { name: '立即更新', exact: true })).toBeVisible();
+    await expect(phone.locator('.app-update')).toHaveText('发现新版本立即更新稍后');
+    await expect(phone.locator('.app-update button')).toHaveCount(2);
     expect(await phone.locator('meta[name="compass-version"]').getAttribute('content')).toBe(currentVersion);
     await phone.screenshot({ path: testInfo.outputPath('update-ready.png'), animations: 'disabled' });
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('发现更新时，仍保留当前草稿');
-    await phone.getByRole('button', { name: '确定', exact: true }).click();
+    await phone.getByRole('button', { name: '立即更新', exact: true }).click();
     await expect(phone.locator('meta[name="compass-version"]')).toHaveAttribute('content', 'eeeeeeeeeeee');
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('发现更新时，仍保留当前草稿');
-    await expect(phone.getByRole('button', { name: '确定', exact: true })).toHaveCount(0);
+    await expect(phone.getByRole('button', { name: '立即更新', exact: true })).toHaveCount(0);
     expect(await context.cookies()).toEqual(originalCookies);
     const history = await (await page.request.get('/api/agent/sessions/shared-demo/messages')).json();
     expect(history.messages.some((m: any) => m.content.includes('升级前保留') || m.content.includes('发现更新时'))).toBe(false);
     await context.setOffline(true);
     await otherScope.reload();
+    await otherScope.getByRole('button', { name: '对话', exact: true }).click();
     await expect(otherScope.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     await phone.reload();
+    await phone.getByRole('button', { name: '对话', exact: true }).click();
     await phone.getByRole('button', { name: /消费行业观察/ }).click();
     await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('发现更新时，仍保留当前草稿');
   } finally {
@@ -115,6 +122,7 @@ test('a fresh document loads the new version automatically, while a live or resu
     const device = (await (await page.request.get('/api/mobile/devices')).json()).devices.find((row: any) => row.device_id === deviceId);
     await page.request.post(`/api/mobile/devices/${deviceId}/approve`, { data: { verification_code: device.verification_code } });
     await original.reload();
+    await original.getByRole('button', { name: '对话', exact: true }).click();
     await original.getByRole('button', { name: /消费行业观察/ }).click();
     await original.getByLabel('消息', { exact: true }).fill('关闭后重新打开，保留这份草稿');
     const currentVersion = await original.locator('meta[name="compass-version"]').getAttribute('content');
@@ -132,6 +140,7 @@ test('a fresh document loads the new version automatically, while a live or resu
       }).observe(document, { childList: true, subtree: true });
     });
     await reopened.goto(home);
+    await reopened.getByRole('button', { name: '对话', exact: true }).click();
     await expect(reopened.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     await expect(reopened.locator('meta[name="compass-version"]')).toHaveAttribute('content', 'eeeeeeeeeeee');
     expect(await reopened.evaluate(() => JSON.parse(sessionStorage.getItem('test-interactive-versions') || '[]'))).toEqual(['eeeeeeeeeeee']);
@@ -144,7 +153,7 @@ test('a fresh document loads the new version automatically, while a live or resu
     await reopened.evaluate(() => { (window as any).liveDocumentMarker = 'still-open'; });
     await release('current');
     await reopened.clock.fastForward(61_000);
-    await expect(reopened.getByRole('button', { name: '确定', exact: true })).toBeVisible();
+    await expect(reopened.getByRole('button', { name: '立即更新', exact: true })).toBeVisible();
     await reopened.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })));
     expect(await reopened.evaluate(() => (window as any).liveDocumentMarker)).toBe('still-open');
     await expect(reopened.locator('meta[name="compass-version"]')).toHaveAttribute('content', 'eeeeeeeeeeee');
@@ -153,12 +162,14 @@ test('a fresh document loads the new version automatically, while a live or resu
     // A partially deployed release must not replace the last working shell at startup.
     await release('incomplete');
     const fallback = await context.newPage(); await fallback.goto(home);
+    await fallback.getByRole('button', { name: '对话', exact: true }).click();
     await expect(fallback.getByRole('button', { name: /消费行业观察/ })).toBeVisible();
     await expect(fallback.locator('meta[name="compass-version"]')).toHaveAttribute('content', currentVersion!);
     await expect(fallback.locator('.app-update')).toHaveCount(0);
     await fallback.close();
     await context.setOffline(true);
     const offline = await context.newPage(); await offline.goto(home);
+    await offline.getByRole('button', { name: '对话', exact: true }).click();
     await offline.getByRole('button', { name: /消费行业观察/ }).click();
     await expect(offline.getByLabel('消息', { exact: true })).toHaveValue('关闭后重新打开，保留这份草稿');
     await expect(offline.getByRole('button', { name: '发送', exact: true })).toBeDisabled();

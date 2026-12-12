@@ -49,14 +49,16 @@ def _stack() -> MarketStack:
 
 
 def _rules_response(store: RulesStore) -> s.RulesResponse:
-    entries = store.list_entries()
-    return s.RulesResponse(
-        content=store.read_for_prompt(),
-        entries=[ser.to_rule_entry_payload(item) for item in entries],
-        chars_used=store.chars_used(),
-        limit=store.char_limit,
-        version=store.version(),
-    )
+    with store.transaction():
+        entries = store.list_entries()
+        return s.RulesResponse(
+            content=store.read_for_prompt(),
+            document=store.read_document(),
+            entries=[ser.to_rule_entry_payload(item) for item in entries],
+            chars_used=store.chars_used(),
+            limit=store.char_limit,
+            version=store.version(),
+        )
 
 
 def _rules_store() -> RulesStore:
@@ -749,13 +751,13 @@ def get_rules(response: Response) -> s.RulesResponse:
 def replace_rules(body: s.RulesReplace, request: Request, response: Response) -> s.RulesResponse:
     store = _rules_store()
     expected = request.headers.get("if-match")
-    current = store.version()
-    if expected and expected != current:
-        raise HTTPException(status_code=412, detail="RULES.md version mismatch")
-    result = store.replace_all(body.content, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error", "Failed to replace rules"))
-    payload = _rules_response(store)
+    with store.transaction():
+        if expected and expected != store.version():
+            raise HTTPException(status_code=412, detail="RULES.md version mismatch")
+        result = store.replace_all(body.content, actor="web")
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error", "Failed to replace rules"))
+        payload = _rules_response(store)
     response.headers["X-Rules-Version"] = payload.version
     return payload
 
@@ -763,10 +765,11 @@ def replace_rules(body: s.RulesReplace, request: Request, response: Response) ->
 @router.post("/rules/entries", response_model=s.RulesResponse)
 def add_rule_entry(body: s.RuleEntryCreate, response: Response) -> s.RulesResponse:
     store = _rules_store()
-    result = store.add(body.text, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error", "Failed to add rule"))
-    payload = _rules_response(store)
+    with store.transaction():
+        result = store.add(body.text, actor="web")
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error", "Failed to add rule"))
+        payload = _rules_response(store)
     response.headers["X-Rules-Version"] = payload.version
     return payload
 
@@ -778,10 +781,15 @@ def add_rule_entry(body: s.RuleEntryCreate, response: Response) -> s.RulesRespon
 )
 def update_rule_entry(entry_id: str, body: s.RuleEntryUpdate, response: Response) -> s.RulesResponse:
     store = _rules_store()
-    result = store.replace(entry_id, body.text, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=404, detail=result.get("error", "Rule not found"))
-    payload = _rules_response(store)
+    with store.transaction():
+        result = (
+            store.replace(entry_id, body.text, actor="web")
+            if body.text is not None
+            else store.set_enabled(entry_id, body.enabled, actor="web")
+        )
+        if not result.get("ok"):
+            raise HTTPException(status_code=404, detail=result.get("error", "Rule not found"))
+        payload = _rules_response(store)
     response.headers["X-Rules-Version"] = payload.version
     return payload
 
@@ -793,10 +801,11 @@ def update_rule_entry(entry_id: str, body: s.RuleEntryUpdate, response: Response
 )
 def delete_rule_entry(entry_id: str, response: Response) -> s.RulesResponse:
     store = _rules_store()
-    result = store.remove(entry_id, actor="web")
-    if not result.get("ok"):
-        raise HTTPException(status_code=404, detail=result.get("error", "Rule not found"))
-    payload = _rules_response(store)
+    with store.transaction():
+        result = store.remove(entry_id, actor="web")
+        if not result.get("ok"):
+            raise HTTPException(status_code=404, detail=result.get("error", "Rule not found"))
+        payload = _rules_response(store)
     response.headers["X-Rules-Version"] = payload.version
     return payload
 
@@ -881,10 +890,13 @@ def pin_skill(name: str, body: s.SkillPinRequest):
 
 def _memory_response(target: str, store) -> s.MemoryResponse:
     from trade_compass_agent.memory.lineage import memory_lineage
+    from trade_compass_agent.memory.review_history import memory_review_history
 
     snapshot = store.snapshot(target)
     entries_meta = snapshot["entries"]
     lineage = memory_lineage(entries_meta)
+    current_count = snapshot["active_count"] + snapshot["candidate_count"] + snapshot["archived_count"]
+    reviews = memory_review_history(entries_meta, current_count)
     char_limit = snapshot["limit"]
     return s.MemoryResponse(
         target=target,
@@ -901,6 +913,7 @@ def _memory_response(target: str, store) -> s.MemoryResponse:
                 content_hash=m.content_hash or m.dedup_hash,
                 created_at=m.created_at,
                 last_accessed=m.last_accessed,
+                reviews=reviews.get((m.entry_id, m.version), []),
                 **lineage[(m.entry_id, m.version)],
             )
             for i, m in enumerate(entries_meta)

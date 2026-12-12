@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class _AttrBase(BaseModel):
@@ -288,6 +288,7 @@ class RuleEntryPayload(_AttrBase):
 
 class RulesResponse(BaseModel):
     content: str
+    document: str
     entries: list[RuleEntryPayload]
     chars_used: int
     limit: int
@@ -303,7 +304,14 @@ class RuleEntryCreate(BaseModel):
 
 
 class RuleEntryUpdate(BaseModel):
-    text: str
+    text: str | None = None
+    enabled: bool | None = Field(None, strict=True)
+
+    @model_validator(mode="after")
+    def require_one_change(self):
+        if (self.text is None) == (self.enabled is None):
+            raise ValueError("Provide either text or enabled")
+        return self
 
 
 class RulePerformanceRowPayload(_AttrBase):
@@ -358,6 +366,13 @@ class MemorySuccessorPayload(BaseModel):
     status: str
 
 
+class MemoryReviewPayload(BaseModel):
+    reviewed_at: str
+    version: int
+    outcome: Literal["adopted", "retained", "capacity_pending", "retired", "merged", "unrecorded"]
+    reason: str
+
+
 class MemoryEntryPayload(BaseModel):
     index: int
     entry_id: str = ""
@@ -368,6 +383,7 @@ class MemoryEntryPayload(BaseModel):
     needs_review: bool = False
     change_kind: str = ""
     review_method: str = ""
+    reviews: list[MemoryReviewPayload] = Field(default_factory=list)
     successors: list[MemorySuccessorPayload] = Field(default_factory=list)
     lineage_status: str = "complete"
     text: str

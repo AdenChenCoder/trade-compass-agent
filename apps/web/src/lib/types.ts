@@ -17,6 +17,7 @@ export interface TurnResponse {
   interrupted?: boolean;
   warnings?: string[];
   degraded?: boolean;
+  activity?: TurnActivity | null;
 }
 
 export interface AgentSkill {
@@ -51,19 +52,23 @@ export interface ChatMessage {
   toolCalls?: { name: string }[];
   timestamp: number;
   streaming?: boolean;
+  turnId?: string;
+  activity?: TurnActivity;
 }
 
-export type ActivityKind = "tool" | "skill" | "mcp" | "specialist" | "thinking" | "status";
-
-export interface ToolTraceEntry {
+export interface ActivityEntry {
   id: string;
-  tool: string;
-  kind?: ActivityKind;
-  label?: string;
-  status: "running" | "ok" | "error";
-  preview?: string;
-  durationMs?: number;
-  timestamp: number;
+  label: string;
+  status: "running" | "ok" | "error" | "partial" | "stopped" | "unknown";
+  duration_ms?: number;
+}
+
+export interface TurnActivity {
+  turn_id: string;
+  revision: number;
+  entries: ActivityEntry[];
+  phase: string | null;
+  outcome: "running" | "done" | "partial" | "failed" | "stopped";
 }
 
 // --- Portfolio / Audit (workbench) ------------------------------------------
@@ -168,6 +173,7 @@ export interface PortfolioResponse {
 export interface PaperTradeCreate {
   symbol: string;
   account: AccountKind;
+  expected_account_id?: string;
   side: TradeSide;
   quantity: number;
   price: number;
@@ -194,6 +200,7 @@ export interface RuleEntry {
 
 export interface RulesResponse {
   content: string;
+  document?: string;
   entries: RuleEntry[];
   chars_used: number;
   limit: number;
@@ -235,6 +242,12 @@ export interface MemoryEntry {
   needs_review: boolean;
   change_kind?: "" | "deduplicated" | "merged" | "replaced";
   review_method?: "" | "ai";
+  reviews?: {
+    reviewed_at: string;
+    version: number;
+    outcome: "adopted" | "retained" | "capacity_pending" | "retired" | "merged" | "unrecorded";
+    reason: string;
+  }[];
   successors?: { entry_id: string; version: number; text: string; status: string }[];
   lineage_status?: "complete" | "unavailable" | "ambiguous" | "cycle";
   text: string;
