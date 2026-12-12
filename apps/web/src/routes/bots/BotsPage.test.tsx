@@ -361,3 +361,101 @@ it('shows a floating top-right overview card and opens a non-modal split pane wh
   await act(async () => workTab.click());
   expect(pane.textContent).not.toContain('暂停全部工作');
 });
+
+it('structures work briefs, collapsible long outcomes, paginated sources, and settings navigation inside the right split pane', async () => {
+  const longBrief = '请把这条投资笔记交给策略研究员做一次深度核验：某公司营收同比增长 20%，但经营现金流同比下降 30%，笔记据此判断增长质量正在变差，请核对现有证据能支持什么、还有哪些替代解释，以及最值得补查的两项财务指标并把完整报告发回当前对话。';
+  const longOutcome = Array.from({ length: 8 }, (_, idx) => `${idx + 1}. **第 ${idx + 1} 条核验结论**：应收账款与存货变动仍待季报原件进一步交叉比对。`).join('\n');
+  const manySources: api.Source[] = Array.from({ length: 9 }, (_, idx) => ({
+    id: `s${idx + 1}`,
+    name: `参考资料 ${idx + 1}`,
+    collection: 'web',
+    created_at: '2026-12-06T02:00:00Z',
+  }));
+  const view: api.Snapshot = {
+    ...snapshot,
+    work: [{
+      id: 'w-long',
+      title: '黄金与财务笔记核查',
+      objective: `${longBrief}\n\n用户补充：只做提醒不下单\n\n用户补充：只做提醒不下单`,
+      state: 'completed',
+      revision: 2,
+      outcome: longOutcome,
+      updated_at: '2026-12-06T03:00:00Z',
+    }],
+    artifacts: [{ id: 'a-val', title: '核验研究报告', revision: 2, work_id: 'w-long', evidence_state: 'validated', created_at: '2026-12-06T03:00:00Z' }],
+    sources: manySources,
+    decisions: [{ id: 'd1', revision: 1, kind: 'standing_decision', user_quote: '默认 20 日窗口', enabled: true }],
+    memory: [],
+  };
+  vi.mocked(api.botApi).mockImplementation(async (path = '') => {
+    if (path.includes('/why?work=w-long')) {
+      return {
+        trace: {
+          target: { kind: 'work', id: 'w-long', title: '黄金与财务笔记核查' },
+          events: [{ id: 'e1', kind: 'user_message', created_at: '2026-12-06T02:00:00Z', summary: '初始委托' }],
+          runs: [],
+          dispositions: [],
+          mandates: [],
+          batches: [],
+          artifacts: [],
+          sources: [],
+          operations: [],
+          attentions: [],
+        },
+      } as never;
+    }
+    return (path ? view : {
+      bots: [bot], runtime: { running: true, model_configured: true, automatic: true },
+    }) as never;
+  });
+
+  await render('/bots/b1?work=1');
+  const pane = container.querySelector('.bot-split-pane.bot-drawer')!;
+  expect(pane).not.toBeNull();
+
+  // Deduplicated consecutive user supplements + clamped brief expand toggle
+  const supplements = pane.querySelectorAll('.bot-work-supplement-item');
+  expect(supplements).toHaveLength(1);
+  expect(supplements[0]?.textContent).toContain('只做提醒不下单');
+  const briefToggle = [...pane.querySelectorAll<HTMLButtonElement>('.bot-work-expand-toggle')].find(b => b.textContent === '展开委托')!;
+  expect(pane.querySelector('.bot-work-objective')?.getAttribute('data-clamped')).toBe('true');
+  await act(async () => briefToggle.click());
+  expect(pane.querySelector('.bot-work-objective')?.getAttribute('data-clamped')).toBeNull();
+
+  // Collapsible long outcome preview
+  const outcomeBox = pane.querySelector('.bot-work-outcome')!;
+  expect(outcomeBox.getAttribute('data-collapsed')).toBe('true');
+  const outcomeToggle = [...pane.querySelectorAll<HTMLButtonElement>('.bot-work-expand-toggle')].find(b => b.textContent === '展开完整结论')!;
+  await act(async () => outcomeToggle.click());
+  expect(outcomeBox.getAttribute('data-collapsed')).toBeNull();
+
+  // Drill into Work History -> formatted outcome + back breadcrumb
+  await act(async () => pane.querySelector<HTMLButtonElement>('#bot-work-history-w-long')!.click());
+  await act(settle);
+  expect(pane.querySelector('.bot-work-history-outcome')?.getAttribute('data-collapsed')).toBe('true');
+  const backToWork = [...pane.querySelectorAll<HTMLButtonElement>('.bot-panel-back')].find(b => b.textContent?.includes('返回工作'))!;
+  await act(async () => backToWork.click());
+
+  // Artifacts tab -> validated badge + paginated sources (> 6)
+  const artifactsTab = [...pane.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(t => t.textContent === '成果')!;
+  await act(async () => artifactsTab.click());
+  expect(pane.querySelector('.bot-evidence-tag')?.textContent).toBe('已核验');
+  expect(pane.querySelectorAll('.bot-file-row')).toHaveLength(1 + 6);
+  const moreSourcesBtn = [...pane.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === '展开全部 9 份资料')!;
+  await act(async () => moreSourcesBtn.click());
+  expect(pane.querySelectorAll('.bot-file-row')).toHaveLength(1 + 9);
+
+  // Settings hub -> structured governance rows preserving exact accessible labels & subview back navigation
+  const settingsTab = [...pane.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(t => t.textContent === '设置')!;
+  await act(async () => settingsTab.click());
+  expect(pane.querySelector('.bot-seat-profile')).not.toBeNull();
+  const decisionsRow = pane.querySelector<HTMLButtonElement>('[aria-labelledby="bot-settings-decisions-title"]')!;
+  expect(document.getElementById(decisionsRow.getAttribute('aria-labelledby')!)?.textContent).toBe('我的决定');
+  await act(async () => decisionsRow.click());
+  expect(pane.textContent).toContain('默认 20 日窗口');
+  await act(async () => pane.querySelector<HTMLButtonElement>('.bot-panel-back')!.click());
+  const memoryRow = pane.querySelector<HTMLButtonElement>('[aria-labelledby="bot-settings-memory-title"]')!;
+  expect(document.getElementById(memoryRow.getAttribute('aria-labelledby')!)?.textContent).toBe('记忆');
+  await act(async () => memoryRow.click());
+  expect(pane.textContent).toContain('当前席位暂无专属记忆');
+});

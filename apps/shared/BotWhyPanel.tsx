@@ -338,6 +338,7 @@ export function BotWhyPanel({
   jobRunLink,
   work,
   openArtifact,
+  renderMarkdown,
 }: {
   request: BotRequest;
   initial?: WhySelection;
@@ -346,6 +347,7 @@ export function BotWhyPanel({
   jobRunLink?: JobRunLink;
   work?: { title: string; outcome?: string; stateLabel: string };
   openArtifact?: (id: string) => void;
+  renderMarkdown?: (text: string) => ReactNode;
 }) {
   const [kind, setKind] = useState<WhySelection['kind']>(initial?.kind ?? 'date');
   const [date, setDate] = useState(initial?.kind === 'date' ? initial.value : today);
@@ -408,7 +410,7 @@ export function BotWhyPanel({
             <button type="button" className={buttonClass} onClick={() => setQuery({ ...initial })}>重试</button>
           </>
         ) : !trace ? <p role="status" className="bot-replay-status">正在读取工作记录…</p> : (
-          <WorkTimeline trace={trace} outcome={work?.outcome} openArtifact={openArtifact} openApproval={openApproval} buttonClass={buttonClass} />
+          <WorkTimeline trace={trace} outcome={work?.outcome} openArtifact={openArtifact} openApproval={openApproval} buttonClass={buttonClass} renderMarkdown={renderMarkdown} />
         )}
       </section>
     );
@@ -522,13 +524,16 @@ function WorkTimeline({
   openArtifact,
   openApproval,
   buttonClass,
+  renderMarkdown,
 }: {
   trace: Trace;
   outcome?: string;
   openArtifact?: (id: string) => void;
   openApproval: (id: string) => void;
   buttonClass: string;
+  renderMarkdown?: (text: string) => ReactNode;
 }) {
+  const [outcomeExpanded, setOutcomeExpanded] = useState(false);
   const steps = trace.events.map(event => ({
     id: event.id,
     at: event.created_at,
@@ -568,9 +573,27 @@ function WorkTimeline({
   const linkedArtifacts = new Set(steps.map(step => step.artifactId));
   const otherArtifacts = openArtifact ? trace.artifacts.filter(artifact => !linkedArtifacts.has(artifact.id)) : [];
   const pendingApprovals = trace.attentions.filter(card => card.state === 'open');
+  const showStandaloneOutcome = Boolean(outcome && !trace.events.some(event => event.kind === 'delegation_result'));
+  const longOutcome = Boolean(outcome && (outcome.length > 220 || outcome.split('\n').length > 5));
   return (
     <>
-      {outcome && !trace.events.some(event => event.kind === 'delegation_result') ? <p>{outcome}</p> : null}
+      {showStandaloneOutcome && outcome ? (
+        <div className="bot-work-history-outcome-wrap">
+          <div className="bot-work-history-outcome" data-collapsed={longOutcome && !outcomeExpanded ? 'true' : undefined}>
+            {renderMarkdown ? renderMarkdown(outcome) : <p>{outcome}</p>}
+          </div>
+          {longOutcome ? (
+            <button
+              type="button"
+              className="bot-work-history-expand"
+              aria-expanded={outcomeExpanded}
+              onClick={() => setOutcomeExpanded(current => !current)}
+            >
+              {outcomeExpanded ? '收起结论' : '展开完整结论'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       {steps.length ? (
         <ol className="bot-observation-timeline bot-work-timeline" role="list" aria-label="工作时间线">
           {steps.map(({ artifactId, artifactLabel, ...step }) => (

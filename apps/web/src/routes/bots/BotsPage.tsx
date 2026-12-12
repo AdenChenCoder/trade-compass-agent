@@ -13,6 +13,7 @@ import {
   ArrowUp,
   BellRing,
   Bot as BotIcon,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
@@ -26,6 +27,7 @@ import {
   Paperclip,
   Plus,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Wallet,
   X,
@@ -88,6 +90,7 @@ const responsibilityLabels: Partial<Record<ResponsibilityTrigger['kind'], string
   announcement: '公告观察',
   work_events: '事件订阅',
 };
+const defaultVisibleSources = 6;
 const requestId = () => crypto.randomUUID();
 const date = (value: string) =>
   new Date(value).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -417,6 +420,7 @@ function BotStation({
   const [whySelection, setWhySelection] = useState<WhySelection>();
   const [drawer, setDrawer] = useState(params.has('work') || params.has('observation'));
   const [hudFolded, setHudFolded] = useState(false);
+  const [showAllSources, setShowAllSources] = useState(false);
   const [tab, setTab] = useState(params.has('observation') ? 'observations' : 'work');
   const returnControl = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -556,6 +560,7 @@ function BotStation({
   }
 
   const enabledDecisions = view.decisions.filter(item => item.enabled !== false).length;
+  const activeMemoriesCount = view.memory.filter(item => item.state === 'active').length;
   const headerSeats = roster.filter(seat => seat.lifecycle !== 'archived' || seat.id === id);
   const allSeatsInHeader = headerSeats.length > 1 && headerSeats.length <= 4 && headerSeats.length === roster.length;
   const hasManageableWork =
@@ -1042,13 +1047,21 @@ function BotStation({
 
               <TabsContent value="work" className="bot-section">
                 {tab !== 'work' ? (
-                  <Button className="bot-panel-back" size="sm" variant="ghost" onClick={() => setTab('work')}>返回工作</Button>
+                  <div className="bot-subview-bar">
+                    <button type="button" className="bot-panel-back" onClick={() => setTab('work')}>
+                      <ArrowLeft size={14} aria-hidden="true" />
+                      <span>返回工作</span>
+                    </button>
+                  </div>
                 ) : null}
                 {tab === 'work' ? (<>
                 <div className="bot-section-title">
                   <div>
                     <h2>正在负责</h2>
                   </div>
+                  {view.work.length ? (
+                    <span className="bot-section-count">{view.work.length} 项</span>
+                  ) : null}
                 </div>
 
                 <BotConditionalOrders
@@ -1071,21 +1084,42 @@ function BotStation({
                       const artifact = view.artifacts.find(item => item.work_id === work.id);
                       const labs = [...view.labs, ...unavailableLabs].filter(item => item.work_id === work.id);
                       const duty = view.responsibilities.find(item => item.id === work.responsibility_id && isBotObservationTrigger(item.spec.trigger.kind));
+                      const canStopOrSteer = !['completed', 'cancelled'].includes(work.state) && (!work.delegation_state || work.delegation_state === 'pending');
+                      const canResume =
+                        bot.lifecycle === 'active' &&
+                        !work.cascade_stopped &&
+                        !work.delegation_state &&
+                        (!work.close_review || work.close_review.state === 'queued') &&
+                        ['failed', 'paused', 'waiting_source'].includes(work.state);
                       return (
                       <article className="bot-work-card" key={work.id} data-state={work.state}>
-                        <div className="bot-row-spread">
+                        <div className="bot-work-card-head">
                           <h3>{work.title}</h3>
                           <span className="bot-state-chip" data-state={work.state}>
                             {workOutcomeLabel(work) ?? stateName(work.state)}
                           </span>
                         </div>
-                        <p className="bot-work-objective">{work.objective}</p>
+                        <WorkObjective text={work.objective} />
                         {work.task_context ? <TaskOrigin context={work.task_context} /> : null}
-                        {work.outcome ? <div className="bot-work-outcome"><Prose text={work.outcome} /></div> : null}
-                        {work.has_followup_history ? <BotFollowupReplay workId={work.id} request={request} /> : null}
-                        <div className="bot-actions">
+                        {work.outcome ? <WorkOutcome text={work.outcome} /> : null}
+                        {work.has_followup_history ? (
+                          <div className="bot-work-telemetry">
+                            <BotFollowupReplay workId={work.id} request={request} />
+                          </div>
+                        ) : null}
+                        <div className="bot-actions bot-work-card-actions">
                           {artifact ? (
-                            <Button size="sm" variant="outline" onClick={() => openReader({ kind: 'artifacts', id: artifact.id })}>查看成果</Button>
+                            <Button size="sm" variant="outline" data-tone="primary" onClick={() => openReader({ kind: 'artifacts', id: artifact.id })}>查看成果</Button>
+                          ) : null}
+                          {canResume ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              data-tone="primary"
+                              onClick={() => control.mutate({ action: 'resume_work', target_id: work.id })}
+                            >
+                              继续工作
+                            </Button>
                           ) : null}
                           {labs.length ? (
                             <Button size="sm" variant="outline" id={`bot-work-labs-${work.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openWorkLabs(work); }}>查看实验仓{labs.length > 1 ? `（${labs.length}）` : ''}</Button>
@@ -1107,7 +1141,7 @@ function BotStation({
                           >
                             查看工作记录
                           </Button>
-                          {!['completed', 'cancelled'].includes(work.state) && (!work.delegation_state || work.delegation_state === 'pending') ? (
+                          {canStopOrSteer ? (
                             <>
                               {!work.cascade_stopped && !work.close_review && !work.delegation_state ? (
                                 <Button variant="outline" size="sm" onClick={() => focusWorkComposer(work.id)}>
@@ -1117,25 +1151,14 @@ function BotStation({
                               <Button
                                 variant="outline"
                                 size="sm"
+                                data-tone="danger"
+                                className="bot-action-end"
                                 disabled={control.isPending}
                                 onClick={() => control.mutate({ action: 'stop_work', target_id: work.id })}
                               >
                                 停止这项工作
                               </Button>
                             </>
-                          ) : null}
-                          {bot.lifecycle === 'active' &&
-                          !work.cascade_stopped &&
-                          !work.delegation_state &&
-                          (!work.close_review || work.close_review.state === 'queued') &&
-                          ['failed', 'paused', 'waiting_source'].includes(work.state) ? (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={() => control.mutate({ action: 'resume_work', target_id: work.id })}
-                            >
-                              继续工作
-                            </Button>
                           ) : null}
                         </div>
                       </article>
@@ -1146,13 +1169,17 @@ function BotStation({
 
                 {view.responsibilities.length ? (
                   <>
-                    <h2 className="bot-section-title bot-subsection-heading">长期职责</h2>
+                    <div className="bot-section-title bot-subsection-heading">
+                      <h2>长期职责</h2>
+                      <span className="bot-section-count">{view.responsibilities.length} 项</span>
+                    </div>
                     <div className="bot-card-stack">
                       {view.responsibilities.map(r => {
                         const kind = r.spec.trigger.kind;
+                        const hasObservation = isBotObservationTrigger(kind);
                         return (
-                          <article className="bot-work-card" key={r.id}>
-                            <div className="bot-row-spread">
+                          <article className="bot-work-card" key={r.id} data-state={r.state}>
+                            <div className="bot-work-card-head">
                               <h3>{r.spec.objective}</h3>
                               <span className="bot-state-chip" data-state={r.state}>
                                 {r.state === 'active' ? responsibilityLabels[kind] ?? '持续跟进' : stateName(r.state)}
@@ -1162,18 +1189,22 @@ function BotStation({
                             {r.subscription_problem ? (
                               <p className="bot-notice bot-inline-notice">实验仓持仓暂时无法读取，事件已保留待核对。</p>
                             ) : null}
-                            {isBotObservationTrigger(kind) ? (
-                              <Button size="sm" variant="outline" id={`bot-duty-observation-${r.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openObservationDuty(r); }}>查看观察记录</Button>
-                            ) : null}
-                            {r.state === 'active' ? (
-                              <div className="bot-actions">
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  onClick={() => control.mutate({ action: 'end_responsibility', target_id: r.id })}
-                                >
-                                  {kind === 'work_events' ? '结束订阅' : '结束职责'}
-                                </Button>
+                            {hasObservation || r.state === 'active' ? (
+                              <div className="bot-actions bot-work-card-actions">
+                                {hasObservation ? (
+                                  <Button size="sm" variant="outline" id={`bot-duty-observation-${r.id}`} onClick={event => { returnControl.current = event.currentTarget.id; openObservationDuty(r); }}>查看观察记录</Button>
+                                ) : null}
+                                {r.state === 'active' ? (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    data-tone="danger"
+                                    className="bot-action-end"
+                                    onClick={() => control.mutate({ action: 'end_responsibility', target_id: r.id })}
+                                  >
+                                    {kind === 'work_events' ? '结束订阅' : '结束职责'}
+                                  </Button>
+                                ) : null}
                               </div>
                             ) : null}
                           </article>
@@ -1183,30 +1214,34 @@ function BotStation({
                   </>
                 ) : null}
 
-                {bot.lifecycle !== 'archived' && (bot.lifecycle === 'paused' || hasManageableWork) ? (
+                {(bot.lifecycle !== 'archived' && (bot.lifecycle === 'paused' || hasManageableWork)) || hasUnlinkedLabs ? (
                   <div className="bot-work-footer">
-                    {waiting.length ? <p className="bot-muted">暂停后，已挂出的当日条件单仍继续有效。</p> : null}
-                    <div className="bot-actions">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={control.isPending}
-                        onClick={() => control.mutate({ action: bot.lifecycle === 'paused' ? 'resume_all' : 'pause_all' })}
-                      >
-                        {bot.lifecycle === 'paused' ? '恢复全部工作' : '暂停全部工作'}
-                      </Button>
+                    {bot.lifecycle !== 'archived' && (bot.lifecycle === 'paused' || hasManageableWork) && waiting.length ? (
+                      <p className="bot-muted">暂停后，已挂出的当日条件单仍继续有效。</p>
+                    ) : null}
+                    <div className="bot-actions bot-work-footer-actions">
+                      {bot.lifecycle !== 'archived' && (bot.lifecycle === 'paused' || hasManageableWork) ? (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={control.isPending}
+                          onClick={() => control.mutate({ action: bot.lifecycle === 'paused' ? 'resume_all' : 'pause_all' })}
+                        >
+                          {bot.lifecycle === 'paused' ? '恢复全部工作' : '暂停全部工作'}
+                        </Button>
+                      ) : null}
+                      {hasUnlinkedLabs ? (
+                        <Button variant="outline" size="sm" onClick={() => openWorkLabs()}>查看未关联工作的历史实验仓</Button>
+                      ) : null}
                     </div>
                   </div>
-                ) : null}
-                {hasUnlinkedLabs ? (
-                  <Button variant="outline" size="sm" onClick={() => openWorkLabs()}>查看未关联工作的历史实验仓</Button>
                 ) : null}
                 </>) : null}
                 {tab === 'observations' && whySelection ? (
                   <BotWhyPanel key={whySelection.value} request={request} buttonClass="bot-text-link"
                     initial={whySelection} work={historyWork ? { ...historyWork, stateLabel: workOutcomeLabel(historyWork) ?? stateName(historyWork.state) } : undefined}
                     openApproval={openApproval} openArtifact={id => setViewing({ kind: 'artifacts', id })} jobRunLink={jobRunLink}
-                    />
+                    renderMarkdown={text => <Prose text={text} />} />
                 ) : null}
                 {tab === 'observations' && !whySelection && (observation || observationDuty) ? (
                 <BotObservationReplay
@@ -1300,6 +1335,9 @@ function BotStation({
                     <h2>研究成果</h2>
                     <p className="bot-section-subtitle">按工作保存的研究报告和阶段性结论。</p>
                   </div>
+                  {view.artifacts.length ? (
+                    <span className="bot-section-count">{view.artifacts.length} 份</span>
+                  ) : null}
                 </div>
                 {!view.artifacts.length ? (
                   <div className="bot-panel-empty">
@@ -1315,125 +1353,214 @@ function BotStation({
                         onClick={() => setViewing({ kind: 'artifacts', id: artifact.id })}
                       >
                         <span className="bot-file-icon" aria-hidden="true">
-                          <FileSpreadsheet size={18} />
+                          <FileSpreadsheet size={17} />
                         </span>
-                        <span>
+                        <span className="bot-file-copy">
                           <strong>{artifact.title}</strong>
-                          <small>
-                            第 {artifact.revision} 版 · {date(artifact.created_at)}
-                            {artifact.evidence_state === 'partial' ? ' · 部分完成' : ''}
+                          <small className="bot-file-meta-row">
+                            <span className="bot-version-tag">第 {artifact.revision} 版</span>
+                            <span>{date(artifact.created_at)}</span>
+                            {artifact.evidence_state === 'partial' ? (
+                              <span className="bot-evidence-tag" data-state="partial">部分完成</span>
+                            ) : artifact.evidence_state === 'validated' || artifact.evidence_state === 'complete' ? (
+                              <span className="bot-evidence-tag" data-state="validated">已核验</span>
+                            ) : null}
                           </small>
                         </span>
-                        <ChevronRight size={16} />
+                        <ChevronRight size={15} className="bot-file-arrow" aria-hidden="true" />
                       </button>
                     ))}
                   </div>
                 )}
                 {sources.length ? (
                   <>
-                    <h2 className="bot-section-title bot-subsection-heading">你提供的资料</h2>
+                    <div className="bot-section-title bot-subsection-heading">
+                      <h2>你提供的资料</h2>
+                      <span className="bot-section-count">{sources.length} 份</span>
+                    </div>
                     <div className="bot-file-stack">
-                      {sources.map((source: Source) => (
+                      {(showAllSources ? sources : sources.slice(0, defaultVisibleSources)).map((source: Source) => (
                         <button
                           className="bot-file-row"
                           key={source.id}
                           onClick={() => setViewing({ kind: 'sources', id: source.id })}
                         >
                           <span className="bot-file-icon is-muted" aria-hidden="true">
-                            <FileText size={17} />
+                            <FileText size={16} />
                           </span>
-                          <span>
+                          <span className="bot-file-copy">
                             <strong>{source.name}</strong>
-                            <small>{date(source.created_at)}</small>
+                            <small className="bot-file-meta-row">
+                              <span>{date(source.created_at)}</span>
+                            </small>
                           </span>
-                          <ChevronRight size={16} />
+                          <ChevronRight size={15} className="bot-file-arrow" aria-hidden="true" />
                         </button>
                       ))}
                     </div>
+                    {sources.length > defaultVisibleSources ? (
+                      <div className="bot-sources-more">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setShowAllSources(current => !current)}
+                        >
+                          {showAllSources ? '收起资料列表' : `展开全部 ${sources.length} 份资料`}
+                        </Button>
+                      </div>
+                    ) : null}
                   </>
                 ) : null}
               </TabsContent>
 
               <TabsContent value="seats" className="bot-section">
                 {tab !== 'seats' ? (
-                  <Button className="bot-panel-back" size="sm" variant="ghost" onClick={() => setTab('seats')}>返回设置</Button>
+                  <div className="bot-subview-bar">
+                    <button type="button" className="bot-panel-back" onClick={() => setTab('seats')}>
+                      <ArrowLeft size={14} aria-hidden="true" />
+                      <span>返回设置</span>
+                    </button>
+                  </div>
                 ) : null}
                 {tab === 'seats' ? (<>
                 <div className="bot-section-title">
                   <div>
-                    <h2>Bot 设置</h2>
+                    <h2>席位与偏好</h2>
+                    <p className="bot-section-subtitle">管理当前幕僚席位、主动跟进权限与专属治理规则。</p>
+                  </div>
+                </div>
+                <article className="bot-seat-profile">
+                  <div className="bot-seat-profile-head">
+                    <Avatar name={bot.spec.name} active={isBusy} />
+                    <div className="bot-nav-copy">
+                      <div className="bot-seat-name-row">
+                        <strong>{bot.spec.name}</strong>
+                        {bot.is_primary ? <span className="bot-role-tag">主幕僚</span> : null}
+                      </div>
+                      <small>
+                        {bot.lifecycle === 'active'
+                          ? bot.spec.autonomy_enabled
+                            ? '后台主动跟进已开启'
+                            : '仅响应手动对话'
+                          : stateName(bot.lifecycle)}
+                      </small>
+                    </div>
+                    <span
+                      className="bot-state-chip"
+                      data-state={bot.lifecycle === 'active' ? (bot.spec.autonomy_enabled ? 'active' : 'paused') : bot.lifecycle}
+                    >
+                      {bot.lifecycle === 'active' ? (bot.spec.autonomy_enabled ? '自动跟进' : '手动模式') : stateName(bot.lifecycle)}
+                    </span>
+                  </div>
+                  {bot.spec.instructions ? (
+                    <p className="bot-seat-instructions">{bot.spec.instructions}</p>
+                  ) : null}
+                  <div className="bot-actions bot-seat-profile-actions">
+                    <Button size="sm" variant="outline" data-tone="primary" onClick={() => setEditing(true)}>
+                      <SlidersHorizontal size={13.5} aria-hidden="true" />
+                      Bot 设置
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={control.isPending || bot.lifecycle === 'archived'}
+                      onClick={() => control.mutate({ action: bot.spec.autonomy_enabled ? 'pause_autonomy' : 'resume_autonomy' })}
+                    >
+                      {bot.spec.autonomy_enabled ? '暂停主动跟进' : '开启主动跟进'}
+                    </Button>
+                    {!bot.is_primary && bot.lifecycle !== 'archived' ? (
+                      <Button size="sm" variant="outline" disabled={control.isPending} onClick={() => control.mutate({ action: 'set_primary' })}>
+                        设为主幕僚
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="bot-action-end"
+                      onClick={() => {
+                        setDrawer(false);
+                        onCreate();
+                      }}
+                    >
+                      <Plus size={13.5} aria-hidden="true" />
+                      新建 Bot
+                    </Button>
+                  </div>
+                </article>
 
-                  </div>
-                </div>
-                <div className="bot-current-seat-card">
-                  <Avatar name={bot.spec.name} active={isBusy} />
-                  <div className="bot-nav-copy">
-                    <strong>
-                      {bot.spec.name}
-                      {bot.is_primary ? ' · 主幕僚' : ''}
-                    </strong>
-                    <small>
-                      {bot.lifecycle === 'active'
-                        ? bot.spec.autonomy_enabled
-                          ? '主动跟进已开启'
-                          : '仅手动交流'
-                        : stateName(bot.lifecycle)}
-                    </small>
-                  </div>
-                </div>
                 {roster.length > 1 ? (
-                  <div className="bot-seat-list" data-in-header={allSeatsInHeader || undefined}>
-                    {roster.map(seat => (
-                      <Link
-                        to={seat.is_primary ? '/bots' : `/bots/${seat.id}`}
-                        key={seat.id}
-                        className="bot-nav-item"
-                        aria-current={seat.id === id ? 'page' : undefined}
-                        onClick={() => setDrawer(false)}
-                      >
-                        <Avatar name={seat.spec.name} />
-                        <span className="bot-nav-copy">
-                          <strong>
-                            {seat.spec.name}
-                            {seat.is_primary ? ' · 主幕僚' : ''}
-                          </strong>
-                          <small>{seat.lifecycle === 'active' ? (seat.spec.autonomy_enabled ? '主动跟进已开启' : '仅手动交流') : stateName(seat.lifecycle)}</small>
-                        </span>
-                        <ChevronRight size={16} />
-                      </Link>
-                    ))}
+                  <div className="bot-seat-switcher" data-in-header={allSeatsInHeader || undefined}>
+                    <h3 className="bot-group-eyebrow">切换席位</h3>
+                    <div className="bot-seat-list">
+                      {roster.map(seat => (
+                        <Link
+                          to={seat.is_primary ? '/bots' : `/bots/${seat.id}`}
+                          key={seat.id}
+                          className="bot-nav-item"
+                          aria-current={seat.id === id ? 'page' : undefined}
+                          onClick={() => setDrawer(false)}
+                        >
+                          <Avatar name={seat.spec.name} />
+                          <span className="bot-nav-copy">
+                            <strong>
+                              {seat.spec.name}
+                              {seat.is_primary ? ' · 主幕僚' : ''}
+                            </strong>
+                            <small>{seat.lifecycle === 'active' ? (seat.spec.autonomy_enabled ? '主动跟进已开启' : '仅手动交流') : stateName(seat.lifecycle)}</small>
+                          </span>
+                          <ChevronRight size={15} />
+                        </Link>
+                      ))}
+                    </div>
                   </div>
                 ) : null}
-                <div className="bot-actions bot-seat-controls">
-                  <Button variant="outline" onClick={() => setEditing(true)}>
-                    Bot 设置
-                  </Button>
-                  <Button
-                    variant="outline"
-                    disabled={control.isPending || bot.lifecycle === 'archived'}
-                    onClick={() => control.mutate({ action: bot.spec.autonomy_enabled ? 'pause_autonomy' : 'resume_autonomy' })}
-                  >
-                    {bot.spec.autonomy_enabled ? '暂停主动跟进' : '开启主动跟进'}
-                  </Button>
-                  {!bot.is_primary && bot.lifecycle !== 'archived' ? (
-                    <Button variant="outline" disabled={control.isPending} onClick={() => control.mutate({ action: 'set_primary' })}>
-                      设为主幕僚
-                    </Button>
-                  ) : null}
-                  <Button
-                    variant="outline"
-                    onClick={() => {
-                      setDrawer(false);
-                      onCreate();
-                    }}
-                  >
-                    <Plus size={16} />
-                    新建 Bot
-                  </Button>
-                </div>
-                <div className="bot-actions">
-                  <Button variant="outline" onClick={() => setTab('decisions')}>我的决定</Button>
-                  <Button variant="outline" onClick={() => setTab('memory')}>记忆</Button>
+
+                <div className="bot-settings-hub">
+                  <h3 className="bot-group-eyebrow">规则与记忆</h3>
+                  <div className="bot-settings-group">
+                    <button
+                      type="button"
+                      className="bot-settings-row"
+                      aria-labelledby="bot-settings-decisions-title"
+                      aria-describedby="bot-settings-decisions-desc"
+                      onClick={() => setTab('decisions')}
+                    >
+                      <span className="bot-settings-row-icon" aria-hidden="true">
+                        <ShieldCheck size={16} />
+                      </span>
+                      <span className="bot-settings-row-copy">
+                        <strong id="bot-settings-decisions-title">我的决定</strong>
+                        <small id="bot-settings-decisions-desc">同类事项自动处理规则与已排除的不做清单</small>
+                      </span>
+                      <span className="bot-settings-row-meta" aria-hidden="true">
+                        <span className="bot-pill-count" data-muted={!enabledDecisions || undefined}>
+                          {enabledDecisions ? `${enabledDecisions} 条生效` : view.decisions.length ? `${view.decisions.length} 条` : '0'}
+                        </span>
+                        <ChevronRight size={15} className="bot-settings-row-arrow" />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="bot-settings-row"
+                      aria-labelledby="bot-settings-memory-title"
+                      aria-describedby="bot-settings-memory-desc"
+                      onClick={() => setTab('memory')}
+                    >
+                      <span className="bot-settings-row-icon" aria-hidden="true">
+                        <Brain size={16} />
+                      </span>
+                      <span className="bot-settings-row-copy">
+                        <strong id="bot-settings-memory-title">记忆</strong>
+                        <small id="bot-settings-memory-desc">仅对当前席位生效的研究口径与关注边界</small>
+                      </span>
+                      <span className="bot-settings-row-meta" aria-hidden="true">
+                        <span className="bot-pill-count" data-muted={!activeMemoriesCount || undefined}>
+                          {activeMemoriesCount ? `${activeMemoriesCount} 条` : '0'}
+                        </span>
+                        <ChevronRight size={15} className="bot-settings-row-arrow" />
+                      </span>
+                    </button>
+                  </div>
                 </div>
                 </>) : null}
                 {tab === 'decisions' ? (<>
@@ -2037,6 +2164,79 @@ function BotEditor({
   );
 }
 
+function parseWorkObjective(raw: string) {
+  const normalized = raw.trim();
+  if (!normalized) return { brief: '', supplements: [] as string[] };
+  const parts = normalized.split(/\n+\s*用户补充[：:]\s*/);
+  const brief = parts[0]?.trim() ?? '';
+  const supplements = parts
+    .slice(1)
+    .map(item => item.trim())
+    .filter(Boolean)
+    .filter((item, index, list) => index === 0 || item !== list[index - 1]);
+  return { brief, supplements };
+}
+
+function WorkObjective({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const { brief, supplements } = parseWorkObjective(text);
+  const isLong = brief.length > 92 || brief.split('\n').length > 2;
+  if (!brief && !supplements.length) return null;
+  return (
+    <div className="bot-work-brief-group">
+      {brief ? (
+        <div className="bot-work-brief-wrap">
+          <p className="bot-work-objective" data-clamped={isLong && !expanded ? 'true' : undefined}>
+            {brief}
+          </p>
+          {isLong ? (
+            <button
+              type="button"
+              className="bot-work-expand-toggle"
+              aria-expanded={expanded}
+              onClick={() => setExpanded(current => !current)}
+            >
+              {expanded ? '收起委托' : '展开委托'}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      {supplements.length ? (
+        <ul className="bot-work-supplements" aria-label="补充要求">
+          {supplements.map((item, index) => (
+            <li key={index} className="bot-work-supplement-item">
+              <span className="bot-work-supplement-tag">补充</span>
+              <span className="bot-work-supplement-text">{item}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+function WorkOutcome({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = text.length > 220 || text.split('\n').length > 5;
+  return (
+    <div className="bot-work-outcome-wrap">
+      <div className="bot-work-outcome" data-collapsed={isLong && !expanded ? 'true' : undefined}>
+        <Prose text={text} />
+      </div>
+      {isLong ? (
+        <button
+          type="button"
+          className="bot-work-expand-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(current => !current)}
+        >
+          {expanded ? '收起结论' : '展开完整结论'}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 function MemoryPanel({ id, memories }: { id: string; memories: Memory[] }) {
   const [content, setContent] = useState('');
   const [editing, setEditing] = useState<Memory | null>(null);
@@ -2071,6 +2271,9 @@ function MemoryPanel({ id, memories }: { id: string; memories: Memory[] }) {
           <h2>专属偏好与记忆</h2>
           <p className="bot-section-subtitle">仅对当前席位生效，用于记住你的研究口径、仓位习惯与关注边界。</p>
         </div>
+        {activeMemories.length ? (
+          <span className="bot-section-count">{activeMemories.length} 条</span>
+        ) : null}
       </div>
       <ErrorMessage error={remove.error} />
       {activeMemories.length ? (
@@ -2079,8 +2282,10 @@ function MemoryPanel({ id, memories }: { id: string; memories: Memory[] }) {
             <article className="bot-memory" key={memory.id}>
               <p>{memory.content}</p>
               <div className="bot-row-spread bot-memory-meta">
-                <small>{memory.pinned ? '你确认的记忆' : '对话中记录'}</small>
-                <div className="bot-actions">
+                <span className="bot-memory-origin" data-pinned={memory.pinned ? 'true' : undefined}>
+                  {memory.pinned ? '你确认的记忆' : '对话中记录'}
+                </span>
+                <div className="bot-actions bot-memory-actions">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -2108,7 +2313,12 @@ function MemoryPanel({ id, memories }: { id: string; memories: Memory[] }) {
             </article>
           ))}
         </div>
-      ) : null}
+      ) : (
+        <div className="bot-panel-empty bot-panel-empty-compact">
+          <Brain size={18} aria-hidden="true" />
+          <p className="bot-muted">当前席位暂无专属记忆</p>
+        </div>
+      )}
       <form
         className="bot-memory-form"
         onSubmit={e => {
@@ -2236,9 +2446,12 @@ function ArtifactView({
     <div className="bot-split-reader">
       <div className="bot-reader-nav">
         <button type="button" className="bot-reader-back" onClick={onBack}>
-          <ArrowLeft size={14} />
+          <ArrowLeft size={14} aria-hidden="true" />
           <span>{backLabel ?? (item.kind === 'artifacts' ? '返回成果列表' : '返回资料列表')}</span>
         </button>
+        <span className="bot-reader-kind-badge">
+          {item.kind === 'artifacts' ? '研究报告' : '参考资料'}
+        </span>
       </div>
       <div className="bot-reader-header">
         <h2>{query.data?.title ?? query.data?.name ?? (query.isError ? '无法读取' : '正在读取…')}</h2>
