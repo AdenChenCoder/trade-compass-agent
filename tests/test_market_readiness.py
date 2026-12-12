@@ -20,9 +20,14 @@ def row(code="600519.SH", day="20260911"):
 
 @pytest.fixture(autouse=True)
 def market_clock(monkeypatch):
+    class FixedMarketDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 9, 12, 16, tzinfo=tz)
+
     monkeypatch.setenv("TUSHARE_TOKEN", "test-token")
-    monkeypatch.setattr(providers, "_market_now", lambda: datetime(2026, 9, 12, 16))
-    monkeypatch.setattr(tushare_provider, "_market_now", lambda: datetime(2026, 9, 12, 16))
+    monkeypatch.setattr(providers, "datetime", FixedMarketDatetime)
+    monkeypatch.setattr(tushare_provider, "_market_now", FixedMarketDatetime.now)
 
 
 def test_small_paid_batch_uses_one_request_and_preserves_identity(monkeypatch):
