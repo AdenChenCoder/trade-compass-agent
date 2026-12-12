@@ -111,11 +111,8 @@ class ScheduledAgentSession:
         self._report_task = report_task
         self._premarket_report = premarket_report
         self._weekly_strategy_report = weekly_strategy_report
-        self._verify_report_grounding = job_id in {"close", "eod_review", "postmarket", "weekly"} or (
-            job_id == "premarket" and str(step_id or "").startswith("agent_briefing")
-        )
-        if verify_report_grounding is not None:
-            self._verify_report_grounding = verify_report_grounding
+        specialized = premarket_report or weekly_strategy_report or job_id == "autonomous_trading"
+        self._verify_report_grounding = specialized if verify_report_grounding is None else verify_report_grounding
         self.run_date = run_date or date.today()
         d = self.run_date.isoformat()
         if step_id:
@@ -183,6 +180,7 @@ class ScheduledAgentSession:
                 agent.output_issues = self._output_issues
                 agent.initial_evidence = self._initial_evidence
                 agent.initial_findings = self._initial_findings
+                agent.capture_task_report_completion = self.job_id.startswith("prompt-") and not self._verify_report_grounding
                 agent.report_task = self._report_task
                 agent.premarket_report = self._premarket_report
                 agent.premarket_timing = self.job_id == "premarket"
