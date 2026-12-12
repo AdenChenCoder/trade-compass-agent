@@ -31,6 +31,17 @@ fi
   tests/test_session_cold_start.py \
   tests/test_agent_simulation_flow.py \
   tests/test_report_tool_citations.py \
+  tests/report_contract_helpers.py \
+  src/trade_compass_agent/runtime/report_contract.py \
+  src/trade_compass_agent/runtime/report_audit.py \
+  src/trade_compass_agent/runtime/report_coverage.py \
+  src/trade_compass_agent/runtime/report_execution.py \
+  src/trade_compass_agent/runtime/report_publication.py \
+  tests/test_pdf_research_evidence.py \
+  src/trade_compass_agent/runtime/specialists/multi_agent/assessment.py \
+  src/trade_compass_agent/runtime/pdf_evidence.py \
+  src/trade_compass_agent/runtime/pdf_metrics.py \
+  src/trade_compass_agent/runtime/report_metrics.py \
   tests/test_tool_evidence_boundaries.py \
   tests/test_learning_archive.py \
   tests/test_review_nudge_persistence.py \
@@ -39,6 +50,7 @@ fi
   src/trade_compass_agent/llm/native_images.py \
   tests/test_debate_research_termination.py \
   tests/test_debate_incomplete_consumers.py \
+  src/trade_compass_agent/evaluation/agent_research.py \
   tests/test_memory_write_recovery.py \
   tests/test_mobile_access.py \
   tests/test_mobile_pwa.py \

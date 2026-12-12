@@ -16,7 +16,7 @@ import pytest
 from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.llm.providers import (
     ChatMessage, LLMRequest, OpenAIChatClient, create_llm_provider, llm_maintenance_mode, llm_request_deadline,
-    _remaining_request_time, LLMExecutionCancelled,
+    _remaining_request_time, LLMExecutionCancelled, llm_reasoning_mode,
 )
 from trade_compass_agent.ops.job_definition import JobDefinition, JobRegistry, StepOutput
 from trade_compass_agent.ops.job_executor import JobExecutor
@@ -61,6 +61,69 @@ def test_maintenance_uses_closed_thinking_template_in_raw_endpoint(monkeypatch, 
     assert body["prompt"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     assert "<|im_start|>system\n整理<|im_end|>" in body["prompt"]
     assert body["stream"] is True and body["max_tokens"] == 4096
+
+
+@pytest.mark.parametrize('model', ['qwen3.6-35b-a3b', 'qwen3.8-27b'])
+@pytest.mark.parametrize('parent_cap,expected', [(None, 8192), (4096, 4096)])
+def test_semantic_review_uses_chat_reasoning_with_original_output_cap_and_restores_formatting(monkeypatch, tmp_path, model, parent_cap, expected):
+    from contextlib import nullcontext
+    requests = []
+    def handler(request):
+        requests.append(request)
+        choices = ({'index': 0, 'delta': {'reasoning_content': 'private review'}, 'finish_reason': None},
+                   {'index': 0, 'delta': {'content': '{"reviews":[]}'}, 'finish_reason': 'stop'})
+        if request.url.path == '/v1/completions':
+            choices = ({'index': 0, 'text': '{}', 'finish_reason': 'stop'},)
+        return httpx.Response(200, text=_sse(*choices), headers={'content-type': 'text/event-stream'})
+    monkeypatch.setattr('trade_compass_agent.llm.providers._usage_http_client',
+                        lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    client = OpenAIChatClient(model=model, api_key='unit', name='lmstudio',
+                             base_url='http://localhost:1234/v1', usage_db_path=tmp_path/'usage.db')
+    normal_limit = client.response_token_limit
+    with llm_reasoning_mode(max_tokens=parent_cap) if parent_cap is not None else nullcontext():
+        with llm_maintenance_mode(max_tokens=2048):
+            with llm_reasoning_mode(max_tokens=8192):
+                result = client.complete([ChatMessage(role='user', content='核对事实与身份')])
+            client.complete([ChatMessage(role='user', content='整理格式')])
+    client.complete([ChatMessage(role='user', content='普通任务')])
+    assert result.content == '{"reviews":[]}' and 'private review' not in result.content
+    bodies = [json.loads(request.content) for request in requests]
+    assert requests[0].url.path == '/v1/chat/completions' and bodies[0]['max_tokens'] == expected
+    assert bodies[0]['temperature'] == 1.0
+    assert bodies[0]['presence_penalty'] == (0.0 if 'qwen3.8' in model else 1.5)
+    assert requests[1].url.path == '/v1/completions' and bodies[1]['max_tokens'] == 2048
+    assert requests[2].url.path == '/v1/chat/completions' and bodies[2]['max_tokens'] == normal_limit
+    assert bodies[2]['temperature'] == 1.0
+    assert bodies[2]['presence_penalty'] == (0.0 if 'qwen3.8' in model else 1.5)
+
+
+@pytest.mark.parametrize('reasoning', [False, True])
+@pytest.mark.parametrize('partial', ['', '{"reviews":['])
+def test_output_limit_retains_safe_cause_and_never_accepts_partial_audit_or_replays_request(monkeypatch, tmp_path, reasoning, partial):
+    from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, LLMOutputLimitError
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, text=_sse(
+            {'index': 0, 'delta': {'reasoning_content': 'private thought' if reasoning else None, 'content': partial}, 'finish_reason': None},
+            {'index': 0, 'delta': {}, 'finish_reason': 'length'}), headers={'content-type': 'text/event-stream'})
+    monkeypatch.setattr('trade_compass_agent.llm.providers._usage_http_client',
+                        lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    client = OpenAIChatClient(model='qwen3.6-35b-a3b', api_key='unit', name='lmstudio',
+                             base_url='http://localhost:1234/v1', usage_db_path=tmp_path/'usage.db', max_retries=2)
+    with pytest.raises(LLMIncompleteResponseError if reasoning and not partial else LLMOutputLimitError) as captured:
+        with llm_reasoning_mode(max_tokens=8192):
+            client.complete([ChatMessage(role='user', content='核对事实')])
+    error = captured.value.__cause__ if isinstance(captured.value, LLMIncompleteResponseError) else captured.value
+    assert isinstance(error, LLMOutputLimitError)
+    assert error.output_limit == 8192 and error.final_content_chars == len(partial)
+    assert error.reasoning_started is reasoning and len(requests) == 1
+    assert 'private thought' not in str(error)
+    if partial:
+        assert partial not in str(error)
+    import pickle
+    restored = pickle.loads(pickle.dumps(error))
+    assert isinstance(restored, LLMOutputLimitError) and restored.__dict__ == error.__dict__
 
 
 @pytest.mark.parametrize("model", ["qwen3.5-35b-a3b", "qwen3.8-27b"])
@@ -491,15 +554,20 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
     stopped = threading.Event()
 
     job = JobDefinition(id="probe", name="probe", description="", schedule="", workflow_id="postmarket_archive",
-                        agent_session="probe", trading_day_only=False, timeout_seconds=.25)
+                        agent_session="probe", trading_day_only=False, timeout_seconds=2)
 
     async def run():
         event_loop = asyncio.get_running_loop()
         started = asyncio.Event()
+        acknowledged = threading.Event()
 
         def resolve(*_args, **_kwargs):
             event_loop.call_soon_threadsafe(started.set)
             try:
+                # Require a round trip to the loop while the resolver is still running.
+                assert acknowledged.wait(1)
+                remaining = _remaining_request_time()
+                assert remaining is not None and 0 < remaining <= job.timeout_seconds
                 while True:
                     _remaining_request_time()
                     time.sleep(.005)
@@ -508,6 +576,7 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
 
         async def poll():
             await started.wait()
+            acknowledged.set()
             return not stopped.is_set()
 
         reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")

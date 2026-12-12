@@ -270,6 +270,7 @@ def test_batch_import_rechecks_execution_budget_at_each_commit(execution, monkey
 
 
 @pytest.mark.parametrize('reference', ['attachment', 'previous_reply'])
+@pytest.mark.usefixtures("structured_report_model")
 def test_explicit_reference_reaches_judge_and_receipt_through_agent_loop(execution, monkeypatch, reference):
     from trade_compass_agent.llm.providers import ToolCall
     from trade_compass_agent.runtime.loop import AgentLoop
@@ -305,7 +306,7 @@ def test_explicit_reference_reaches_judge_and_receipt_through_agent_loop(executi
     monkeypatch.setattr(AgentLoop, '_maybe_background_review', lambda *a, **k: None)
     result = AgentLoop(config=stack.config, stack=stack, session_store=sessions).run_turn(
         message, session_id=session.session_id, attachments=attachments)
-    assert '已同步' in result.summary and len(fills(stack)) == 1
+    assert '已成交' in result.summary and len(fills(stack)) == 1
     restored = sessions.load(session.session_id)
     receipt = next(json.loads(m.content) for m in restored.messages if m.role == 'tool')
     assert receipt['user_authorization']['instruction'] == message

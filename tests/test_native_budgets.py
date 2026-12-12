@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+
 from test_native_agents import FAKE_CODEX
 from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.llm.native import NativeAgentClient
@@ -14,6 +15,8 @@ from trade_compass_agent.llm.native_session import NativeConversation
 from trade_compass_agent.llm.providers import ChatMessage, check_execution_active, llm_request_deadline
 from trade_compass_agent.runtime.exceptions import AgentUnavailableError, TurnInterruptedError
 from trade_compass_agent.runtime.loop import AgentLoop
+
+pytestmark = pytest.mark.usefixtures("structured_report_model")
 
 
 @pytest.fixture
@@ -46,7 +49,7 @@ def test_tool_budget_summarizes_receipts_and_preserves_history(budget_config, mo
     events = []
     loop = AgentLoop.from_config(budget_config, on_event=events.append)
     response = loop.run_turn("比较已有日线，未完成的部分请说明")
-    assert response.summary.startswith("原生回答") and not response.interrupted
+    assert response.verification["execution"] == "incomplete" and not response.interrupted
     assert response.degraded and "任务未全部完成" in response.summary
     assert any("工具预算" in warning for warning in response.warnings)
     session = loop.session_store.load(response.session_id)

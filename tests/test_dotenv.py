@@ -55,3 +55,8 @@ def test_load_project_dotenv_uses_installed_user_home(
         load_project_dotenv()
 
     assert os.environ.get("DEEPSEEK_API_KEY") == "installed-home"
+
+
+@pytest.fixture(autouse=True)
+def explicit_environment_file_is_tested_separately(monkeypatch):
+    monkeypatch.delenv("TRADE_COMPASS_ENV_FILE", raising=False)

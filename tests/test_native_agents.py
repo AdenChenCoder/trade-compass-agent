@@ -8,11 +8,14 @@ from dataclasses import replace
 
 import pytest
 
+
 from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.llm.native import NativeAgentClient
 from trade_compass_agent.llm.providers import ChatMessage, create_chat_client, create_llm_provider
 from trade_compass_agent.runtime.exceptions import AgentUnavailableError, TurnInterruptedError
 from trade_compass_agent.runtime.loop import AgentLoop
+
+pytestmark = pytest.mark.usefixtures("structured_report_model")
 
 
 # A real child process exercises framing, callbacks, cancellation and cleanup.
@@ -148,7 +151,7 @@ def test_native_turn_uses_business_tools_and_retains_history_after_restart(nativ
     events = []
     loop = AgentLoop.from_config(native_config, on_event=events.append)
     result = loop.run_turn("查询茅台行情")
-    assert "基于工具结果" in result.summary
+    assert "基于工具结果" in result.summary and result.verification["status"] == "not_reviewed"
     session = loop.session_store.load(result.session_id)
     tools = [m for m in session.messages if m.role == "tool"]
     assert len(tools) == 1 and tools[0].name == "get_bars"
@@ -395,8 +398,10 @@ def test_native_agent_cannot_bypass_trade_authorization(native_config, monkeypat
 def test_native_scheduled_session_uses_same_backend(native_config):
     from trade_compass_agent.ops.agent_session import ScheduledAgentSession
 
-    result = ScheduledAgentSession(native_config, job_id="native-check").run("查询行情", timeout=5)
-    assert "工具结果" in result
+    session = ScheduledAgentSession(native_config, job_id="native-check")
+    result = session.run("查询行情", timeout=5)
+    assert "工具结果" in result and session.verification["status"] == "not_reviewed"
+    assert session.verification["execution"] == "completed"
 
 
 def test_native_cancellation_and_timeout_clean_up(native_config, monkeypatch):
@@ -526,7 +531,7 @@ def test_resume_auth_failure_is_not_hidden_by_new_thread_or_turn_retry(native_co
     frames = [json.loads(line) for line in protocol.read_text().splitlines()]
     assert sum(f.get('method') == 'thread/start' for f in frames) == 1
     assert sum(f.get('method') == 'turn/start' for f in frames) == 1
-    assert any('基于工具结果' in m.content for m in loop.session_store.load(first.session_id).messages)
+    assert any(m.content == first.summary for m in loop.session_store.load(first.session_id).messages)
 
 
 @pytest.mark.parametrize('change', ['model', 'history', 'cancel'])
