@@ -207,11 +207,13 @@ def test_rejected_stale_flow_cannot_enter_memory_but_corrected_write_succeeds():
     tools = SimpleNamespace(execute=lambda name, args: writes.append(args) or '{"status":"saved"}')
     wrong = ToolCall("bad", "write_memory", json.dumps({"scope": "trade-log",
                      "content": "行业资金净流入：电子信息162亿 [get_fund_flow]"}))
-    result = _execute_tool_calls([wrong], tools, None, FLOW, "2026-10-26")
+    from functools import partial
+    from report_contract_helpers import publish_facts
+    result = _execute_tool_calls([wrong], tools, None, FLOW, "2026-10-26",
+                                 memory_report=partial(publish_facts, invalid_ref=True))
     assert json.loads(result["bad"])["fact_check_failed"] and not writes
     right = ToolCall("good", "write_memory", json.dumps({"scope": "trade-log",
                      "content": "行业资金净流入：金融行业18.44亿 [get_fund_flow]"}))
-    from report_contract_helpers import publish_facts
     assert json.loads(_execute_tool_calls([right], tools, None, FLOW, "2026-10-26", memory_report=publish_facts)["good"])["status"] == "saved"
     assert len(writes) == 1
 
