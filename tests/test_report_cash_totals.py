@@ -156,7 +156,7 @@ def test_cash_total_repair_receives_account_facts_without_replaying_tools(tmp_pa
         llm=LLMConfig(provider="disabled"),
         agent=AgentConfig(learning_enabled=False, llm_session_titles=False),
     )
-    result = loop.AgentLoop.from_config(config).run_turn(
+    result = loop.AgentLoop.from_config(config, verify_report_grounding=True).run_turn(
         "只核对可用资金", session_id="scheduler-cash-total"
     )
     assert "709888.58" in result.summary and not report_issues(result.summary, facts())
