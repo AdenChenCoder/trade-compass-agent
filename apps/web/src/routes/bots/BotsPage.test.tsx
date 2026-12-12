@@ -329,9 +329,26 @@ it('renders concise animated live activity with work context and elapsed time wh
   await act(async () => openWorkBtn.click());
   expect(container.querySelector('.bot-drawer')).not.toBeNull();
 });
-it('shows a floating top-right overview card and opens a non-modal split pane while keeping chat interactive', async () => {
+it('shows the four newest configured works with their states and keeps the work pane accessible', async () => {
+  const work = (id: string, title: string, state: string, day: number, fields: Partial<api.Work> = {}): api.Work => ({
+    id, title, state, objective: title, revision: 1, outcome: '',
+    created_at: `2026-12-0${day}T02:00:00Z`, updated_at: '2026-12-07T03:00:00Z',
+    ...fields,
+  });
   const view: api.Snapshot = {
     ...snapshot,
+    work: [
+      work('old', '更早设置的工作', 'completed', 1, { updated_at: '2026-12-08T02:00:00Z' }),
+      work('w1', '策略核对', 'completed', 4, { evidence_state: 'partial' }),
+      work('w2', '每周复查', 'waiting_source', 6, { next_review_at: '2026-12-09T02:00:00Z' }),
+      work('w3', '已取消的跟进', 'cancelled', 3),
+      work('occurrence', '盯盘触发的执行', 'active', 7, { responsibility_id: 'watch' }),
+    ],
+    responsibilities: [
+      { id: 'watch', revision: 1, created_at: '2026-12-05T02:00:00Z', state: 'active', spec: {
+        objective: '跟踪黄金走势', trigger: { kind: 'price_condition', symbol: '000001', comparison: 'price_above', threshold: 10 },
+      } },
+    ],
     artifacts: [{ id: 'a1', title: '轮动复盘报告', revision: 1, work_id: 'w1', evidence_state: 'validated', created_at: '2026-12-05T02:00:00Z' }],
     decisions: [{ id: 'd1', revision: 1, kind: 'standing_decision', user_quote: '默认 20 日窗口', enabled: true }],
   };
@@ -339,25 +356,43 @@ it('shows a floating top-right overview card and opens a non-modal split pane wh
     bots: [bot], runtime: { running: true, model_configured: true, automatic: true },
   }) as never);
   await render();
-  const hud = container.querySelector('.bot-hud-card')!;
-  expect(hud).not.toBeNull();
-  expect(hud.textContent).toContain('1 份');
-  expect(hud.textContent).toContain('1 条生效');
-  const decisionsCell = [...hud.querySelectorAll<HTMLButtonElement>('.bot-hud-cell')].find(b => b.textContent?.includes('我的决定'))!;
-  await act(async () => decisionsCell.click());
+  const overview = container.querySelector<HTMLElement>('aside[aria-label="运行概览"]')!;
+  expect([...overview.querySelectorAll('li')].map(row => [...row.children].map(cell => cell.textContent))).toEqual([
+    ['每周复查', '等待下次复查'],
+    ['跟踪黄金走势', '已启用'],
+    ['策略核对', '部分待核实'],
+    ['已取消的跟进', '已停止'],
+  ]);
+  expect(overview.textContent).not.toMatch(/工作与职责|实验模拟仓|研究报告|我的决定/);
+  await act(async () => overview.querySelector<HTMLButtonElement>('button[aria-label="收起概览小窗"]')!.click());
+  expect(overview.querySelector('ul')).toBeNull();
+  await act(async () => overview.querySelector<HTMLButtonElement>('button[title="展开概览小卡片"]')!.click());
+  expect(overview.querySelectorAll('li')).toHaveLength(4);
+  await act(async () => overview.querySelector<HTMLButtonElement>('button[aria-label="Bot 工作与设置"]')!.click());
   const pane = container.querySelector('.bot-split-pane.bot-drawer')!;
-  expect(pane).not.toBeNull();
   expect(pane.getAttribute('aria-modal')).toBe('false');
-  expect(pane.textContent).toContain('默认 20 日窗口');
-  // Main chat composer remains live and editable while split pane is open
+  expect(pane.textContent).toContain('更早设置的工作');
+  expect(pane.textContent).toContain('盯盘触发的执行');
   const input = container.querySelector('textarea')!;
   await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '边看右侧决定边继续对话');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, '查看工作时继续对话');
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
-  expect(input.value).toBe('边看右侧决定边继续对话');
-  // Switch to empty work tab -> pointless pause-all button is hidden
-  const workTab = [...pane.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(t => t.textContent === '工作')!;
-  await act(async () => workTab.click());
-  expect(pane.textContent).not.toContain('暂停全部工作');
+  expect(input.value).toBe('查看工作时继续对话');
+});
+
+it('shows an empty overview while a reply without any configured work is running', async () => {
+  const view: api.Snapshot = {
+    ...snapshot,
+    runs: [{ run_id: 'reply', work_id: null, purpose: 'conversation', status: 'running', error: null, created_at: '2026-12-06T02:00:00Z' }],
+  };
+  vi.mocked(api.botApi).mockImplementation(async (path='') => (path ? view : {
+    bots: [bot], runtime: { running: true, model_configured: true, automatic: true },
+  }) as never);
+  await render();
+  const overview = container.querySelector<HTMLElement>('aside[aria-label="运行概览"]')!;
+  expect(overview.textContent).toContain('暂无工作');
+  expect(overview.querySelector('ul')).toBeNull();
+  await act(async () => overview.querySelector<HTMLButtonElement>('button[aria-label="Bot 工作与设置"]')!.click());
+  expect(container.querySelector('.bot-drawer')?.textContent).not.toContain('暂停全部工作');
 });
