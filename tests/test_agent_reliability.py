@@ -116,7 +116,7 @@ def test_consumer_publishes_matching_fill_and_retracted_history_without_replayin
     monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(stream_complete=lambda *args, **kwargs: completions.pop(0)))
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
     monkeypatch.setattr(ToolRegistry, "execute", execute)
-    result = loop.AgentLoop.from_config(config).run_turn("核对本轮成交与旧记忆的矛盾", session_id="scheduler-execution-quote-test")
+    result = loop.AgentLoop.from_config(config, verify_report_grounding=True).run_turn("核对本轮成交与旧记忆的矛盾", session_id="scheduler-execution-quote-test")
     assert "actual" in result.summary and "old-fake" not in result.summary and calls == ["place_paper_trade"]
     assert not result.degraded and not completions
     assert not (config.data_dir / "paper_trades.jsonl").exists()
@@ -145,7 +145,7 @@ def test_report_repair_has_no_tools_and_never_publishes_rejected_draft(tmp_path,
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
     monkeypatch.setattr(ToolRegistry, "execute", lambda self, name, args: dict(FACTS)[name])
     events = []
-    agent = loop.AgentLoop.from_config(config, on_event=events.append)
+    agent = loop.AgentLoop.from_config(config, verify_report_grounding=True, on_event=events.append)
     result = agent.run_turn("分析当前持仓", session_id="scheduler-quality-test")
     assert "凤凰传媒" in result.summary and "新华传媒" not in result.summary
     assert requests[-1]["tools"] is None
@@ -315,3 +315,40 @@ def test_local_health_check_does_not_use_system_proxy(monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: pytest.fail("system proxy path used"))
     assert probe_health("127.0.0.1", 19704) == (True, "ok")
     assert build.call_args.args[0].proxies == {}
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_ordinary_report_keeps_agent_text_and_only_records_confirmed_fills(tmp_path, monkeypatch, confirmed):
+    from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
+    from trade_compass_agent.runtime import loop
+    from trade_compass_agent.runtime.report_publication import read_owned_publication
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
+    draft = "本轮调整的考虑是降低集中度。"
+    replies = [ChatCompletion(content="", tool_calls=[ToolCall("sell", "place_paper_trade", "{}")]),
+               ChatCompletion(content=draft)]
+    calls = []
+
+    def execute(self, name, arguments):
+        calls.append(name)
+        receipt = dict(status="executed", trade_id="actual", symbol="000001", side="sell",
+                       quantity=100, account="short_stock", price=10)
+        if confirmed:
+            receipt["timestamp"] = "2026-11-10T14:00:00"
+        return json.dumps(receipt)
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(stream_complete=lambda *a, **kw: replies.pop(0)))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    monkeypatch.setattr(ToolRegistry, "execute", execute)
+    agent = loop.AgentLoop.from_config(config, report_run_id="run")
+    result = agent.run_turn("说明调整原因", session_id="scheduler-receipts")
+    assert calls == ["place_paper_trade"] and not replies
+    saved = read_owned_publication(config.data_dir, result.verification, "run")
+    assert saved["model_calls"] == 0 and saved["published_text"] == result.summary
+    assert result.summary.startswith(draft) and result.degraded is not confirmed
+    assert result.verification["status"] == ("not_reviewed" if confirmed else "incomplete")
+    assert result.verification["execution_records"][0]["status"] == ("executed" if confirmed else "unknown")
+    assert ("本轮已成交" in result.summary) is confirmed
+    assert ("尚未确认" in result.summary) is not confirmed

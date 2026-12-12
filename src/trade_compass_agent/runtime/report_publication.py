@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import hashlib
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
@@ -32,6 +33,84 @@ class Publication:
     verification: dict
     artifact: dict
     data_warnings: tuple[str, ...] = ()
+
+
+TASK_REPORT_STATUS_INSTRUCTION = (
+    "\n\n【定时报告完成状态】先写可独立阅读的报告。对照本轮任务明确要求的每项交付内容，"
+    "正文用标题、表头或文字交代数字对应的对象、指标和单位。读者应能从正文理解这些数字。"
+    "写完后按最终正文逐项核对，先补齐已有依据的漏项，正文无需展示核对过程。"
+    "最后单独一行写 <task-report-status>...</task-report-status>，标签内为 JSON 对象，只含 missing_data 和 unfinished 两个数组。"
+    "完成范围以用户本次要求为准。先判断缺少某项资料是否使本次要求无法完成。"
+    "仅按给定记录进行计算、整理或描述时，给定资料足以完成要求就直接交付，禁止扩展为额外的研究任务。"
+    "没有要求的延伸分析、背景资料和工具查询不计入缺口，正文也无需列举。"
+    "只有导致明确要求无法完成的必要资料才写入 missing_data，即使正文已经说明缺口也要写入。"
+    "资料可用但正文仍未交付的必需项目写入 unfinished。可选内容未取得不计入。"
+    "每项用一句简短的中文说明；每个数组只有在没有对应项目时才为空。"
+)
+_TASK_STATUS_OPEN = "<task-report-status>"
+_TASK_STATUS_CLOSE = "</task-report-status>"
+_TASK_STATUS_BLOCK = re.compile(r"^[ \t]*<task-report-status>([^<]*)</task-report-status>[ \t]*$", re.MULTILINE)
+_TASK_STATUS_LINE = re.compile(r"^[ \t]*</?task-report-status>[^\n]*(?:\n|$)", re.MULTILINE)
+
+
+def _read_task_report_status(draft: str) -> tuple[str, str, str, list[Finding]]:
+    """Read the agent's completion declaration without interpreting its prose."""
+    matches = list(_TASK_STATUS_BLOCK.finditer(draft))
+    body = _TASK_STATUS_BLOCK.sub("", draft).rstrip()
+    try:
+        if (len(matches) != 1 or not body.strip() or draft[matches[0].end():].strip()
+                or _TASK_STATUS_LINE.search(body)):
+            raise ValueError
+        declaration = matches[0].group(1)
+        if len(declaration) > 8000:
+            raise ValueError
+        payload = json.loads(declaration)
+        if not isinstance(payload, dict) or set(payload) != {"missing_data", "unfinished"}:
+            raise ValueError
+        if any(not isinstance(items, list) or len(items) > 12
+               or any(not isinstance(item, str) or not item.strip() or len(item) > 300
+                      or _TASK_STATUS_OPEN in item or _TASK_STATUS_CLOSE in item for item in items)
+               for items in payload.values()):
+            raise ValueError
+    except (ValueError, RecursionError):
+        # A failed metadata declaration cannot prevent the user's report from being read.
+        return _TASK_STATUS_LINE.sub("", body).rstrip(), "unknown", "available", [
+            Finding("report", "completion_unconfirmed", "报告完整度未确认。"),
+        ]
+
+    findings = [
+        Finding("data", "required_data_missing", message)
+        for message in dict.fromkeys(item.strip() for item in payload["missing_data"])
+    ]
+    findings.extend(Finding("report", "required_content_missing", message)
+                    for message in dict.fromkeys(item.strip() for item in payload["unfinished"]))
+    return (body.rstrip(), "partial" if findings else "complete",
+            "insufficient" if payload["missing_data"] else "available", findings)
+
+
+def publish_task_report(*, draft, tool_results, current_tool_results, run_scope, run_id, check_active, capture_completion=False):
+    """Deliver ordinary analysis and attach only runtime-owned execution facts."""
+    check_active()
+    receipts = []
+    for index, (tool, raw) in enumerate(tool_results):
+        digest = hashlib.sha256(raw.encode()).hexdigest()
+        identifier = hashlib.sha256(f"{run_scope}:{index}:{tool}:{digest}".encode()).hexdigest()[:24]
+        receipts.append({"id": identifier, "tool": tool, "sha256": digest, "result": raw})
+    execution = execution_evidence(current_tool_results)
+    body, report, data, findings = draft, "complete", "available", []
+    if capture_completion:
+        body, report, data, findings = _read_task_report_status(draft)
+    verification = verification_result(
+        [*execution.findings, *findings], report=report, data=data,
+        execution="unknown" if execution.findings else "completed",
+        review_status="not_requested",
+    )
+    text = body + execution.render()
+    artifact = {"schema_version": 1, "run_scope": run_scope, "run_id": run_id, "draft": draft,
+                "purpose": "task_report", "document": None, "receipts": receipts,
+                "verification": verification, "execution_records": execution.records,
+                "published_text": text, "model_calls": 0}
+    return Publication(text, verification, artifact)
 
 
 _PREMARKET_COVERAGE_RESERVE_SECONDS = 60
@@ -1036,7 +1115,7 @@ def upstream_evidence(data_dir, upstream, run_id, *, trusted_tree=False):
                     raise ValueError("changed receipt")
                 accepted.append((row["tool"], row["result"]))
             receipts.extend(accepted)
-            if artifact.get("verification", {}).get("status") != "complete":
+            if artifact.get("verification", {}).get("status") not in {"complete", "not_reviewed"}:
                 findings.append(Finding("workflow", "upstream_incomplete", "上游分析尚未完整完成", sources=(reference,)))
         except (OSError, ValueError, KeyError, TypeError):
             findings.append(Finding("data", "upstream_evidence_unavailable", "上游报告的原始依据未能核实"))
