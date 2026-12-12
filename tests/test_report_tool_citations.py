@@ -25,7 +25,7 @@ def test_real_business_tool_namespace_can_reference_its_receipt():
 
 
 @pytest.mark.parametrize("corrects", [True, False])
-def test_http_corrects_or_rejects_an_invented_tool_citation(client, monkeypatch, corrects):
+def test_http_corrects_or_rejects_an_invented_tool_citation(client, monkeypatch, corrects, structured_http_report):
     wrong = "乙方案174.20，费用差额45.45。[functions.exec 计算]"
     calls = []
 
