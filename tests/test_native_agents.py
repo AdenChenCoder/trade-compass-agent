@@ -151,7 +151,7 @@ def test_native_turn_uses_business_tools_and_retains_history_after_restart(nativ
     events = []
     loop = AgentLoop.from_config(native_config, on_event=events.append)
     result = loop.run_turn("查询茅台行情")
-    assert result.degraded and result.verification["status"] == "incomplete"
+    assert "基于工具结果" in result.summary and result.verification["status"] == "not_reviewed"
     session = loop.session_store.load(result.session_id)
     tools = [m for m in session.messages if m.role == "tool"]
     assert len(tools) == 1 and tools[0].name == "get_bars"
@@ -164,7 +164,7 @@ def test_native_turn_uses_business_tools_and_retains_history_after_restart(nativ
     assert len(prompts) == 2
     latest = prompts[-1]["input"][0]["text"]
     assert "查询茅台行情" not in latest and "解释刚才的结果" in latest
-    assert result.summary in latest or "尚无可核实" in latest
+    assert "基于工具结果" in latest
     assert len([m for m in restarted.session_store.load(result.session_id).messages if m.role == "user"]) == 2
     assert not list((native_config.data_dir / "native_agents").glob("turn-*"))
 
@@ -400,9 +400,7 @@ def test_native_scheduled_session_uses_same_backend(native_config):
 
     session = ScheduledAgentSession(native_config, job_id="native-check")
     result = session.run("查询行情", timeout=5)
-    # The protocol-only child returns prose, not a report document. Its tools
-    # still run through the native backend; publication is correctly incomplete.
-    assert "尚无可核实" in result and session.degraded
+    assert "工具结果" in result and session.verification["status"] == "not_reviewed"
     assert session.verification["execution"] == "completed"
 
 

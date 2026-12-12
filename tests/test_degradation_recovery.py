@@ -145,7 +145,7 @@ def test_valid_report_is_published_without_unnecessary_correction(tmp_path, monk
     monkeypatch.setattr(ToolRegistry, "execute", lambda *a: json.dumps({"quotes": [{"symbol": "301718", "name": "N通则"}]}))
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="disabled"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
-    result = loop.AgentLoop.from_config(config).run_turn("按原始回执写报告", session_id="regression-report")
+    result = loop.AgentLoop.from_config(config, verify_report_grounding=True).run_turn("按原始回执写报告", session_id="regression-report")
     assert "N通则" in result.summary and "1,219.04" not in result.summary and not result.degraded and not replies
     saved = (config.data_dir / "agent_sessions/regression-report.jsonl").read_text()
     assert "N通则" in saved and "分析过程中出现错误" not in saved
