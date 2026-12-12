@@ -1430,7 +1430,7 @@ class AgentLoop:
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
             final_text = publication.text + self.report_appendix + _build_provenance_footer(
-                tool_calls_log, include_tool_names=not show_turn_activity,
+                tool_calls_log, include_tool_names=not show_turn_activity and self.bot_context is None,
             )
             verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]

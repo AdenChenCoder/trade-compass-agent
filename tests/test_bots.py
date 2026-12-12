@@ -636,3 +636,27 @@ def test_configured_root_alias_is_readable_but_source_symlink_is_rejected(tmp_pa
     path.symlink_to(backup)
     with pytest.raises(BotError, match='资料路径不可用'):
         service.read_source(bot['id'], source_id)
+
+
+def test_bot_reply_keeps_internal_action_out_of_visible_history(bots, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from trade_compass_agent.bots.runtime import BotExecutor
+    from trade_compass_agent.config import AppConfig, LLMConfig
+    from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
+
+    config = AppConfig(data_dir=bots.data_dir, memory_dir=bots.memory_dir, data_provider="sample",
+                       llm=LLMConfig(provider="lmstudio", model="qwen3.6-35b-a3b"))
+    bot_id = bots.ensure_primary_bot()
+    bots.send(bot_id, MessageInput(request_id=key(), content="模拟价格从10元到11元，涨了多少？"))
+    answer = "涨了1元。"
+    reply = ToolCall("answer", "bot_decide", json.dumps({"kind": "reply", "text": answer}))
+    client = SimpleNamespace(name="test", stream_complete=lambda *args, **kw: (
+        ChatCompletion(content="", tool_calls=[reply]) if kw.get("tools", True)
+        else ChatCompletion(content='{"kind":"reply"}')
+    ))
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda *args, **kwargs: client)
+    monkeypatch.setattr("trade_compass_agent.llm.providers.create_chat_client", lambda *args, **kwargs: client)
+    BotExecutor(config, bots).execute(bots.claim("coordinate", config=config))
+    messages = BotService(bots.data_dir, bots.memory_dir).snapshot(bot_id)["messages"]
+    assert [m["content"] for m in messages if m["role"] == "assistant"] == [answer]
