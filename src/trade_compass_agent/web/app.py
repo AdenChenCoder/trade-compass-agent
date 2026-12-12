@@ -104,7 +104,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 logger.info("Scheduler started via lifespan")
 
             from trade_compass_agent.bots.runtime import BotSupervisor
-            bot_supervisor = BotSupervisor(config, automatic=not skip)
+            research_enabled = os.getenv("TRADE_COMPASS_BOT_RESEARCH_SCHEDULER", "").lower() in {"1", "true", "yes"}
+            bot_supervisor = BotSupervisor(config, automatic=not skip, research_automatic=research_enabled)
             app.state.bot_supervisor = bot_supervisor
             bot_supervisor.start()
             stack.callback(bot_supervisor.stop)

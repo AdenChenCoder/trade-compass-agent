@@ -541,3 +541,90 @@ def test_stop_during_report_read_withholds_the_result(scene, monkeypatch):
     with pytest.raises(BotError, match="已停止"):
         BotRuntimeContext(scene.service, claim).execute("bot_read_artifact", {"artifact_id": artifact_id}, None)
     assert receipts(scene)[-1]["state"] == "stopped"
+
+
+@pytest.mark.parametrize("defect", [None, "order", "order_invalid_submission", "strength", "scope_lede_missing"])
+def test_delegation_checks_opening_and_evidence_strength_with_original_author(scene, monkeypatch, defect):
+    wrong_order = defect in {"order", "order_invalid_submission"}
+    request_quote = "请先回答现有证据能支持什么"
+    note = "笔记记载营收同比增长 20%，经营现金流同比下降 30%。"
+    opening = "笔记提示营收与现金流背离，尚不足以确认增长质量正在恶化。"
+    overly_strong = "如果应收与营收增速同步，就可判定增长质量无异常。"
+    limitations = "笔记不足以确认利润下滑、收入虚增或整体增长质量恶化。单期最多提示本期不匹配。"
+    alternatives = "营运资金变化是可能解释，仍需核对现金流量表和应收账龄。"
+    content = f"请委派给上市公司复核席。{note}{request_quote}，再说明可能解释。"
+    card, sent = prepare(scene, content=content)
+    assert resolve(scene, card).status_code == 200
+    claim = scene.service.claim("work")
+    evidence = BotRuntimeContext(scene.service, claim).read_source(sent["source_ids"][1])
+    scene.service.checkpoint(claim, [("bot_read_source", encode(evidence))], Action(kind="finish_work", text=note))
+    first_turn = []
+    feedback_seen = []
+    audit_ids = []
+
+    def reply(messages, *, tools, **kwargs):
+        assert tools is None
+        payload = json.loads(messages[-1].content)
+        if "delegation_coverage_feedback" in payload:
+            assert messages[:2] == first_turn[:2] and messages[2].content == first_turn[2]
+            assert not receipts(scene)
+            feedback = payload["delegation_coverage_feedback"]
+            feedback_seen.append(feedback)
+            accepted = feedback["accepted"]["items"]
+            order = [item["id"] for item in accepted if item["type"] != "inference"]
+            order += ["judgment", "other"]
+            if defect == "order_invalid_submission":
+                if len(feedback_seen) == 1:
+                    order.reverse()
+                else:
+                    assert feedback["previous_submission_error"]["reason"] == (
+                        "author ordering did not resolve a recorded order issue")
+            revised = [{**next(item for item in accepted if item["id"] == "judgment"), "text": opening}]
+            if defect == "scope_lede_missing":
+                assert feedback["missing"]
+                revised[0]["id"] = "opening"
+                order.insert(order.index("judgment"), "opening")
+            items = revised if defect in {"strength", "scope_lede_missing"} else []
+            return ChatCompletion(content=json.dumps({"schema_version": 1, "order": order, "items": items}))
+        if "schema" in payload and "facts" in payload:
+            first = {"strength": overly_strong, "scope_lede_missing": limitations}.get(defect, opening)
+            base = json.loads(report_reply(messages, inference=first).content)
+            answer = base["items"][-1]
+            other = {**answer, "id": "other", "text": alternatives}
+            base["items"].insert(-1 if wrong_order else len(base["items"]), other)
+            raw = json.dumps(base)
+            first_turn[:] = [*messages, raw]
+            return ChatCompletion(content=raw)
+        if "audit_items" in payload:
+            audit_ids.extend(item["id"] for item in payload["audit_items"])
+        if "coverage_schema" in payload:
+            assert payload["report_request"] == content
+            items = [item for item in payload["ordered_items"] if item["type"] == "inference"]
+            order_errors = ([{"request_quote": request_quote, "preceding_id": "other", "answer_id": "judgment",
+                               "reason": "先给出其他解释，晚于用户指定的回答顺序。"}]
+                            if items[0]["id"] == "other" else [])
+            overclaims = ([{"item_id": "judgment", "assertion_quote": overly_strong,
+                            "reason": "同步只能削弱一种解释。"}] if overly_strong in payload["report"] else [])
+            missing = ([{"kind": "content", "requirement": request_quote, "reason": "开头先列局限，缺少直接回答。"}]
+                       if defect == "scope_lede_missing" and items[0]["id"] != "opening" else [])
+            return ChatCompletion(content=json.dumps({"missing": missing, "order_issues": order_errors,
+                                                      "overstated_conclusions": overclaims}))
+        return report_reply(messages)
+
+    monkeypatch.setattr("trade_compass_agent.llm.providers.create_chat_client",
+                        lambda *_: SimpleNamespace(stream_complete=reply))
+    BotExecutor(scene.config, scene.service).execute(scene.service.claim("work"))
+    assert len(feedback_seen) == (2 if defect == "order_invalid_submission" else int(defect is not None))
+    assert audit_ids.count("judgment") == (2 if defect is not None else 1)
+    if wrong_order:
+        assert feedback_seen[0]["order_issues"][0]["request_quote"] == request_quote
+    if defect == "strength":
+        assert feedback_seen[0]["overstated_conclusions"][0]["assertion_quote"] == overly_strong
+    receipt, = receipts(scene)
+    assert receipt["state"] == "verified"
+    report = scene.api.get(f"/api/bots/{scene.main}/artifacts/{receipt['artifact_id']}").json()["content"]
+    assert report.index(opening) < report.index(alternatives)
+    assert overly_strong not in report
+    if defect == "scope_lede_missing":
+        assert report.index(opening) < report.index(limitations)
+        assert audit_ids.count("opening") == 1

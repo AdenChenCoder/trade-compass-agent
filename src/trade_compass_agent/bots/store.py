@@ -2240,7 +2240,7 @@ class BotService:
             with portfolio_transaction(ledger_path):
                 self._settle_approved_order(stack, row["attention_id"])
 
-    def maintain(self, *, automatic=True, config=None):
+    def maintain(self, *, automatic=True, research_automatic=False, config=None):
         from trade_compass_agent.bots.announcement_review import PENDING, RUNNING
         from trade_compass_agent.bots.close_review import expire_queued, schedule
         from trade_compass_agent.bots.delegation import reconcile
@@ -2288,6 +2288,9 @@ class BotService:
                 db.execute("UPDATE bot_operations SET state='failed',receipt=? WHERE id=?", (encode(audit), review["id"]))
 
         self._maintain_attentions_and_conditional_orders(config=config)
+        if automatic or research_automatic:
+            with self.connect(write=True) as db:
+                tracking.release_due(self, db, now())
         if not automatic:
             return
 
@@ -2306,8 +2309,6 @@ class BotService:
                     continue
                 trigger = Trigger.model_validate_json(row["spec"])
                 if row["work_id"] and trigger.kind == "daily":
-                    if row["next_due_at"] and row["next_due_at"] <= stamp:
-                        tracking.release(self, db, row, trigger, stamp)
                     continue
                 payload = None
                 cursor = int(row["source_cursor"] or 0)
@@ -2419,6 +2420,20 @@ class BotService:
                 followup = cascades.delayed_followup(db, work, stamp) if work and not batch_id else None
                 plan = tracking.work_plan(db, work)
                 research_tracking = tracking.context(plan)
+                if research_tracking and research_tracking["recurring"]:
+                    focus = tracking.latest_focus(db, work)
+                    if focus:
+                        research_tracking["latest_focus"] = {key: focus[key] for key in ("checks", "reason")}
+                    due = db.execute(
+                        "SELECT payload FROM bot_events WHERE bot_id=? AND kind='research_review_due' "
+                        "AND json_extract(payload,'$.work_id')=? AND json_extract(payload,'$.work_revision')=? "
+                        "ORDER BY seq DESC LIMIT 1", (bot["id"], work["id"], work["revision"]),
+                    ).fetchone()
+                    if due:
+                        payload = json.loads(due["payload"])
+                        research_tracking["current_review"] = {
+                            key: payload[key] for key in ("scheduled_for", "actual_wake_at")
+                        }
                 plan_is_current = plan and (plan.get("handoff") or research_tracking) and not db.execute(
                     "SELECT 1 FROM bot_events WHERE bot_id=? AND kind='work_plan_revised' "
                     "AND json_extract(payload,'$.work_id')=? LIMIT 1", (bot["id"], work["id"]),
@@ -3116,7 +3131,8 @@ class BotService:
                 next_tracking = None
                 if offer["sessions"]:
                     reply = event["payload"].get("current_reply", event["payload"]["content"])
-                    next_tracking = {"quote": reply[:400], "review_time": offer["review_time"], "sessions": offer["sessions"]}
+                    next_tracking = {"quote": reply[:400], "review_time": offer["review_time"], "sessions": offer["sessions"],
+                                     "interval_sessions": offer.get("interval_sessions", 1)}
                 action = Action(kind="start_work", title=offer["title"], objective=offer["plan"],
                                 related_inputs=offer["related_inputs"], tracking=next_tracking)
             elif offer and action.kind not in {"reply", "offer_follow_up"}:
@@ -3171,9 +3187,11 @@ class BotService:
                 ).fetchone()
                 revised = offer and any(offer.get(key) != value for key, value in {
                     "subject": subject, "plan": action.objective, "review_time": offered.review_time, "sessions": offered.sessions,
+                    "interval_sessions": offered.interval_sessions,
                 }.items())
                 if can_research and not active_work and not pending_offer and (not recent or revised):
-                    duration = (f"我会先查一次，随后复查 {offered.sessions} 个沪深交易日。"
+                    cadence = tracking.cadence_text(offered.interval_sessions, offered.review_time)
+                    duration = (f"我会先查一次，随后{cadence}复查，共 {offered.sessions} 次。"
                                 if offered.sessions else "我会先集中核对一次。")
                     question = f"要不要我跟进「{subject}」？{action.objective.strip().rstrip('。')}。{duration}"
                     created_attention_id, _, new_attention = self._insert_attention(
@@ -3231,9 +3249,12 @@ class BotService:
                     self._event(db, bot["id"], "work_instruction", f"work-input:{work_id}:{item['event_id']}",
                                 {"work_id": work_id, "event_id": item["event_id"]}, state="consumed")
                 if action.tracking:
-                    tracking.register(db, bot["id"], work_id, action.tracking.review_time, now())
-                    span = f"接下来的 {action.tracking.sessions} 个" if action.tracking.sessions else "每个"
-                    action.text = f"已安排「{action.title}」，首轮研究已排队。\n\n{action.objective}\n\n之后在{span}沪深交易日 {action.tracking.review_time}（上海时间）复查，有实质变化时在这里更新。"
+                    planned = action.tracking
+                    tracking.register(db, bot["id"], work_id, planned.review_time, now(), interval=planned.interval_sessions)
+                    cadence = tracking.cadence_text(planned.interval_sessions, planned.review_time)
+                    total = f"，最多 {planned.sessions} 次" if planned.sessions else ""
+                    action.text = (f"已安排「{action.title}」，首轮研究已排队。\n\n{action.objective}\n\n"
+                                   f"之后{cadence}复查{total}，有实质变化时在这里更新。")
                     if not bot["spec"]["autonomy_enabled"]:
                         action.text += "\n\n当前主动跟进已暂停，恢复后继续定期复查。"
                 elif accepted_offer:
@@ -3388,6 +3409,9 @@ class BotService:
                     state = "failed"
                 if state == "completed" and claim.get("research_tracking") and tracking.has_next_review(db, work_id):
                     state = "waiting_source"
+                    if action.next_review_focus and tracking.record_focus(self, db, claim, action.next_review_focus, verification):
+                        action.text += f"\n\n下轮重点：{action.next_review_focus.checks}"
+                        action.material_change = True
                 db.execute("UPDATE bot_work_items SET state=?,outcome=?,continuation_count=?,updated_at=? WHERE id=?", (state, action.text, count, now(), work_id))
                 if state == "completed":
                     end_work_subscriptions(db, work_id)

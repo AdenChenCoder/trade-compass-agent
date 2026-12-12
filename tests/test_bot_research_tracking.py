@@ -87,3 +87,59 @@ def test_tracking_runs_now_and_on_later_market_days_until_stopped(tmp_path, monk
     reopened.maintain()
     assert reopened.claim("work") is None
     assert "next_review_at" not in reopened.snapshot(bot)["work"][0]
+
+def test_scheduled_research_retains_review_focus_across_restart(tmp_path, monkeypatch):
+    from trade_compass_agent.runtime.report_contract import verification_result
+    from trade_compass_agent.runtime.report_publication import Publication, persist_publication
+
+    clock = [datetime(2026, 12, 7, 16, 0, tzinfo=SHANGHAI)]
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(store, "datetime", Clock)
+    service = BotService(tmp_path / "data", tmp_path / "memory")
+    bot = service.ensure_primary_bot()
+    service.send(bot, MessageInput(request_id=uuid4().hex, content=GOLD_REQUEST))
+    initial = plan(GOLD_REQUEST)
+    initial["tracking"].update(interval_sessions=2, sessions=2)
+    service.finish(service.claim("coordinate"), Action.model_validate(initial))
+    work, = service.snapshot(bot)["work"]
+    claim = service.claim("work")
+    service.finish(claim, Action(kind="finish_work", text="首轮已完成。"))
+    assert work["next_review_at"].startswith("2026-12-09T07:30")
+
+    service = BotService(service.data_dir, service.memory_dir)
+    clock[0] = datetime(2026, 12, 9, 15, 29, tzinfo=SHANGHAI)
+    service.maintain(automatic=False, research_automatic=True)
+    assert service.claim("work") is None
+    clock[0] = datetime(2026, 12, 10, 10, 0, tzinfo=SHANGHAI)
+    service.maintain(automatic=False)
+    assert service.claim("work") is None
+    service.maintain(automatic=False, research_automatic=True)
+    claim = service.claim("work")
+    assert claim["research_tracking"]["current_review"]["scheduled_for"] == work["next_review_at"]
+    assert claim["work"]["id"] == work["id"]
+    service.maintain(automatic=False, research_automatic=True)
+    assert service.claim("work") is None
+
+    report = "走势与成交活跃程度背离，暂时下调信号的可信度。"
+    publication = Publication(report, verification_result([]), {
+        "schema_version": 1, "run_id": claim["run_id"],
+        "receipts": [{"tool": "get_bars", "result": '{"symbol":"518880","bars":[{"close":5}]}'}],
+    })
+    verification = {**publication.verification, **persist_publication(service.data_dir, publication)}
+    focus = {"checks": "检查收盘回落时的成交量是否仍然放大。", "reason": "当轮日线显示量价背离。"}
+    service.finish(claim, Action(kind="finish_work", text=report, next_review_focus=focus), verification=verification)
+    assert service.snapshot(bot)["work"][0]["next_review_at"].startswith("2026-12-14T07:30")
+
+    service = BotService(service.data_dir, service.memory_dir)
+    clock[0] = datetime(2026, 12, 14, 15, 30, tzinfo=SHANGHAI)
+    service.maintain(automatic=False, research_automatic=True)
+    claim = service.claim("work")
+    assert claim["work"]["id"] == work["id"]
+    assert claim["research_tracking"]["latest_focus"] == focus
+    service.finish(claim, Action(kind="finish_work", text="第二次复查已完成。"))
+    latest, = service.snapshot(bot)["work"]
+    assert latest["state"] == "completed" and "next_review_at" not in latest

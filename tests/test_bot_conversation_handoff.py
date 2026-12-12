@@ -61,7 +61,7 @@ def test_independent_talk_and_offer_leave_no_background_queue(scene, monkeypatch
     view = service.snapshot(bot)
     assert not view["work"] and not external
     assert offer["kind"] == "question"
-    assert "复查 2 个沪深交易日" in view["messages"][-1]["content"]
+    assert "每个沪深交易日 15:30（上海时间）复查，共 2 次" in view["messages"][-1]["content"]
     assert "要不要我跟进「贵州茅台」" in view["messages"][-1]["content"]
     send(service, bot, "贵州茅台的另一个风险是什么？")
     service.finish(service.claim("coordinate"), topic_offer("贵州茅台"))

@@ -29,11 +29,12 @@ logger = logging.getLogger(__name__)
 
 _TRACKING_GUIDE = (
     '只从本次原话识别用户是否明确交办持续跟踪某个对象、走势、主题或投资机会，并授权在现有能力内按需查询、分析。'
-    '「持续关注黄金走势，寻找合适的买点」已具备对象和目标，直接规划。'
+    '目标可识别时由你选择多维证据、备选解释、首次研究及后续复查重点。明确交办持续验证时先规划。'
+    '保留用户明确的时限，按证据更新节奏选择交易日间隔和复查上海时刻。'
     '频率或覆盖可以由你在只读范围内决定。对象是品类时先拟定明确、可核对的行情代理和判断方法，注明口径，不猜测现价。'
     '一次性分析、交易/自动买卖、固定阈值告警、指定收盘复查、向第三方发消息、付费或改变权限不属于这个路径。'
     '符合时提交 {"kind":"start_work","title":"工作标题","objective":"简洁的实际研究计划",'
-    '"tracking":{"quote":"逐字摘录本次原话中包含持续研究意图和对象的部分","review_time":"15:30"}}。'
+    '"tracking":{"quote":"逐字摘录本次原话中包含持续研究意图和对象的部分","review_time":"15:30","interval_sessions":1}}。'
     'review_time 为拟定的沪深交易日复查时刻（北京时间），没有必要指定其它时间时使用 15:30。'
 )
 
@@ -474,7 +475,11 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
                 "只有现有来源确实不足以继续，且该信息会改变研究目标时才提问。\n"
             )
             if tracking["recurring"]:
-                delayed += "程序根据已安排的节奏负责下次复查。\n"
+                delayed += (
+                    "程序按计划触发复查。沿用 latest_focus（若有），用新证据检验先前的判断。"
+                    "检查重点有实质变化时，在 finish_work 提交 next_review_focus 的 checks 和 reason，明确当轮依据。"
+                    "current_review 若存在，区分原定时点与实际醒来时点。"
+                )
         return (
             f"按 user_instructions、responsibility 和{source_kind}完成当前工作。结合 work_plan 选择步骤；用户原话优先。"
             "缺少会改变观点含义的定义时向用户提问。"
@@ -697,7 +702,7 @@ class BotExecutor:
                 self.service.checkpoint(claim, checkpoint.get("evidence", []), action)
                 return
             if action is None and claim.get("delegation") and response.verification:
-                self._finish_delegation_response(config, claim, response, cancelled)
+                self._finish_delegation_response(config, context, response, cancelled)
                 return
             if action is None and claim["purpose"] == "work":
                 evidence = checkpoint.get("evidence", [])
@@ -858,26 +863,26 @@ class BotExecutor:
         return None
 
 
-    def _finish_delegation_response(self, config, claim, response, cancelled):
-        from trade_compass_agent.bots.delegation import persist_report
-        from trade_compass_agent.runtime.report_publication import Publication
-
-        verification = response.verification
+    def _finish_delegation_response(self, config, context, response, cancelled):
+        claim = context.claim
         artifact = self._response_publication(claim, response, allow_evidence_gap=True)
-        checked = artifact is not None and verification["status"] == "complete"
+        action = Action(kind="finish_work", text=response.summary)
+        verification = response.verification
+        if artifact is not None and verification["status"] == "complete":
+            evidence = [(receipt["tool"], receipt["result"]) for receipt in artifact["receipts"]]
+            self._review(config, context, {"action": action.model_dump(), "evidence": evidence}, cancelled)
+            return
         if artifact is not None:
+            from trade_compass_agent.bots.delegation import persist_report
+            from trade_compass_agent.runtime.report_publication import Publication
+
             def check_active():
                 if cancelled():
                     raise LLMExecutionCancelled()
 
-            publication = Publication(response.summary, verification, artifact)
-            reference = persist_report(config.data_dir, claim, publication, check_active)
+            reference = persist_report(config.data_dir, claim, Publication(response.summary, verification, artifact), check_active)
             verification = {**verification, **reference}
-
-        # This route receives the persisted final answer of the current AgentLoop,
-        # never an action interpreted from the model's prose.
-        action = Action(kind="finish_work", text=response.summary)
-        self.service.finish(claim, action, verification=verification, degraded=not checked, config=config)
+        self.service.finish(claim, action, verification=verification, degraded=True, config=config)
 
     @staticmethod
     def _review_user_request(config, text, instructions, cancelled):
@@ -1031,7 +1036,7 @@ class BotExecutor:
         if sessions is not None and (type(sessions) is not int or not 1 <= sessions <= 20):
             return Action(kind="reply", text="这项持续研究还没安排。请确认希望持续多久。")
         tracking = {"quote": quote[:400], "sessions": sessions,
-                    **({"review_time": action.tracking.review_time} if action.tracking else {})}
+                    **(action.tracking.model_dump(include={"review_time", "interval_sessions"}) if action.tracking else {})}
         return Action.model_validate({**action.model_dump(), "tracking": tracking})
 
     @classmethod
@@ -1304,7 +1309,7 @@ class BotExecutor:
         from trade_compass_agent.llm.native import NativeAgentClient
         from trade_compass_agent.llm.providers import ChatMessage, check_execution_active, create_chat_client
         from trade_compass_agent.runtime.report_contract import Finding, Observation, incomplete, verification_result
-        from trade_compass_agent.runtime.report_coverage import CloseReviewDestination, PublicationDestination
+        from trade_compass_agent.runtime.report_coverage import CloseReviewDestination, DelegationDestination, PublicationDestination
         from trade_compass_agent.runtime.report_progress import PublicationCheckpoint
         from trade_compass_agent.runtime.report_publication import persist_publication, portfolio_account_labels, publish_report
 
@@ -1319,16 +1324,24 @@ class BotExecutor:
             if cancelled():
                 raise LLMExecutionCancelled()
 
-        def call(system, user):
+        def complete(messages):
             check()
-            messages = [ChatMessage(role="system", content=system), ChatMessage(role="user", content=user)]
             if isinstance(client, NativeAgentClient):
                 def denied(_):
                     raise BotError("tool_denied", "成果核验阶段不能执行工具")
                 response = client.run_agent(messages, tools=[], execute_tool=denied, on_delta=lambda _: None, is_cancelled=cancelled, max_calls=1)
             else:
                 response = client.stream_complete(messages, tools=None, on_delta=lambda _: None, is_cancelled=cancelled)
+            check()
             return response.content or ""
+
+        def call(system, user):
+            return complete([ChatMessage(role="system", content=system), ChatMessage(role="user", content=user)])
+
+        def continue_author(system, user, submission, feedback):
+            return complete([ChatMessage(role=role, content=content) for role, content in (
+                ("system", system), ("user", user), ("assistant", submission), ("user", feedback),
+            )])
 
         evidence = _unwrap_bot_evidence(checkpoint["evidence"])
         if close := context.claim.get("close_review"):
@@ -1427,7 +1440,12 @@ class BotExecutor:
         from trade_compass_agent.bots.followup_report import followup_document
 
         destination = followup_destination(self.service, context.claim)
-        if destination is None and (action.study or context.claim.get("delegation")):
+        if context.claim.get("delegation"):
+            from trade_compass_agent.bots.delegation import original_request
+
+            destination = DelegationDestination(bot_id=context.claim["bot"]["id"], work_id=context.claim["work"]["id"],
+                                                report_request=original_request(self.service, context.claim))
+        elif destination is None and action.study:
             destination = PublicationDestination(bot_id=context.claim["bot"]["id"], work_id=context.claim["work"]["id"])
 
         def save_progress(state):
@@ -1461,7 +1479,8 @@ class BotExecutor:
             if publication is None:
                 publication = publish_report(**publication_args, prepared_document=prepared, progress=progress,
                     on_checkpoint=save_progress if action.study else None,
-                    separate_observations=lab_receipt_report and action.study is None)
+                    separate_observations=lab_receipt_report and action.study is None,
+                    continue_author=continue_author if context.claim.get("delegation") else None)
                 if daily_check is not None:
                     publication.artifact["saved_daily_coverage_review"] = daily_check
         except PublicationCheckpoint as saved:
@@ -1494,7 +1513,7 @@ class BotExecutor:
         action.text = publication.text
         verification = publication.verification
         if (action.study or file_lab_report or context.claim.get("lab_trade_review")
-                or context.claim.get("event_batch") or context.claim.get("delegation")
+                or context.claim.get("event_batch") or context.claim.get("delegation") or context.claim.get("research_tracking")
                 or (context.is_task_research and verification.get("status") == "complete")):
             verification = {**verification, **reference}
         if action.study:
@@ -1506,8 +1525,9 @@ class BotExecutor:
 class BotSupervisor:
     """Two work slots + two short coordination slots, database claims across processes."""
 
-    def __init__(self, config, *, automatic=True):
+    def __init__(self, config, *, automatic=True, research_automatic=False):
         self.config, self.automatic = config.for_bot(), automatic
+        self.research_automatic = automatic or research_automatic
         self.service = BotService(config.data_dir, config.memory_dir)
         self.executor = BotExecutor(self.config, self.service)
         self.stop_event = threading.Event()
@@ -1541,6 +1561,7 @@ class BotSupervisor:
         return {
             "running": bool(self.thread and self.thread.is_alive()),
             "automatic": self.automatic,
+            "research_automatic": self.research_automatic,
             "model_configured": self.config.llm.provider not in {"", "disabled"},
             "last_tick": self.last_tick,
             "error": self.error,
@@ -1554,7 +1575,7 @@ class BotSupervisor:
         from trade_compass_agent.bots.signal_observations import maintain_signal_observers
         from trade_compass_agent.bots.suspension_observations import maintain_suspension_observers
 
-        self.service.maintain(automatic=self.automatic, config=self.config)
+        self.service.maintain(automatic=self.automatic, research_automatic=self.research_automatic, config=self.config)
         self.watch_plan_file_version = watch_plan_events.synchronize(
             self.config.data_dir, self.config.memory_dir, self.watch_plan_file_version,
         )
