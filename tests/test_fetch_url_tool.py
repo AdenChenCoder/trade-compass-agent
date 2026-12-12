@@ -182,3 +182,28 @@ def test_tool_fetch_url_returns_redacted_json(
     assert payload["chars"] == len("plain body")
     assert payload["reader_extract"]["reader_type"] == "webpage_reader"
     assert payload["reader_extract"]["validation_status"] in {"validated", "degraded"}
+
+
+@pytest.mark.parametrize(
+    ("hostname", "addresses", "fallback", "allowed", "n_calls"),
+    [
+        ("www.sge.com.cn", ["198.18.1.2"], ("93.184.216.34",), True, 1),
+        ("example.org", ["198.18.1.2"], ("93.184.216.34",), False, 0),
+        ("www.sge.com.cn", ["198.18.1.2", "127.0.0.1"], ("93.184.216.34",), False, 0),
+        ("www.sge.com.cn", ["198.18.1.2"], ("127.0.0.1",), False, 1),
+    ],
+)
+def test_market_fake_ip_resolution_still_rejects_private_addresses(hostname, addresses, fallback, allowed, n_calls):
+    from trade_compass_agent.runtime.tools.fetch_url import _BlockedURL, _resolve_public_ips
+
+    dns_result = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443)) for ip in addresses]
+    with (
+        patch("trade_compass_agent.runtime.tools.fetch_url.socket.getaddrinfo", return_value=dns_result),
+        patch("trade_compass_agent.runtime.tools.fetch_url._resolve_known_market_host", return_value=fallback) as resolve,
+    ):
+        if allowed:
+            assert _resolve_public_ips(hostname, 443) == fallback
+        else:
+            with pytest.raises(_BlockedURL):
+                _resolve_public_ips(hostname, 443)
+        assert resolve.call_count == n_calls

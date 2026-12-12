@@ -23,6 +23,12 @@ _DEFAULT_MAX_CHARS = 30_000
 _DEFAULT_MAX_BYTES = 1_000_000
 _DEFAULT_TIMEOUT_SECONDS = 20.0
 _DEFAULT_MAX_REDIRECTS = 5
+_REAL_DNS_SOURCES = frozenset({
+    "www.csindex.com.cn", "fred.stlouisfed.org", "www.sge.com.cn",
+    "huaan.com.cn", "www.huaan.com.cn", "query.sse.com.cn", "www.sse.com.cn",
+    "www.federalreserve.gov", "www.bls.gov", "www.chinamoney.com.cn",
+    "fund.eastmoney.com", "standardbullion.com",
+})
 
 
 class _BlockedURL(ValueError):
@@ -196,10 +202,47 @@ def _resolve_public_ips(hostname: str, port: int) -> tuple[str, ...]:
 
     if not addresses:
         raise _BlockedURL(f"hostname could not be resolved: {hostname}")
-    unsafe = [address for address in addresses if not ipaddress.ip_address(address).is_global]
-    if unsafe:
-        raise _BlockedURL("destination resolves to a non-public IP address")
+    if any(not ipaddress.ip_address(a).is_global for a in addresses):
+        # Proxy DNS can return synthetic, non-routable addresses. Known market
+        # sources may use a separately authenticated resolver. The socket still
+        # connects to a validated public IP with TLS bound to the original host.
+        if (hostname.lower() in _REAL_DNS_SOURCES
+                and all(ipaddress.ip_address(a) in ipaddress.ip_network("198.18.0.0/15") for a in addresses)):
+            addresses = _resolve_known_market_host(hostname)
+        if not addresses or any(not ipaddress.ip_address(a).is_global for a in addresses):
+            raise _BlockedURL("destination resolves to a non-public IP address")
     return addresses
+
+
+def _resolve_known_market_host(hostname: str) -> tuple[str, ...]:
+    import requests
+
+    from trade_compass_agent.llm.providers import check_execution_active
+
+    check_execution_active()
+    try:
+        response = requests.get(
+            "https://dns.google/resolve",
+            params={"name": hostname, "type": "A"},
+            timeout=(3, 5),
+            allow_redirects=False,
+        )
+        check_execution_active()
+        if response.status_code != 200:
+            return ()
+        body = response.json()
+        questions = body.get("Question") or []
+        if body.get("Status") != 0 or not any(
+            q.get("name", "").rstrip(".").lower() == hostname.lower() and q.get("type") == 1
+            for q in questions
+        ):
+            return ()
+        return tuple(dict.fromkeys(
+            str(ipaddress.IPv4Address(a["data"])) for a in body.get("Answer", [])
+            if a.get("type") == 1
+        ))
+    except (requests.RequestException, TypeError, ValueError, KeyError, AttributeError):
+        return ()
 
 
 def _request_once(parsed, addresses: tuple[str, ...], *, max_bytes: int) -> _HTTPResult:

@@ -1058,6 +1058,16 @@ class AgentLoop:
             publication = None
             verification = {}
             report_evidence = [*self.initial_evidence, *attachment_evidence, *tool_calls_log]
+            gold_has_gaps = False
+            if self.bot_context and (self.bot_context.action is None
+                    or self.bot_context.action.kind in {"reply", "finish_work"}):
+                from trade_compass_agent.bots.gold_report import finish_gold_review
+
+                rendered, gold_has_gaps = finish_gold_review(
+                    final_text, report_evidence, read_only_report_call, _check_cancelled,
+                )
+                self.bot_context.gold_review_delivered = rendered != final_text
+                final_text = rendered
             from trade_compass_agent.llm.providers import check_execution_active
 
             def publication_active():
@@ -1106,6 +1116,7 @@ class AgentLoop:
                             if self.initial_portfolio is not None else [])
             data_tool_calls = [(name, raw) for name, raw in tool_calls_log if name not in RESEARCH_TASK_NAMES and name != "bot_decide"]
             quality = assess_data_quality([*initial_data, *data_tool_calls], planning_reference_date=self.planning_reference_date)
+            quality.degraded |= gold_has_gaps
             data_warnings = list(quality.warnings)
             if publication is not None:
                 from trade_compass_agent.runtime.report_contract import Finding, incomplete, verification_result
@@ -1116,7 +1127,7 @@ class AgentLoop:
                 verification = verification_result(
                     findings, report=verification["report"],
                     execution="incomplete" if incomplete_reason else verification["execution"],
-                    data="insufficient" if (quality.degraded or verification["data"] != "available"
+                    data="insufficient" if (gold_has_gaps or quality.degraded or verification["data"] != "available"
                                             or any(finding["category"] == "data" for finding in self.initial_findings)) else "available",
                     review_status=verification["review_status"],
                     rejected_items=verification.get("rejected_items", ()),

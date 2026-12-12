@@ -12,6 +12,7 @@ from trade_compass_agent.runtime.market_stack import MarketStack
 from trade_compass_agent.runtime.tools.research import RESEARCH_TOOL_SCHEMAS, tool_strategy_research
 from trade_compass_agent.runtime.tools.dispatch import tool_dispatch_specialists
 from trade_compass_agent.bots.evidence_boundary import PUBLIC_TEXT_TOOLS
+from trade_compass_agent.runtime.tools import gold_review
 from trade_compass_agent.runtime.tools.fetch_url import tool_fetch_url
 from trade_compass_agent.runtime.tools.market import (
     tool_get_bars,
@@ -959,6 +960,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 BASE_TOOL_SCHEMAS.extend([CATALYST_CALENDAR_TOOL_SCHEMA, IDEA_GENERATION_TOOL_SCHEMA, *RESEARCH_TOOL_SCHEMAS])
 BASE_TOOL_SCHEMAS.extend(RESEARCH_TASK_SCHEMAS)
+BASE_TOOL_SCHEMAS.append(gold_review.SCHEMA)
 for _schema in BASE_TOOL_SCHEMAS:
     _function = _schema["function"]
     if _function["name"] == "emit_signal":
@@ -1148,7 +1150,7 @@ class ToolRegistry:
             return json.dumps({"error": f"Tool '{name}' is not available in this context"}, ensure_ascii=False)
         if name in RESEARCH_TASK_NAMES and self._memory_actor != "agent":
             return json.dumps({"error": "Research task management is only available in interactive conversations"})
-        if self.allowed_symbols is not None and name in {"get_bars", "get_fundamentals", "sina_realtime_quote", "search_announcements", "search_stock_news"}:
+        if self.allowed_symbols is not None and name in {"get_bars", "get_fundamentals", "sina_realtime_quote", "search_announcements", "search_stock_news", gold_review.TOOL}:
             try:
                 args = json.loads(arguments) if isinstance(arguments, str) else arguments or {}
                 value = args.get("symbols" if name == "sina_realtime_quote" else "symbol", "")
@@ -1226,6 +1228,11 @@ class ToolRegistry:
         if name == "get_strategy_research":
             return tool_strategy_research(self.stack, name, args)
 
+        if name == gold_review.TOOL:
+            return gold_review.tool_gold_etf_review_data(
+                self.stack, symbol=args.get("symbol", ""),
+                start_date=args.get("start_date", ""), end_date=args.get("end_date", ""),
+            )
         if name == "get_bars":
             return tool_get_bars(
                 self.stack,
