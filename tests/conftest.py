@@ -89,3 +89,12 @@ def structured_report_model(monkeypatch):
     def run(**kwargs):
         return publish(**{**kwargs, "call": model})
     monkeypatch.setattr(report_publication, "publish_report", run)
+
+
+@pytest.fixture()
+def structured_http_report(monkeypatch):
+    """Exercise the strict report protocol through the full HTTP transport."""
+    from functools import partial
+    from trade_compass_agent.web import agent_api
+
+    monkeypatch.setattr(agent_api, "AgentLoop", partial(agent_api.AgentLoop, verify_report_grounding=True))
