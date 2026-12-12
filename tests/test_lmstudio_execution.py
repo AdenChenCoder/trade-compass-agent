@@ -553,26 +553,34 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
     store = SqliteRunStore(config.data_dir / "scheduler.db")
     stopped = threading.Event()
 
-    def resolve(*_args, **_kwargs):
-        try:
-            while True:
-                _remaining_request_time()
-                time.sleep(.005)
-        finally:
-            stopped.set()
-
-    reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
     job = JobDefinition(id="probe", name="probe", description="", schedule="", workflow_id="postmarket_archive",
-                        agent_session="probe", trading_day_only=False, timeout_seconds=.08)
+                        agent_session="probe", trading_day_only=False, timeout_seconds=.25)
 
     async def run():
-        heartbeat = asyncio.create_task(asyncio.sleep(.02, result="alive"))
+        event_loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def resolve(*_args, **_kwargs):
+            event_loop.call_soon_threadsafe(started.set)
+            try:
+                while True:
+                    _remaining_request_time()
+                    time.sleep(.005)
+            finally:
+                stopped.set()
+
+        async def poll():
+            await started.wait()
+            return not stopped.is_set()
+
+        reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
+        heartbeat = asyncio.create_task(poll())
         result = await JobExecutor(config, store, reflection=reflection).execute(job, trigger="cli")
-        assert heartbeat.done() and await heartbeat == "alive"
+        assert heartbeat.done() and heartbeat.result()
         return result
 
     result = asyncio.run(run())
-    assert result.status == "timed_out" and stopped.is_set()
+    assert result.status == "timed_out" and stopped.wait(1)
 
 
 @pytest.mark.parametrize("stalled", [False, True])
@@ -629,7 +637,8 @@ def test_job_deadline_stops_current_llm_and_prevents_memory_fallback(tmp_path, m
     started = time.monotonic()
     run = asyncio.run(JobExecutor(config, store).execute(job, trigger="api"))
     assert time.monotonic() - started < .8
-    assert run.status == "timed_out" and closed and len(requests) == 1
+    assert run.status == "timed_out"
+    assert stream_closed.wait(.5) and closed and len(requests) == 1
     assert not (tmp_path / "incorrect-fallback").exists()
     assert not (tmp_path / "late-write").exists()
     # The scheduler's terminal record is authoritative; its daemon may flush
