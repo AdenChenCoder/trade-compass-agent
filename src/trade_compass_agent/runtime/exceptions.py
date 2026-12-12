@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 
 class AgentUnavailableError(Exception):
     """Raised when the agent runtime cannot run because LLM is required but unavailable."""
@@ -23,6 +25,27 @@ class AgentTurnError(Exception):
 
 class LLMIncompleteResponseError(AgentTurnError):
     """A completed generation contained no final answer or executable tool call."""
+
+
+class ModelRateLimited(AgentTurnError):
+    """The model service supplied a future recovery time."""
+
+    def __init__(self, until: datetime, *, provider: str, model: str = "") -> None:
+        super().__init__("模型额度暂时受限，等待恢复。")
+        self.until = until
+        self.provider = provider
+        self.model = model
+
+
+class LLMOutputLimitError(AgentTurnError):
+    """Safe generation metadata without retaining partial/private model output."""
+
+    def __init__(self, message: str = "模型已达到输出上限，未完成本轮结果", *,
+                 output_limit: int | None = None, final_content_chars: int = 0, reasoning_started: bool = False) -> None:
+        super().__init__(message)
+        self.output_limit = output_limit
+        self.final_content_chars = final_content_chars
+        self.reasoning_started = reasoning_started
 
 
 class AttachmentInputError(AgentTurnError):
