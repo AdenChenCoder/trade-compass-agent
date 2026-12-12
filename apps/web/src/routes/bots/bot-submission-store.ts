@@ -1,3 +1,4 @@
+import { clearSentSpecialist, type BotMention, type BotSpecialist } from '../../../../shared/bot-specialist';
 import type { TaskContext } from '@/lib/bot-api';
 import type { BotAttachment } from '../../../../shared/bot-attachments';
 import { transactBotDraft } from '../../../../shared/bot-draft-store';
@@ -11,6 +12,8 @@ export type BotSubmission = {
   work_id?: string;
   expected_work_revision?: number;
   reply_to_question?: QuestionReply;
+  specialist?: BotSpecialist;
+  specialist_mentions?: BotMention[];
 };
 
 export type StoredSubmission = { request: BotSubmission; rejection?: string };
@@ -54,7 +57,10 @@ export function settleSubmission(id: string, requestId: string, rejection?: stri
       } else {
         const textKey = botDraftKey(id);
         try {
-          if (localStorage.getItem(textKey) === current.request.content) localStorage.removeItem(textKey);
+          if (localStorage.getItem(textKey) === current.request.content) {
+            clearSentSpecialist(textKey, current.request.specialist ?? current.request.specialist_mentions?.[0]);
+            localStorage.removeItem(textKey);
+          }
         } catch {
           result(false);
           return;

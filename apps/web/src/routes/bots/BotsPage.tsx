@@ -1,3 +1,6 @@
+import { BotMentionHighlights, BotSpecialistLabel, useBotSpecialistPicker } from '../../../../shared/BotSpecialistPicker';
+import { botMentionText } from '../../../../shared/bot-specialist';
+import '../../../../shared/bot-specialist.css';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { useBreadcrumb } from "@/components/layout/useBreadcrumb";
 import { PageHeading } from "@/components/layout/PageHeading";
@@ -780,6 +783,9 @@ function BotStation({
                         <time dateTime={message.timestamp}>{date(message.timestamp)}</time>
                       </div>
                       <div className="bot-message-surface">
+                        {message.role === 'user' && message.metadata?.specialist && !message.content.includes(botMentionText(message.metadata.specialist)) ? (
+                          <BotSpecialistLabel specialist={message.metadata.specialist} />
+                        ) : null}
                         {notice ?? <Prose
                           text={message.content}
                           openArtifact={
@@ -914,6 +920,8 @@ function BotStation({
         <Composer
           id={id}
           inputRef={composer}
+          seats={roster}
+          allowSpecialist={Boolean(bot.is_primary && bot.lifecycle === 'active')}
           archived={bot.lifecycle === 'archived'}
           work={steer}
           workItems={view.work}
@@ -1418,6 +1426,8 @@ function BotStation({
 function Composer({
   id,
   inputRef,
+  seats,
+  allowSpecialist,
   archived,
   work,
   workItems,
@@ -1433,6 +1443,8 @@ function Composer({
 }: {
   id: string;
   inputRef: RefObject<HTMLTextAreaElement | null>;
+  seats: Bot[];
+  allowSpecialist: boolean;
   archived: boolean;
   work: { id: string; revision?: number } | null;
   workItems: Snapshot['work'];
@@ -1525,6 +1537,13 @@ function Composer({
 
   const saved = record && editingRejected !== record.request.request_id ? record : null;
   const displayedReply = saved ? saved.request.reply_to_question : work ? undefined : reply;
+  const mentionEnabled = allowSpecialist && !displayedReply && !work && !taskContext;
+  const onMentionSaveError = useCallback(() => setDraftError(new Error('Bot 点名暂时无法保存，请重新选择。')), []);
+  const mention = useBotSpecialistPicker({
+    input: inputRef, textKey: storageKey, text: content, editText, seats,
+    enabled: mentionEnabled && !saved && record !== undefined, onSaveError: onMentionSaveError,
+  });
+  const setSpecialist = mention.setSpecialist;
   questionRef.current = (card, suggestedChoice) => {
     if (record === undefined || saved || archived) return;
     const target = card ? questionReply(card) : null;
@@ -1559,10 +1578,11 @@ function Composer({
       if (!remainingText) {
         setFiles([]);
         resetReply();
+        setSpecialist(undefined);
       }
       onSentWork(sentWorkId);
     },
-    [readTextDraft, onSentWork, resetReply],
+    [readTextDraft, onSentWork, resetReply, setSpecialist],
   );
 
   const send = useMutation({
@@ -1580,7 +1600,8 @@ function Composer({
       if (next.request.request_id !== request.request_id) return { saved: next, accepted: false };
 
       try {
-        await botApi(`/${id}/messages`, 'POST', request);
+        const { specialist, ...message } = request;
+        await botApi(`/${id}/messages`, 'POST', { ...message, ...(specialist ? { specialist_id: specialist.id } : {}) });
       } catch (error) {
         if (!(error instanceof BotApiError) || ![400, 403, 404, 409, 413, 422].includes(error.status)) throw error;
         await settleSubmission(id, request.request_id, error.message);
@@ -1629,6 +1650,7 @@ function Composer({
     const request = saved.request;
     saveReply(request.content, request.reply_to_question ?? null);
     editText(request.content);
+    if (!request.specialist_mentions?.length) setSpecialist(request.specialist);
     setFiles(request.sources);
     selectTask(request.task_context);
     onSelectWork(request.work_id ? { id: request.work_id, revision: request.expected_work_revision } : null);
@@ -1667,6 +1689,7 @@ function Composer({
       ...(taskContext ? { task_context: taskContext } : {}),
       ...(work ? { work_id: work.id, expected_work_revision: workRevision } : {}),
       ...(displayedReply ? { reply_to_question: displayedReply } : {}),
+      ...(mentionEnabled && mention.submittedMentions ? { specialist_mentions: mention.submittedMentions } : {}),
     });
   }
 
@@ -1748,27 +1771,35 @@ function Composer({
         ) : null}
         <ErrorMessage error={send.error ?? fileError ?? draftError} />
         <fieldset disabled={send.isPending || (archived && !saved)}>
-          <ComposerTextarea
-            ref={inputRef}
-            aria-label="给 Bot 发消息"
-            placeholder={archived ? '恢复 Bot 后继续交流' : '输入研究问题、盯盘条件或交易想法…'}
-            value={saved?.request.content ?? content}
-            readOnly={!!saved}
-            onChange={e => {
-              saveReply(e.target.value, displayedReply ?? null);
-              editText(e.target.value);
-            }}
-            onPaste={e => {
-              if (saved || archived) return;
-              const pasted = Array.from(e.clipboardData.files);
-              if (pasted.length) {
-                e.preventDefault();
-                void selectFiles(pasted);
-              }
-            }}
-            required
-            maxLength={50000}
-          />
+          <div ref={mention.anchor} className="bot-specialist-field">
+            {mention.menu}
+            <div className="bot-mention-editor">
+              <BotMentionHighlights input={inputRef} text={content} ranges={mention.ranges} />
+              <ComposerTextarea
+                {...mention.inputProps}
+                ref={inputRef}
+                aria-label="给 Bot 发消息"
+                placeholder={archived ? '恢复 Bot 后继续交流' : '输入研究问题、盯盘条件或交易想法…'}
+                value={saved?.request.content ?? content}
+                readOnly={!!saved}
+                onChange={e => {
+                  saveReply(e.target.value, displayedReply ?? null);
+                  mention.change(e.currentTarget);
+                  if (!(e.nativeEvent as InputEvent).isComposing) mention.search(e.currentTarget);
+                }}
+                onPaste={e => {
+                  if (saved || archived) return;
+                  const pasted = Array.from(e.clipboardData.files);
+                  if (pasted.length) {
+                    e.preventDefault();
+                    void selectFiles(pasted);
+                  }
+                }}
+                required
+                maxLength={50000}
+              />
+            </div>
+          </div>
           {displayedFiles.length ? (
             <div className="bot-attachments">
               {displayedFiles.map((file, i) => (
@@ -1805,6 +1836,7 @@ function Composer({
                 />
               </label>
             ) : <span />}
+            {mention.trigger}
             {saved?.rejection ? (
               <Button
                 type="button"

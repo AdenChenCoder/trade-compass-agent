@@ -541,3 +541,145 @@ def test_stop_during_report_read_withholds_the_result(scene, monkeypatch):
     with pytest.raises(BotError, match="已停止"):
         BotRuntimeContext(scene.service, claim).execute("bot_read_artifact", {"artifact_id": artifact_id}, None)
     assert receipts(scene)[-1]["state"] == "stopped"
+
+
+def test_selected_specialist_uses_stable_id_and_current_scope(scene):
+    other = scene.service.create(CreateBot(
+        request_id=uuid4().hex, name=scene.specialist["spec"]["name"], instructions="独立核对公告原文。",
+    ))
+    route = f"/api/bots/{scene.main}/messages"
+    payload = {
+        "request_id": uuid4().hex, "content": "只根据附件核对派息方案的审批状态。",
+        "specialist_id": other["id"], "sources": [{"name": "公告原文", "content": EXCERPT}],
+    }
+    response = scene.api.post(route, json=payload)
+    assert response.status_code == 202
+    assert scene.api.post(route, json=payload).json() == response.json()
+    assert scene.api.post(route, json={**payload, "specialist_id": scene.specialist["id"]}).status_code == 409
+    message = next(row for row in view(scene)["messages"] if row["message_id"] == response.json()["message_id"])
+    assert message["content"] == payload["content"]
+    assert message["metadata"]["specialist"] == {"id": other["id"], "name": other["spec"]["name"]}
+
+    restarted = BotService(scene.config.data_dir, scene.config.memory_dir)
+    BotExecutor(scene.config, restarted).execute(restarted.claim("coordinate"))
+    card, = [item for item in view(scene)["attentions"] if item["kind"] == "delegation"]
+    assert card["payload"]["delegation"]["specialist_id"] == other["id"]
+    assert restarted.claim("work") is None
+    assert resolve(scene, card).status_code == 200
+    assert restarted.claim("work")["bot"]["id"] == other["id"]
+
+
+def test_selected_specialist_reference_alone_starts_no_delegation(scene, monkeypatch):
+    calls = []
+
+    def classify(_self, _config, payload, instructions, _cancelled):
+        calls.append((payload, instructions))
+        return {"delegate": False}
+
+    monkeypatch.setattr(BotExecutor, "_review_user_request", classify)
+    sent = scene.api.post(f"/api/bots/{scene.main}/messages", json={
+        "request_id": uuid4().hex, "content": "这位专员平时擅长什么？",
+        "specialist_id": scene.specialist["id"],
+    })
+    assert sent.status_code == 202
+    claim = scene.service.claim("coordinate")
+    executor = BotExecutor(scene.config, scene.service)
+    assert executor._delegation_request(scene.config, claim, "这位专员平时擅长什么？", lambda: False) is False
+    assert calls and "选中仅提供任务对象" in calls[0][1]
+    assert not view(scene)["attentions"]
+    assert scene.service.claim("work") is None
+
+
+def test_selected_specialist_rejects_invalid_surface_and_stale_seat(scene):
+    selection = MessageInput(
+        request_id=uuid4().hex, specialist_id=scene.specialist["id"], content="核对附件。",
+    )
+    with pytest.raises(BotError, match="已配对"):
+        scene.service.send(scene.main, selection, actor="feishu")
+    with pytest.raises(BotError, match="主 Bot"):
+        scene.service.send(scene.specialist["id"], selection, actor="web")
+    received = scene.service.send(scene.main, selection, actor="mobile_pwa")
+    scene.service.control(scene.specialist["id"], ControlInput(
+        request_id=uuid4().hex, action="archive", expected_revision=1,
+    ))
+    assert scene.service.send(scene.main, selection, actor="mobile_pwa") == received
+    with pytest.raises(BotError, match="停用"):
+        scene.service.send(scene.main, selection.model_copy(update={"request_id": uuid4().hex}))
+    BotExecutor(scene.config, scene.service).execute(scene.service.claim("coordinate"))
+    snapshot = view(scene)
+    assert not snapshot["attentions"]
+    assert "请从列表重新选择" in snapshot["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(("shape", "expected"), [
+    ("reference", []), ("repeat", [0]), ("one_to_many", [0, 0]), ("distinct", [0, 1]), ("forged", []), ("malformed", []),
+])
+def test_mention_occurrences_are_context_for_the_agent_plan(scene, monkeypatch, shape, expected):
+    other = scene.service.create(CreateBot(
+        request_id=uuid4().hex, name="策略研究员", instructions="核对策略适用条件。",
+    ))
+    seats = [scene.specialist, other]
+    named = [0] if shape == "one_to_many" else [0, 1 if shape in {"distinct", "forged"} else 0]
+    labels = ["@" + seats[i]["spec"]["name"] for i in named]
+    quotes = ["核对附件里的审批状态", "核对附件里的派息条件"]
+    text = (
+        f"📎 {labels[0]}，你能做什么？平时怎么称呼 {labels[1]}？"
+        if shape == "reference"
+        else f"📎 {labels[0]} {quotes[0]}。{' '.join(labels[1:])} {quotes[1]}。"
+    )
+    offset = 0
+    mentions = []
+    for label, index in zip(labels, named):
+        offset = text.index(label, offset)
+        mentions.append({"id": seats[index]["id"], "start": offset})
+        offset += len(label)
+    tasks = [{"specialist_id": seats[i]["id"], "quote": quotes[j]} for j, i in enumerate(expected)]
+    if shape == "forged":
+        tasks = [
+            {"specialist_id": seats[0]["id"], "quote": quotes[0]},
+            {"specialist_id": seats[1]["id"], "quote": "这是用户没有说过的范围"},
+        ]
+
+    def plan(_config, payload, _instructions, _cancelled):
+        assert payload["用户原文"] == text
+        assert [(item["id"], item["start"]) for item in payload["点名位置"]] == [
+            (mention["id"], mention["start"]) for mention in mentions
+        ]
+        return {"tasks": tasks} if shape != "malformed" else {"decision": "unreadable"}
+
+    monkeypatch.setattr(BotExecutor, "_review_user_request", staticmethod(plan))
+    route = f"/api/bots/{scene.main}/messages"
+    request = {"request_id": uuid4().hex, "content": text, "specialist_mentions": mentions}
+    stale = {**request, "specialist_mentions": [{**mentions[0], "start": 0}]}
+    assert scene.api.post(route, json=stale).status_code == 409
+    accepted = scene.api.post(route, json=request)
+    assert accepted.status_code == 202, accepted.text
+    assert scene.api.post(route, json=request).json() == accepted.json()
+    restarted = BotService(scene.config.data_dir, scene.config.memory_dir)
+    executor = BotExecutor(scene.config, restarted)
+    claim = restarted.claim("coordinate")
+    if shape == "reference":
+        assert not executor._delegation_request(scene.config, claim, text, lambda: False)
+    else:
+        executor.execute(claim)
+    if shape == "malformed":
+        assert "没能生成可确认的委派" in view(scene)["messages"][-1]["content"]
+    cards = [item for item in view(scene)["attentions"] if item["kind"] == "delegation"]
+    assert sorted((card["payload"]["delegation"]["specialist_id"], card["payload"]["delegation"]["objective"])
+                  for card in cards) == sorted((seats[i]["id"], quotes[j]) for j, i in enumerate(expected))
+    assert restarted.claim("work") is None
+    for card in cards:
+        assert resolve(scene, card).status_code == 200
+    with scene.service.connect() as db:
+        assignments = [json.loads(row[0]) for row in db.execute(
+            "SELECT payload FROM bot_events WHERE kind='delegation_assignment'"
+        )]
+    assert len(assignments) == len(expected)
+    assert {item["root_event_id"] for item in assignments} == ({accepted.json()["event_id"]} if expected else set())
+
+
+
+def test_textual_specialist_name_with_task_reaches_agent_without_command_keyword(scene):
+    text = "上市公司复核席，附件中的分红审批状态是什么？"
+    card, _ = prepare(scene, content=text)
+    assert card["payload"]["delegation"]["objective"] == text

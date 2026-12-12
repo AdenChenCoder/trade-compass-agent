@@ -1,10 +1,17 @@
+import { clearSentSpecialist, type BotMention, type BotSpecialist } from '../../shared/bot-specialist';
 import type { BotAttachment } from '../../shared/bot-attachments';
 import { transactBotDraft } from '../../shared/bot-draft-store';
 import type { QuestionReply } from '../../shared/bot-attention';
 
 export type AttachmentDraft = {
   sources: BotAttachment[];
-  request?: { id: string; text: string; reply?: QuestionReply };
+  request?: {
+    id: string;
+    text: string;
+    reply?: QuestionReply;
+    specialist?: BotSpecialist;
+    specialist_mentions?: BotMention[];
+  };
 };
 
 export const botDraftPrefix = (computerId: string) => `compass.bot-draft.v1:${computerId}:`;
@@ -35,7 +42,10 @@ export function acknowledgeAttachmentDraft(key: AttachmentDraftKey, id: string, 
       try {
         const currentText = localStorage.getItem(textKey);
         if (onlyCurrentDraft && currentText !== null && currentText !== sent.text) { result(false); return; }
-        if (currentText === sent.text) localStorage.removeItem(textKey);
+        if (currentText === sent.text) {
+          clearSentSpecialist(textKey, sent.specialist ?? sent.specialist_mentions?.[0]);
+          localStorage.removeItem(textKey);
+        }
       } catch {
         result(false);
         return;

@@ -1,3 +1,6 @@
+import { BotMentionHighlights, BotSpecialistLabel, useBotSpecialistPicker } from '../../shared/BotSpecialistPicker';
+import { botMentionText } from '../../shared/bot-specialist';
+import '../../shared/bot-specialist.css';
 import { executionLabels } from '../../shared/execution-labels';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, browserBotAttachments, RequestError } from './native';
@@ -272,6 +275,14 @@ function MobileBot({
   const previous = browserBotAttachments ? attachmentDraft?.request : submission.current;
   const pendingRequest = previous?.text === draft ? previous : undefined;
   const displayedReply = pendingRequest ? pendingRequest.reply : reply;
+  const mentionEnabled = browserBotAttachments && !!view.bot.is_primary && view.bot.lifecycle === 'active' && !displayedReply;
+  const onMentionSaveError = useCallback(() => setAttachmentSaveError(true), []);
+  const mention = useBotSpecialistPicker({
+    input: composerInput, textKey: key, text: draft, editText: editDraft, seats: roster,
+    enabled: mentionEnabled && !!attachmentDraft && !pendingRequest && !busy && !readingFiles,
+    onSaveError: onMentionSaveError,
+  });
+  const setSpecialist = mention.setSpecialist;
 
   useEffect(() => {
     if (follow.current && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
@@ -452,7 +463,10 @@ function MobileBot({
     if (!draft.trim() || busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
     const lifetime = draftLifetime.current;
     const { sources } = attachmentDraft;
-    const request = pendingRequest ?? { text: draft, id: crypto.randomUUID(), reply };
+    const request = pendingRequest ?? {
+      text: draft, id: crypto.randomUUID(), reply,
+      specialist_mentions: mentionEnabled ? mention.submittedMentions : undefined,
+    };
     setBusy(true);
     setError('');
     setFileError('');
@@ -471,9 +485,11 @@ function MobileBot({
       } else submission.current = request;
       await api(`bots/${botId}/messages`, 'POST', {
         request_id: request.id,
-        content: draft,
+        content: request.text,
         ...(sources.length ? { sources } : {}),
         ...(request.reply ? { reply_to_question: request.reply } : {}),
+        ...(request.specialist ? { specialist_id: request.specialist.id } : {}),
+        ...(request.specialist_mentions ? { specialist_mentions: request.specialist_mentions } : {}),
       });
       if (browserBotAttachments) {
         let cleared = false;
@@ -499,6 +515,7 @@ function MobileBot({
       if (draftLifetime.current === lifetime) {
         setDraft('');
         resetReply();
+        setSpecialist(undefined);
         setAttachmentDraft({ sources: [] });
         submission.current = undefined;
         refresh();
@@ -755,6 +772,9 @@ function MobileBot({
                     <strong>{message.role === 'user' ? '你' : view.bot.spec.name}</strong>
                   </div>
                   <div className="mobile-bot-bubble">
+                    {message.role === 'user' && message.metadata?.specialist && !message.content.includes(botMentionText(message.metadata.specialist)) ? (
+                      <BotSpecialistLabel specialist={message.metadata.specialist} />
+                    ) : null}
                     {notice ?? <Markdown
                       text={message.content}
                       reportRun={linkedRun}
@@ -878,16 +898,26 @@ function MobileBot({
             发送状态待确认，可直接重试。
           </p>
         ) : null}
-        <textarea
-          ref={composerInput}
-          aria-label="给 Bot 发消息"
-          value={draft}
-          onChange={event => editDraft(event.target.value)}
-          placeholder={archived ? '恢复 Bot 后继续交流' : '输入研究问题、盯盘条件或交易想法…'}
-          rows={2}
-          maxLength={50000}
-          disabled={busy || view.bot.lifecycle === 'archived'}
-        />
+        <div ref={mention.anchor} className="bot-specialist-field">
+          {mention.menu}
+          <div className="bot-mention-editor">
+            <BotMentionHighlights input={composerInput} text={draft} ranges={mention.ranges} />
+            <textarea
+              {...mention.inputProps}
+              ref={composerInput}
+              aria-label="给 Bot 发消息"
+              value={draft}
+              onChange={event => {
+                mention.change(event.currentTarget);
+                if (!(event.nativeEvent as InputEvent).isComposing) mention.search(event.currentTarget);
+              }}
+              placeholder={archived ? '恢复 Bot 后继续交流' : '输入研究问题、盯盘条件或交易想法…'}
+              rows={2}
+              maxLength={50000}
+              disabled={busy || view.bot.lifecycle === 'archived'}
+            />
+          </div>
+        </div>
         {attachmentDraft?.sources.length ? (
           <ul className="mobile-bot-attachments mobile-bot-attachment-draft" aria-label="待发送附件">
             {attachmentDraft.sources.map((file, index) => (
@@ -950,6 +980,7 @@ function MobileBot({
               />
             </label>
           ) : null}
+          {mention.trigger}
           <button
             className="primary mobile-bot-send"
             disabled={busy || readingFiles || !attachmentDraft || !draft.trim() || view.bot.lifecycle === 'archived'}
