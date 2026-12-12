@@ -97,8 +97,10 @@ it("opens the latest review before asking the user to expand earlier history", a
   await act(async () => history.querySelector("button")!.click());
   expect(history.querySelectorAll("li")).toHaveLength(6);
   expect(history.textContent).toContain(reviews[6].reason);
+  const lastReview = history.querySelector<HTMLElement>("li:last-child summary")!;
+  expect(document.activeElement).toBe(lastReview);
 
-  await act(async () => first.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  await act(async () => lastReview.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   expect(details.open).toBe(false);
   expect(document.activeElement).toBe(trigger);
   for (const text of ["查看依据", "observation:", "serve.stderr.log", "grounding"]) {
