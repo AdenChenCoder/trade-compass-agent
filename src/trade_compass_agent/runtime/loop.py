@@ -916,12 +916,25 @@ class AgentLoop:
                 )
                 return publication
 
-            issues = list(report_issues(content, full_evidence, reference_date=self.report_date))
-            if unverified_execution_claim(content, full_evidence):
-                issues.append("包含未经本轮成交流水核实的成交声明")
+            # An execution note is a record of mutations made in this turn.
+            # Portfolio snapshots and prior turns cannot supply its identity.
+            execution_note = unverified_execution_claim(content, [])
+            if execution_note:
+                from trade_compass_agent.runtime.report_execution import execution_evidence
+
+                receipts = execution_evidence([
+                    (name, raw) for name, raw in evidence
+                    if name in {"place_paper_trade", "batch_paper_trades"}
+                ])
+                fills = [row["message"] for row in receipts.records if row["status"] == "executed"]
+                issues = [] if fills else ["包含未经本轮成交流水核实的成交声明"]
+                if fills:
+                    content = "\n".join(fills)
+            else:
+                issues = list(report_issues(content, full_evidence, reference_date=self.report_date))
             review_failure = None
             review_status = "completed"
-            if not issues and self.config.llm.provider != "disabled":
+            if not execution_note and not issues and self.config.llm.provider != "disabled":
                 review_task = (
                     f"核对定时任务拟归档笔记（基准日：{self.report_date or '未指定'}）中的客观事实是否与本轮回执一致；"
                     "计划止损价、目标价与观察条件允许保留，但现状行情数值、比较方向、均线排列、快照时点、主体行为与成交结果必须与回执一致。"

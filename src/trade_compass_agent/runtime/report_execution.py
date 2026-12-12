@@ -8,7 +8,41 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
 from trade_compass_agent.runtime.report_contract import Finding
+
+
+class TradeFill(BaseModel):
+    """The shared fill identity; extra producer diagnostics are retained separately."""
+    model_config = ConfigDict(strict=True, extra="ignore", allow_inf_nan=False)
+    trade_id: str = Field(min_length=1)
+    symbol: str = Field(min_length=1)
+    account: str = Field(min_length=1)
+    side: Literal["buy", "sell"]
+    quantity: int = Field(gt=0)
+    price: float = Field(gt=0)
+    timestamp: str
+
+    @field_validator("timestamp")
+    @classmethod
+    def dated_fill(cls, value):
+        datetime.fromisoformat(value)
+        return value
+
+
+def confirmed_fill(data):
+    if not isinstance(data, dict) or data.get("status") != "executed" or any(
+        data.get(key) for key in ("error", "execution_unconfirmed", "trade_rejected")
+    ):
+        return None
+    try:
+        return TradeFill.model_validate(data).model_dump()
+    except ValidationError:
+        return None
 
 
 @dataclass
@@ -37,13 +71,13 @@ def execution_evidence(tool_results):
             try:
                 data = json.loads(raw)
                 rows = data.get("results", [])
-                if not rows:
+                if not isinstance(rows, list) or not rows or data.get("error") or data.get("execution_unconfirmed"):
                     raise ValueError("missing batch outcomes")
                 child = execution_evidence([("place_paper_trade", json.dumps(row)) for row in rows])
                 result.records.extend({**row, "receipt_index": index} for row in child.records)
                 result.findings.extend(child.findings)
                 table_receipts.extend(("place_paper_trade", json.dumps(row)) for row in rows
-                                      if row.get("status") == "executed" and row.get("timestamp"))
+                                      if confirmed_fill(row))
             except (ValueError, TypeError, AttributeError):
                 result.findings.append(Finding("execution", "outcome_unknown", "批量操作结果尚未确认，请核对账本"))
             continue
@@ -57,13 +91,12 @@ def execution_evidence(tool_results):
             data = {}
         status, message = "unknown", "操作结果尚未确认，请核对记录后再决定是否重试。"
         if name == "place_paper_trade":
-            if (data.get("status") == "executed" and data.get("trade_id")
-                    and all(key in data for key in ("symbol", "account", "side", "quantity", "price", "timestamp"))):
+            if confirmed_fill(data):
                 status = "executed"
                 side = {"buy": "买入", "sell": "卖出"}.get(data["side"], data["side"])
                 message = (f"已成交：{data['symbol']}，{side}{data['quantity']}股，成交价{data['price']}元/股，"
                            f"账户{data['account']}，{data['timestamp']}；成交编号 {data['trade_id']}。")
-                if data.get("realized_pnl_basis") == "fifo_after_entry_and_exit_fees":
+                if data.get("realized_pnl_basis") == "fifo_after_entry_and_exit_fees" and "realized_pnl" in data:
                     message += f" 本次卖出FIFO净结算盈亏{data['realized_pnl']}元（已分摊买卖费用）。"
                 table_receipts.append((name, raw))
             elif data.get("trade_rejected") is True and data.get("error"):
