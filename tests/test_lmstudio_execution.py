@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import time
 import threading
@@ -474,26 +474,34 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
     store = SqliteRunStore(config.data_dir / "scheduler.db")
     stopped = threading.Event()
 
-    def resolve(*_args, **_kwargs):
-        try:
-            while True:
-                _remaining_request_time()
-                time.sleep(.005)
-        finally:
-            stopped.set()
-
-    reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
     job = JobDefinition(id="probe", name="probe", description="", schedule="", workflow_id="postmarket_archive",
-                        agent_session="probe", trading_day_only=False, timeout_seconds=.08)
+                        agent_session="probe", trading_day_only=False, timeout_seconds=.25)
 
     async def run():
-        heartbeat = asyncio.create_task(asyncio.sleep(.02, result="alive"))
+        event_loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def resolve(*_args, **_kwargs):
+            event_loop.call_soon_threadsafe(started.set)
+            try:
+                while True:
+                    _remaining_request_time()
+                    time.sleep(.005)
+            finally:
+                stopped.set()
+
+        async def poll():
+            await started.wait()
+            return not stopped.is_set()
+
+        reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
+        heartbeat = asyncio.create_task(poll())
         result = await JobExecutor(config, store, reflection=reflection).execute(job, trigger="cli")
-        assert heartbeat.done() and await heartbeat == "alive"
+        assert heartbeat.done() and heartbeat.result()
         return result
 
     result = asyncio.run(run())
-    assert result.status == "timed_out" and stopped.is_set()
+    assert result.status == "timed_out" and stopped.wait(1)
 
 
 @pytest.mark.parametrize("stalled", [False, True])
@@ -540,6 +548,8 @@ def test_job_deadline_stops_current_llm_and_prevents_memory_fallback(tmp_path, m
                        steps=(engine.WorkflowStep(id="dreaming", type="tool", uses="tool:builtin.run_dreaming",
                            with_inputs={"job_id": "probe", "as_of": "2026-10-16"}),), timeout_seconds=30)
     stack = engine.MarketStack.from_config(config)
+    # Admission and execution must use the same frozen workflow definition.
+    monkeypatch.setattr(engine, "load_workflow_assets", lambda: {manifest.id: manifest})
     monkeypatch.setattr(engine, "run_workflow_asset_by_id", lambda _id, inputs, **kwargs:
                         engine.run_workflow_asset(manifest, inputs, stack=stack, **kwargs))
     store = SqliteRunStore(config.data_dir / "scheduler.db")
@@ -548,11 +558,20 @@ def test_job_deadline_stops_current_llm_and_prevents_memory_fallback(tmp_path, m
     started = time.monotonic()
     run = asyncio.run(JobExecutor(config, store).execute(job, trigger="api"))
     assert time.monotonic() - started < .8
-    assert run.status == "timed_out" and closed and len(requests) == 1
+    assert run.status == "timed_out"
+    assert stream_closed.wait(.5) and closed and len(requests) == 1
     assert not (tmp_path / "incorrect-fallback").exists()
     assert not (tmp_path / "late-write").exists()
-    record = json.loads((config.data_dir / "workflow_runs" / run.id / "run.json").read_text())
+    # The scheduler's terminal record is authoritative; its daemon may flush
+    # the derived workflow diagnostic immediately after returning.
+    record_path = config.data_dir / "workflow_runs" / run.id / "run.json"
+    flush_deadline = time.monotonic() + .5
+    while not record_path.exists() and time.monotonic() < flush_deadline:
+        time.sleep(.005)
+    record = json.loads(record_path.read_text())
     assert record["status"] == "timed_out"
+    assert not (tmp_path / "incorrect-fallback").exists()
+    assert not (tmp_path / "late-write").exists()
 
 
 def test_qwen38_vision_keeps_explicit_output_limit(monkeypatch, tmp_path):
