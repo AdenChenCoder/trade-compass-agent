@@ -83,9 +83,14 @@ class TestDispatchErrorBoundary:
         stack = MagicMock()
         stack.config = MagicMock()
 
+        def run_specialist(stack, name, task, **kwargs):
+            if name == "intraday_tech":
+                raise RuntimeError("LLM exploded")
+            return "analysis complete"
+
         with patch(
             "trade_compass_agent.runtime.tools.dispatch.run_specialist",
-            side_effect=[Exception("LLM exploded"), "analysis complete"],
+            side_effect=run_specialist,
         ):
             result = json.loads(tool_dispatch_specialists(
                 stack,
@@ -96,8 +101,9 @@ class TestDispatchErrorBoundary:
             ))
 
         assert len(result["results"]) == 2
-        assert "error" in result["results"][0]["output"]
+        assert "LLM exploded" in json.loads(result["results"][0]["output"])["error"]
         assert result["results"][1]["output"] == "analysis complete"
+        assert "intraday_tech" in result["incomplete_reason"]
 
     def test_invalid_tasks_type_returns_error(self):
         from trade_compass_agent.runtime.tools.dispatch import tool_dispatch_specialists
