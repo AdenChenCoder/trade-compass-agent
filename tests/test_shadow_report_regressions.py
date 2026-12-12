@@ -107,7 +107,7 @@ def test_plain_report_correction_gets_market_receipts_without_repeating_tools(tm
     monkeypatch.setattr(ToolRegistry, "execute", execute)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="disabled"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
-    agent = loop.AgentLoop.from_config(config, report_date="2026-10-26")
+    agent = loop.AgentLoop.from_config(config, verify_report_grounding=True, report_date="2026-10-26")
     response = agent.run_turn("核对当前市场", session_id="scheduler-market-correction")
     assert correct in response.summary and wrong not in response.summary
     assert reads == [tool] and len(calls) == 6  # Extraction and factual audit are read-only; no repeated business tool.

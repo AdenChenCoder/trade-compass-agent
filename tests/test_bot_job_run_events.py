@@ -9,7 +9,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
-from report_contract_helpers import report_reply
 from test_mobile_pwa import HEADERS, pair_browser, pwa as pwa
 
 from trade_compass_agent.bots import job_run_events, premarket, weekly_review
@@ -43,28 +42,15 @@ def test_custom_job_verifies_the_commission_and_exposes_unmet_requirements(pwa, 
     task = "请核对当前模拟账户的持仓数。"
     if require_cash:
         task += "同时给出总可用现金。"
-    scopes, execution_prompts = [], []
+    execution_prompts = []
 
     def complete(messages, *, tools=None, **_kwargs):
-        try:
-            payload = json.loads(messages[-1].content)
-        except (TypeError, ValueError):
-            payload = {}
-        if isinstance(payload, dict) and "coverage_schema" in payload:
-            scopes.append(payload["task"])
-            missing = []
-            if "同时给出总可用现金" in payload["task"]:
-                assert "总可用现金" not in payload["report"]
-                missing.append({"kind": "content", "requirement": "给出总可用现金", "reason": "报告缺少总可用现金"})
-            return ChatCompletion(content=json.dumps({"missing": missing}))
-        if response := report_reply(messages, metrics={"total_positions"}):
-            scopes.append(payload["task"])
-            return response
         if not execution_prompts:
             assert tools
             execution_prompts.append(messages[-1].content)
             return ChatCompletion(content=None, tool_calls=[ToolCall("holdings", "analyze_portfolio", "{}")])
-        return ChatCompletion(content="当前模拟账户的持仓数为 0 只。")
+        status = json.dumps({"missing_data": [], "unfinished": ["报告缺少总可用现金"] if require_cash else []})
+        return ChatCompletion(content=f"当前模拟账户的持仓数为 0 只。\n<task-report-status>{status}</task-report-status>")
 
     monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: SimpleNamespace(stream_complete=complete))
     db_path = config.data_dir / "scheduler.db"
@@ -76,14 +62,14 @@ def test_custom_job_verifies_the_commission_and_exposes_unmet_requirements(pwa, 
     prompt, = execution_prompts
     assert "本次任务日期" in prompt and run.id in prompt and task in prompt
     assert "当前持仓、成交或行情判断，须先以本轮工具核对" in prompt
-    assert scopes == [task, task]
+    assert "<task-report-status>" in prompt
 
     expected = "degraded" if require_cash else "completed"
     details = web.get(f"/api/jobs/runs/{run.id}")
     assert details.status_code == 200 and details.json()["status"] == run.status == expected
     verification = details.json()["step_runs"][0]["data"]["verification"]
     assert [finding["code"] for finding in verification["findings"]] == (["required_content_missing"] if require_cash else [])
-    assert "持仓数" in details.json()["analysis"]
+    assert "持仓数" in details.json()["analysis"] and "<task-report-status>" not in details.json()["analysis"]
     job_run_events.synchronize(config)
     indexed = web.get(f"/api/bots/{bot}/why", params={"date": run.finished_at.date().isoformat()}).json()
     entry, = [event for event in indexed["events"] if event["kind"] == job_run_events.KIND]
