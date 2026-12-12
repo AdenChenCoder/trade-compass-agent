@@ -992,12 +992,14 @@ def render_document(document, rendered, findings, *, labels=SECTION_LABELS):
     return "\n".join(lines).strip()
 
 
-def verification_result(findings, *, report="complete", execution="completed", data="available", rejected_items=()):
+def verification_result(findings, *, report="complete", execution="completed", data="available", rejected_items=(),
+                        review_status="completed"):
     rows = [asdict(f) if isinstance(f, Finding) else f for f in findings]
     rows = [{**row, "sources": list(row.get("sources", []))} for row in rows]
+    complete = not rows and report == "complete" and execution == "completed" and data == "available"
     result = {"schema_version": 1, "report": report, "execution": execution, "data": data,
-            "status": "complete" if not rows and report == "complete" and execution == "completed" and data == "available" else "incomplete",
-            "findings": rows}
+              "status": ("not_reviewed" if review_status == "not_requested" else "complete") if complete else "incomplete",
+              "review_status": review_status, "findings": rows}
     if rejected_items:
         rejected = [asdict(item) if isinstance(item, Finding) else item for item in rejected_items]
         result["rejected_items"] = [{**row, "sources": list(row.get("sources", []))} for row in rejected]
@@ -1005,13 +1007,14 @@ def verification_result(findings, *, report="complete", execution="completed", d
 
 
 def incomplete(result):
-    return bool(result) and result.get("status") != "complete"
+    return bool(result) and result.get("status") not in {"complete", "not_reviewed"}
 
 
 def combine_verifications(steps):
     """Aggregate typed outcomes without interpreting exception message text."""
     findings, children, rejected_items = [], {}, []
     report, execution, data = "complete", "completed", "available"
+    review_status = "completed"
     for step, output in steps.items():
         payload = output.get("data") if isinstance(output.get("data"), dict) else output
         verified = payload.get("verification") or output.get("verification")
@@ -1023,6 +1026,8 @@ def combine_verifications(steps):
             else:
                 continue
         children[step] = verified
+        if verified.get("review_status") == "not_requested" or verified.get("status") == "not_reviewed":
+            review_status = "not_requested"
         findings.extend({**row, "step_id": step} for row in verified.get("findings", []))
         rejected_items.extend({**row, "step_id": step} for row in verified.get("rejected_items", []))
         if verified.get("report") != "complete":
@@ -1034,4 +1039,5 @@ def combine_verifications(steps):
     if not children:
         return {}
     return {**verification_result(findings, report=report, execution=execution, data=data,
+                                  review_status=review_status,
                                   rejected_items=rejected_items), "steps": children}

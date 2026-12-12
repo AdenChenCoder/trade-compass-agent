@@ -193,14 +193,6 @@ def _execute_tool_calls(
                         on_finish(tc, results[tc.id])
                     continue
                 execution_arguments = json.dumps({**arguments, "content": publication.text}, ensure_ascii=False)
-        elif tc.name == "write_memory":
-            results[tc.id] = json.dumps({"error": "记忆核验未完成，未保存", "fact_check_failed": True,
-                                        "error_type": "verification_unavailable"}, ensure_ascii=False)
-            if on_receipt:
-                on_receipt(tc, results[tc.id])
-            if on_finish:
-                on_finish(tc, results[tc.id])
-            continue
         if tc.name in {"batch_get_bars", "batch_get_fundamentals", "batch_search_news"}:
             try:
                 results[tc.id] = run_with_timeout(
@@ -255,6 +247,7 @@ class AgentLoop:
     initial_findings: list[dict] = field(default_factory=list)
     report_run_id: str = ""
     report_task: str | None = None
+    capture_task_report_completion: bool = False
     premarket_report: bool = False
     premarket_timing: bool = False
     structured_output: bool = False
@@ -519,7 +512,7 @@ class AgentLoop:
         session = self.session_store.get_or_create(session_id)
         from trade_compass_agent.llm.native_session import NativeConversation
         native_conversation = None
-        publish_after_verification = session.session_id.startswith("scheduler-") or self.verify_report_grounding
+        buffer_answer = session.session_id.startswith("scheduler-") or self.verify_report_grounding
         if turn_id:
             self._emit(
                 "turn_started",
@@ -528,7 +521,7 @@ class AgentLoop:
         parsed_attachments = parse_attachments(attachments)
         attachment_evidence = [("user_statement", json.dumps({"content": att.content}, ensure_ascii=False))
                                for att in parsed_attachments if att.type == "text" and isinstance(att.content, str)]
-        publish_after_verification |= bool(attachment_evidence)
+        buffer_answer |= bool(attachment_evidence)
         native_images = ([att for att in parsed_attachments if att.type == "image"]
                          if isinstance(client, NativeAgentClient) else [])
         enriched = enrich_user_message(
@@ -551,7 +544,11 @@ class AgentLoop:
             previous_reply=next((m.content for m in reversed(history) if m.role == "assistant" and m.content), ""),
             request_id=turn_id,
         )
-        messages = context.build_messages(history, enriched)
+        model_request = enriched
+        if self.capture_task_report_completion:
+            from trade_compass_agent.runtime.report_publication import TASK_REPORT_STATUS_INSTRUCTION
+            model_request += TASK_REPORT_STATUS_INSTRUCTION
+        messages = context.build_messages(history, model_request)
         messages.extend(self.initial_tool_messages)
 
         # Phase 0: token budget check — Phase 1 trim (in ContextBuilder) + Phase 2 summarize
@@ -685,14 +682,14 @@ class AgentLoop:
             elif name == "skill_manage" and is_committed_mutation(name, arguments, result):
                 self._nudge.on_skill_write()
             section = _section_from_tool(name, result)
-            if section and not publish_after_verification:
+            if section and not buffer_answer:
                 sections.append(section)
                 self._emit("section", _section_to_dict(section))
 
         def native_delta(chunk: str) -> None:
             nonlocal final_text
             final_text += chunk
-            if not publish_after_verification:
+            if not buffer_answer:
                 self._emit("delta", {"text": chunk})
 
         tool_started: dict[str, tuple[str, float]] = {}
@@ -753,7 +750,7 @@ class AgentLoop:
             publication.verification.update(persist_publication(self.config.data_dir, publication, check_active=active))
             return publication
 
-        memory_report = validate_memory
+        memory_report = validate_memory if self.verify_report_grounding else None
 
         persisted_receipts = set()
 
@@ -789,10 +786,10 @@ class AgentLoop:
                 "place_paper_trade", "batch_paper_trades", "write_memory", "dispatch_specialists", "task_run_ledger"}
 
         def native_tool(tc) -> str:
-            nonlocal publish_after_verification
+            nonlocal buffer_answer
             _check_cancelled()
             if requires_publication(tc.name):
-                publish_after_verification = True
+                buffer_answer = True
             assistant = ChatMessage(role="assistant", tool_calls=[{
                 "id": tc.id, "type": "function",
                 "function": {"name": tc.name, "arguments": tc.arguments},
@@ -877,7 +874,7 @@ class AgentLoop:
                 def _on_delta(chunk: str) -> None:
                     nonlocal final_text
                     final_text += chunk
-                    if not publish_after_verification:
+                    if not buffer_answer:
                         self._emit("delta", {"text": chunk})
 
                 try:
@@ -911,7 +908,7 @@ class AgentLoop:
                         )
                 if effective_tool_calls:
                     if any(requires_publication(tc.name) for tc in effective_tool_calls):
-                        publish_after_verification = True
+                        buffer_answer = True
                     assistant_tool_calls = [
                         {
                             "id": tc.id,
@@ -1003,7 +1000,7 @@ class AgentLoop:
                 def _on_forced_delta(chunk: str) -> None:
                     nonlocal forced_text
                     forced_text += chunk
-                    if not publish_after_verification:
+                    if not buffer_answer:
                         self._emit("delta", {"text": chunk})
 
                 try:
@@ -1045,6 +1042,7 @@ class AgentLoop:
                     logger.exception("Forced final summary failed after tool round limit")
 
             if not final_text:
+                incomplete_reason = incomplete_reason or "未生成最终答复"
                 final_text = TOOL_ROUND_LIMIT_MESSAGE
 
             from trade_compass_agent.runtime.report_quality import assess_data_quality
@@ -1064,14 +1062,15 @@ class AgentLoop:
                 )
                 self.bot_context.gold_review_delivered = rendered != final_text
                 final_text = rendered
-            if (publish_after_verification or self.verify_report_grounding) and not self.structured_output:
+            from trade_compass_agent.llm.providers import check_execution_active
+
+            def publication_active():
+                _check_cancelled()
+                check_execution_active()
+
+            if self.verify_report_grounding and not self.structured_output:
                 self._emit("status", {"text": "正在核对报告与数据来源…", "phase": "verification"})
                 from trade_compass_agent.runtime.report_publication import portfolio_account_labels, publish_report
-                from trade_compass_agent.llm.providers import check_execution_active
-
-                def publication_active():
-                    _check_cancelled()
-                    check_execution_active()
 
                 publication = publish_report(
                     task=self.report_task or message, draft=final_text, tool_results=report_evidence,
@@ -1083,8 +1082,14 @@ class AgentLoop:
                     portfolio_account_names=portfolio_account_labels(self.config.data_dir, report_evidence)
                     if self.bot_context else None,
                 )
-                final_text = publication.text
-                verification = publication.verification
+            elif not self.structured_output:
+                from trade_compass_agent.runtime.report_publication import publish_task_report
+
+                publication = publish_task_report(
+                    draft=final_text, tool_results=report_evidence, run_scope=f"{session.session_id}:{turn_id or uuid4().hex}",
+                    run_id=self.report_run_id, current_tool_results=tool_calls_log, check_active=publication_active,
+                    capture_completion=self.capture_task_report_completion,
+                )
             elif self.structured_output and self.output_issues:
                 # Machine-readable specialist output belongs to its domain schema.
                 # Never reinterpret its JSON strings as natural-language trade claims.
@@ -1098,6 +1103,9 @@ class AgentLoop:
                         "只修复所给结构化结果的契约错误，保留有效内容与真实缺口；不得执行操作或补造证据。",
                         json.dumps({"task": message, "document": final_text, "issues": issues,
                                     "receipts": report_evidence}, ensure_ascii=False))
+            if publication is not None:
+                final_text = publication.text
+                verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
                             if self.initial_portfolio is not None else [])
             data_tool_calls = [(name, raw) for name, raw in tool_calls_log if name not in RESEARCH_TASK_NAMES and name != "bot_decide"]
@@ -1115,14 +1123,13 @@ class AgentLoop:
                     execution="incomplete" if incomplete_reason else verification["execution"],
                     data="insufficient" if (gold_has_gaps or quality.degraded or verification["data"] != "available"
                                             or any(finding["category"] == "data" for finding in self.initial_findings)) else "available",
+                    review_status=verification["review_status"],
                     rejected_items=verification.get("rejected_items", ()),
                 )
+                verification["execution_records"] = publication.artifact["execution_records"]
                 quality.degraded |= incomplete(verification)
                 publication.verification = verification
                 publication.artifact["verification"] = verification
-                from trade_compass_agent.runtime.report_publication import persist_publication
-                verification.update(persist_publication(
-                    self.config.data_dir, publication, check_active=publication_active))
                 quality.warnings = list(dict.fromkeys([*quality.warnings, *(f["message"] for f in findings)]))
                 data_warnings = [warning for warning in data_warnings if warning not in publication.data_warnings]
             if data_warnings and not self.structured_output:
@@ -1136,14 +1143,19 @@ class AgentLoop:
                 quality.warnings.append(incomplete_reason)
                 if not self.structured_output:
                     final_text += "\n\n" + incomplete_reason
-            if not self.structured_output and publication is None:
-                final_text += "".join(build_report_evidence(final_text, data_tool_calls))
-            if publish_after_verification:
+            if not self.structured_output and not self.verify_report_grounding:
+                final_text += _build_provenance_footer(data_tool_calls) or ""
+            if publication is not None:
+                from trade_compass_agent.runtime.report_publication import persist_publication
+
+                publication.artifact["published_text"] = final_text
+                verification.update(persist_publication(
+                    self.config.data_dir, publication, check_active=publication_active))
+            if buffer_answer:
                 self._emit("delta", {"text": final_text})
 
             section_payload = [_section_to_dict(s) for s in sections]
             _check_cancelled()
-            from trade_compass_agent.llm.providers import check_execution_active
             check_execution_active()
             self.session_store.append(
                 session,
@@ -1218,7 +1230,7 @@ class AgentLoop:
                 self._update_session_summary(session, tool_calls_log, final_text)
             else:
                 execution_text, terminal_verification = terminal_execution()
-                summary = (_interrupt_summary("") + execution_text if publish_after_verification
+                summary = (_interrupt_summary("") + execution_text if buffer_answer
                            else _interrupt_summary(getattr(exc, "partial", "") or final_text) + execution_text)
                 self.session_store.append(
                     session,
