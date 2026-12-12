@@ -162,6 +162,7 @@ class DataConfig:
     """Optional market data provider settings."""
 
     tushare_enabled: bool = False
+    tushare_calendar_enabled: bool = False
     tushare_token_env: str = "TUSHARE_TOKEN"
     cninfo_enabled: bool = True
 
@@ -374,6 +375,7 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         data_provider=provider,
         data=DataConfig(
             tushare_enabled=bool(data_raw.get("tushare_enabled", False)),
+            tushare_calendar_enabled=data_raw.get("tushare_calendar_enabled") is True,
             tushare_token_env=str(data_raw.get("tushare_token_env", "TUSHARE_TOKEN")),
             cninfo_enabled=bool(data_raw.get("cninfo_enabled", True)),
         ),
