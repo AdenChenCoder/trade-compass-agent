@@ -565,7 +565,7 @@ def test_announcement_search_returns_only_well_formed_document_links(monkeypatch
     assert all("url" not in row for row in result["announcements"][1:])
 
 
-def test_pdf_numbers_reach_http_correction_and_saved_session(client, tmp_path, monkeypatch):
+def test_pdf_numbers_reach_http_correction_and_saved_session(client, tmp_path, monkeypatch, structured_http_report):
     from types import SimpleNamespace
     from trade_compass_agent.config import AppConfig, AgentConfig, LLMConfig
     from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
