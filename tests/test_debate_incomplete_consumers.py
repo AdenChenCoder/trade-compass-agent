@@ -18,6 +18,10 @@ from trade_compass_agent.runtime.specialists.multi_agent.strategies import debat
 from trade_compass_agent.runtime.tools.dispatch import tool_dispatch_specialists
 
 
+# The evidence-v1 analyst plan has its own structured-consumer regressions.
+pytestmark = pytest.mark.usefixtures("legacy_analyst_plan")
+
+
 @pytest.mark.parametrize("consumer", ["asset", "dispatch", "agent"])
 @pytest.mark.parametrize("failure", [None, "budget", "provider"])
 def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, consumer, failure):

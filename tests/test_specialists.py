@@ -42,6 +42,7 @@ def specialist_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> MarketS
     monkeypatch.setenv("TRADE_COMPASS_MEMORY_DIR", str(tmp_path / "memory"))
     monkeypatch.setenv("TRADE_COMPASS_DATA_PROVIDER", "sample")
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.market._fetch_major_indices", lambda: [])
 
     config = load_app_config()
     return MarketStack.from_config(config)
