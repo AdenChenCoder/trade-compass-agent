@@ -132,6 +132,7 @@ class PaperTradeCreate(BaseModel):
     signal_id: str | None = None
     symbol: str
     account: str
+    expected_account_id: str | None = None
     side: Literal["buy", "sell"]
     quantity: int
     price: float
@@ -411,6 +412,7 @@ class JobRunPayload(_AttrBase):
     job_id: str
     status: str
     started_at: datetime
+    execution_started_at: datetime | None = None
     finished_at: datetime | None = None
     ok: bool
     message: str
@@ -419,6 +421,12 @@ class JobRunPayload(_AttrBase):
 
 
 class NotificationPayload(_AttrBase):
+    bot_id: str | None = None
+    bot_work_id: str | None = None
+    bot_artifact_id: str | None = None
+    bot_attention_id: str | None = None
+    bot_observation_event_id: str | None = None
+    bot_observation_kind: Literal["suspension"] | None = None
     channel: str
     title: str
     message: str

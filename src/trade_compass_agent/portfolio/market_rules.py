@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Literal
+
+from trade_compass_agent.data.providers import infer_instrument_kind
+from trade_compass_agent.domain import InstrumentKind
 
 
 @dataclass(frozen=True)
@@ -11,6 +16,29 @@ class MarketRules:
     price_limit_pct: float
     min_lot: int
     is_t0: bool
+
+
+def security_quantity_unit(symbol: str) -> Literal["股", "份"]:
+    return "份" if infer_instrument_kind(symbol) == InstrumentKind.ETF else "股"
+
+
+def price_decimals(symbol: str) -> int:
+    """Price precision for the stocks and ETFs supported by the simulator."""
+    return 3 if symbol.startswith(("159", "510", "511", "512", "513", "515", "516", "518", "56", "58")) else 2
+
+
+def daily_price_limits(symbol: str, previous_close: float, price_limit_pct: float) -> tuple[float, float]:
+    tick = Decimal(1).scaleb(-price_decimals(symbol))
+    try:
+        close = Decimal(str(previous_close))
+        distance = close * Decimal(str(price_limit_pct))
+        if 0 < distance < tick:
+            distance = tick
+        lower = (close - distance).quantize(tick, rounding=ROUND_HALF_UP)
+        upper = (close + distance).quantize(tick, rounding=ROUND_HALF_UP)
+        return float(max(tick, lower)), float(upper)
+    except InvalidOperation as exc:
+        raise ValueError("前收盘价或涨跌幅比例无效") from exc
 
 
 def infer_market_rules(symbol: str) -> MarketRules:

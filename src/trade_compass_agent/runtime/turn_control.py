@@ -10,6 +10,7 @@ class ActiveTurn:
     turn_id: str
     session_id: str
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    stream_key: str | None = None
 
 
 class TurnBusyError(RuntimeError):
@@ -24,8 +25,8 @@ class TurnRegistry:
         self._turns: dict[str, ActiveTurn] = {}
         self._session_turn: dict[str, str] = {}
 
-    def register(self, turn_id: str, session_id: str) -> Callable[[], bool]:
-        turn = ActiveTurn(turn_id=turn_id, session_id=session_id)
+    def register(self, turn_id: str, session_id: str, *, stream_key: str | None = None) -> Callable[[], bool]:
+        turn = ActiveTurn(turn_id=turn_id, session_id=session_id, stream_key=stream_key)
         with self._lock:
             if session_id in self._session_turn:
                 raise TurnBusyError("A turn is already in progress for this session")
@@ -37,10 +38,12 @@ class TurnRegistry:
 
         return is_cancelled
 
-    def has_active_turn(self, session_id: str) -> bool:
+    def active_turn_id(self, session_id: str) -> str | None:
         with self._lock:
-            turn_id = self._session_turn.get(session_id)
-            return turn_id is not None and turn_id in self._turns
+            return self._session_turn.get(session_id)
+
+    def has_active_turn(self, session_id: str) -> bool:
+        return self.active_turn_id(session_id) is not None
 
     def contains(self, turn_id: str) -> bool:
         with self._lock:
@@ -51,17 +54,11 @@ class TurnRegistry:
             turn = self._turns.get(turn_id)
         return turn.cancel_event.is_set() if turn else False
 
-    def interrupt(self, session_id: str, turn_id: str | None = None) -> bool:
+    def interrupt(self, session_id: str, turn_id: str | None = None, *, stream_key: str | None = None) -> bool:
         with self._lock:
-            if turn_id:
-                turn = self._turns.get(turn_id)
-                if turn and turn.session_id == session_id:
-                    turn.cancel_event.set()
-                    return True
-                return False
-            active_id = self._session_turn.get(session_id)
+            active_id = turn_id or self._session_turn.get(session_id)
             turn = self._turns.get(active_id) if active_id else None
-            if turn and turn.session_id == session_id:
+            if turn and turn.session_id == session_id and (stream_key is None or stream_key == turn.stream_key):
                 turn.cancel_event.set()
                 return True
             return False

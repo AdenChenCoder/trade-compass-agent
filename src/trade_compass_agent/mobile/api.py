@@ -11,6 +11,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.staticfiles import StaticFiles
 
+from trade_compass_agent.bots.decisions import DecisionCreateInput, DecisionRemoveInput, DecisionUpdateInput
+from trade_compass_agent.bots.models import ControlInput, MessageInput, PriceAlertChange, PriceAnalysisChange, ResolveAttentionInput
+from trade_compass_agent.bots.store import BotError, BotService
 from trade_compass_agent.config import AppConfig, load_app_config
 from trade_compass_agent.mobile.identity import ComputerIdentity
 from trade_compass_agent.mobile.pairing import DeviceStore, PairingError
@@ -19,7 +22,7 @@ from trade_compass_agent.mobile.push import PushStore
 from trade_compass_agent.runtime.session import SessionStore
 from trade_compass_agent.web.agent_api import create_session_payload, list_sessions_payload, session_messages_payload
 from trade_compass_agent.web.api import notifications_payload
-from trade_compass_agent.web.security import RequestSizeLimitMiddleware, is_loopback_host
+from trade_compass_agent.web.security import DEFAULT_MAX_REQUEST_BYTES, RequestSizeLimitMiddleware, is_loopback_host, max_request_bytes
 
 Secret = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{43}$")]
 COOKIE = "__Host-compass-device"
@@ -81,12 +84,23 @@ def _bearer(request: Request) -> str:
 def create_mobile_app(config: AppConfig, devices: DeviceStore, identity: ComputerIdentity) -> FastAPI:
     """Explicit allowlist; never mount the local administrative/business router here."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(RequestSizeLimitMiddleware, limit=64 * 1024)
     sessions = SessionStore(config.data_dir / "agent_sessions")
     turns = MobileTurns(config.data_dir / "mobile")
     origin = config.mobile.public_origin
     push = PushStore(config.data_dir / "mobile", origin or "https://github.com/AdenChenCoder/trade-compass-agent")
     app.state.web_push = push
+
+    def request_limit(request: Request) -> int:
+        standard_limit = 64 * 1024
+        if request.method == "POST" and re.fullmatch(r"/mobile/v1/bots/[^/]+/messages", request.url.path):
+            # The outer transport middleware already enforces TLS and the PWA origin.
+            # Keep the small cap until the device is approved, before buffering any attachment.
+            secret = request.cookies.get(COOKIE) if origin else None
+            if secret and (device := devices.lookup(secret)) and device["status"] == "approved":
+                return max(standard_limit, min(DEFAULT_MAX_REQUEST_BYTES, max_request_bytes()))
+        return standard_limit
+
+    app.add_middleware(RequestSizeLimitMiddleware, limit=request_limit)
 
     @app.middleware("http")
     async def transport_boundary(request: Request, call_next):
@@ -208,6 +222,104 @@ def create_mobile_app(config: AppConfig, devices: DeviceStore, identity: Compute
     @protected.get("/notifications")
     def notifications(limit: int = Query(30, ge=1, le=500)):
         return notifications_payload(config, limit)
+
+    # Bot access is explicit and inherits the paired-device authorization gate.
+    def bot_call(method, *args, **kwargs):
+        if load_app_config().data_dir.resolve() != config.data_dir.resolve():
+            raise HTTPException(503, "电脑数据目录已变化，请重新连接")
+        try:
+            return getattr(BotService(config.data_dir, config.memory_dir), method)(*args, **kwargs)
+        except BotError as exc:
+            raise HTTPException(exc.status, str(exc)) from exc
+
+    @protected.get("/bots")
+    def bot_list():
+        bot_call("ensure_primary_bot")
+        return bot_call("list")
+
+    @protected.get("/bots/decisions")
+    def bot_decisions():
+        if load_app_config().data_dir.resolve() != config.data_dir.resolve():
+            raise HTTPException(503, "电脑数据目录已变化，请重新连接")
+        return {"decisions": BotService(config.data_dir, config.memory_dir).decisions.list_records()}
+
+    @protected.post("/bots/decisions", status_code=201)
+    def bot_add_decision(body: DecisionCreateInput):
+        return bot_call("create_decision", body, actor="mobile_pwa")
+
+    @protected.patch("/bots/decisions/{decision_id}")
+    def bot_edit_decision(decision_id: str, body: DecisionUpdateInput):
+        return bot_call("update_decision", decision_id, body, actor="mobile_pwa")
+
+    @protected.post("/bots/decisions/{decision_id}/remove")
+    def bot_remove_decision(decision_id: str, body: DecisionRemoveInput):
+        return bot_call("remove_decision", decision_id, body, actor="mobile_pwa")
+
+    @protected.get("/bots/notification/{delivery_id}")
+    def bot_notification(delivery_id: str, device: dict = Depends(authorize)):
+        target = push.tasks.bot_target_for_delivery(device["device_id"], delivery_id)
+        if target is None:
+            raise HTTPException(404, "找不到这条 Bot 通知")
+        return bot_call(*target)
+
+    @protected.get("/bots/{bot_id}/labs")
+    def bot_labs(bot_id: str):
+        return bot_call("labs", bot_id, config=config)
+
+    @protected.get("/bots/{bot_id}/why")
+    def bot_why(bot_id: str, event: str | None = Query(None, max_length=32), before: int | None = Query(None, ge=1),
+                work: str | None = Query(None, max_length=32), date: str | None = Query(None, max_length=10), suppressed: bool = False,
+                responsibility: str | None = Query(None, max_length=32)):
+        return bot_call("why", bot_id, event_id=event, before=before, work_id=work, day=date, suppressed=suppressed,
+                        responsibility_id=responsibility)
+
+    @protected.get("/bots/{bot_id}/labs/{lab_id}")
+    def bot_lab(bot_id: str, lab_id: str):
+        return bot_call("labs", bot_id, lab_id, config=config)
+
+    @protected.get("/bots/{bot_id}")
+    def bot_detail(bot_id: str, message_request_id: str | None = Query(None, min_length=8, max_length=128)):
+        return bot_call("snapshot", bot_id, config=config, message_request_id=message_request_id)
+
+    @protected.post("/bots/{bot_id}/messages", status_code=202)
+    def bot_message(bot_id: str, body: MessageInput, device: dict = Depends(authorize)):
+        return bot_call("send", bot_id, body, actor="mobile_pwa", device_id=device["device_id"])
+
+    @protected.post("/bots/{bot_id}/attentions/{attention_id}/resolve")
+    def bot_resolve_attention(bot_id: str, attention_id: str, body: ResolveAttentionInput, device: dict = Depends(authorize)):
+        return bot_call("resolve", bot_id, attention_id, body, actor="mobile_pwa", device_id=device["device_id"], config=config)
+
+    @protected.get("/bots/{bot_id}/attentions/{attention_id}/quote")
+    def bot_attention_quote(bot_id: str, attention_id: str):
+        return bot_call("order_quote", bot_id, attention_id, config=config)
+
+    @protected.post("/bots/{bot_id}/control")
+    def bot_control(bot_id: str, body: ControlInput):
+        return bot_call("control", bot_id, body, config=config)
+
+    @protected.post("/bots/{bot_id}/responsibilities/{responsibility_id}/alerts")
+    def bot_price_alerts(bot_id: str, responsibility_id: str, body: PriceAlertChange):
+        return bot_call("change_observation_alerts", bot_id, responsibility_id, body)
+
+    @protected.post("/bots/{bot_id}/responsibilities/{responsibility_id}/price-analysis")
+    def bot_price_analysis(bot_id: str, responsibility_id: str, body: PriceAnalysisChange):
+        return bot_call("change_price_analysis", bot_id, responsibility_id, body)
+
+    @protected.get("/bots/{bot_id}/artifacts/{artifact_id}")
+    def bot_artifact(bot_id: str, artifact_id: str):
+        return bot_call("read_artifact", bot_id, artifact_id)
+
+    @protected.get("/bots/{bot_id}/weekly-reviews/{run_id}")
+    def bot_weekly_review(bot_id: str, run_id: str):
+        return bot_call("read_weekly_report", bot_id, run_id)
+
+    @protected.get("/bots/{bot_id}/premarket-briefings/{run_id}")
+    def bot_premarket_briefing(bot_id: str, run_id: str):
+        return bot_call("read_premarket_report", bot_id, run_id)
+
+    @protected.get("/bots/{bot_id}/sources/{source_id}")
+    def bot_source(bot_id: str, source_id: str):
+        return bot_call("read_source", bot_id, source_id)
 
     app.include_router(protected)
     if origin:

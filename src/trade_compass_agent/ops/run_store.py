@@ -5,7 +5,7 @@ Replaces JsonJobRunStore with SQLite for indexed queries and atomic operations.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 import json
 import logging
 import sqlite3
@@ -16,6 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
+OVERLAP_SKIP_REASON = "同一 Job 正在运行（overlap guard）"
 
 # ---------------------------------------------------------------------------
 # Data models
@@ -119,6 +120,11 @@ class SqliteRunStore:
     # -- Job Runs --
 
     def create_run(self, job_id: str, trigger: str = "scheduler") -> RunRecord:
+        with self._conn() as conn:
+            return self._create_run_in(conn, job_id, trigger)
+
+    @staticmethod
+    def _create_run_in(conn: sqlite3.Connection, job_id: str, trigger: str) -> RunRecord:
         run = RunRecord(
             id=str(uuid4()),
             job_id=job_id,
@@ -126,11 +132,10 @@ class SqliteRunStore:
             status="queued",
             created_at=datetime.now(),
         )
-        with self._conn() as conn:
-            conn.execute(
-                "INSERT INTO job_runs (id, job_id, trigger, status, created_at) VALUES (?, ?, ?, ?, ?)",
-                (run.id, run.job_id, run.trigger, run.status, _dt(run.created_at)),
-            )
+        conn.execute(
+            "INSERT INTO job_runs (id, job_id, trigger, status, created_at) VALUES (?, ?, ?, ?, ?)",
+            (run.id, run.job_id, run.trigger, run.status, _dt(run.created_at)),
+        )
         return run
 
     def start_run(self, run: RunRecord) -> None:
@@ -144,18 +149,34 @@ class SqliteRunStore:
 
     def start_run_if_idle(self, run: RunRecord) -> bool:
         """Claim one job atomically across scheduler, API and CLI workers."""
-        started_at = datetime.now()
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            changed = conn.execute(
-                "UPDATE job_runs SET status = 'running', started_at = ? "
-                "WHERE id = ? AND status = 'queued' AND NOT EXISTS "
-                "(SELECT 1 FROM job_runs WHERE job_id = ? AND status = 'running')",
-                (_dt(started_at), run.id, run.job_id),
-            ).rowcount
+            return self._start_run_if_idle_in(conn, run)
+
+    @staticmethod
+    def _start_run_if_idle_in(conn: sqlite3.Connection, run: RunRecord) -> bool:
+        started_at = datetime.now()
+        changed = conn.execute(
+            "UPDATE job_runs SET status = 'running', started_at = ? "
+            "WHERE id = ? AND status = 'queued' AND NOT EXISTS "
+            "(SELECT 1 FROM job_runs WHERE job_id = ? AND status = 'running')",
+            (_dt(started_at), run.id, run.job_id),
+        ).rowcount
         if changed:
             run.status, run.started_at = "running", started_at
         return bool(changed)
+
+    def admit_scheduled_run(self, job_id: str, claim: Callable[[sqlite3.Connection], bool], *,
+                            skip_reason: str | None) -> RunRecord | None:
+        """Commit the slot claim and its running or skipped result together."""
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not claim(conn):
+                return None
+            run = self._create_run_in(conn, job_id, "scheduler")
+            if skip_reason is not None or not self._start_run_if_idle_in(conn, run):
+                self._skip_run_in(conn, run, reason=skip_reason or OVERLAP_SKIP_REASON)
+            return run
 
     def claim_background_review(self, run: RunRecord) -> bool:
         """Atomically claim a queued or retryable review, globally single-flight."""
@@ -174,7 +195,8 @@ class SqliteRunStore:
             run.status, run.started_at = "running", started_at
         return bool(changed)
 
-    def complete_run(self, run: RunRecord, *, message: str = "", artifact: str | None = None) -> None:
+    def complete_run(self, run: RunRecord, *, message: str = "", artifact: str | None = None,
+                     on_finished: Callable[[sqlite3.Connection], None] | None = None) -> None:
         run.status = "completed"
         run.finished_at = datetime.now()
         run.message = message
@@ -184,8 +206,11 @@ class SqliteRunStore:
                 "UPDATE job_runs SET status = 'completed', finished_at = ?, message = ?, artifact = ?, error = NULL WHERE id = ?",
                 (_dt(run.finished_at), message, artifact, run.id),
             )
+            if on_finished is not None:
+                on_finished(conn)
 
-    def fail_run(self, run: RunRecord, *, error: str, message: str = "") -> None:
+    def fail_run(self, run: RunRecord, *, error: str, message: str = "",
+                 on_finished: Callable[[sqlite3.Connection], None] | None = None) -> None:
         run.status = "failed"
         run.finished_at = datetime.now()
         run.error = error
@@ -195,6 +220,8 @@ class SqliteRunStore:
                 "UPDATE job_runs SET status = 'failed', finished_at = ?, error = ?, message = ? WHERE id = ?",
                 (_dt(run.finished_at), error, message, run.id),
             )
+            if on_finished is not None:
+                on_finished(conn)
 
     def degrade_run(
         self,
@@ -203,6 +230,7 @@ class SqliteRunStore:
         error: str,
         message: str = "",
         artifact: str | None = None,
+        on_finished: Callable[[sqlite3.Connection], None] | None = None,
     ) -> None:
         run.status = "degraded"
         run.finished_at = datetime.now()
@@ -215,18 +243,35 @@ class SqliteRunStore:
                 "message = ?, artifact = ? WHERE id = ?",
                 (_dt(run.finished_at), error, message, artifact, run.id),
             )
+            if on_finished is not None:
+                on_finished(conn)
 
     def skip_run(self, run: RunRecord, *, reason: str) -> None:
+        with self._conn() as conn:
+            self._skip_run_in(conn, run, reason=reason)
+
+    @staticmethod
+    def _skip_run_in(conn: sqlite3.Connection, run: RunRecord, *, reason: str) -> None:
         run.status = "skipped"
         run.finished_at = datetime.now()
         run.message = reason
-        with self._conn() as conn:
-            conn.execute(
-                "UPDATE job_runs SET status = 'skipped', finished_at = ?, message = ? WHERE id = ?",
-                (_dt(run.finished_at), reason, run.id),
-            )
+        conn.execute(
+            "UPDATE job_runs SET status = 'skipped', finished_at = ?, message = ? WHERE id = ?",
+            (_dt(run.finished_at), reason, run.id),
+        )
 
-    def timeout_run(self, run: RunRecord) -> None:
+    @staticmethod
+    def record_unstarted_skip(conn: sqlite3.Connection, job_id: str, reason: str, at: datetime) -> str:
+        """Record a terminal result inside the transaction that settles the scheduled slot."""
+        run_id = str(uuid4())
+        conn.execute(
+            "INSERT INTO job_runs (id, job_id, trigger, status, created_at, finished_at, message) "
+            "VALUES (?, ?, 'scheduler', 'skipped', ?, ?, ?)",
+            (run_id, job_id, _dt(at.astimezone().replace(tzinfo=None)), _dt(at), reason),
+        )
+        return run_id
+
+    def timeout_run(self, run: RunRecord, *, on_finished: Callable[[sqlite3.Connection], None] | None = None) -> None:
         run.status = "timed_out"
         run.finished_at = datetime.now()
         run.error = "Job execution timed out"
@@ -235,6 +280,8 @@ class SqliteRunStore:
                 "UPDATE job_runs SET status = 'timed_out', finished_at = ?, error = ? WHERE id = ?",
                 (_dt(run.finished_at), run.error, run.id),
             )
+            if on_finished is not None:
+                on_finished(conn)
 
     def recent_runs(self, limit: int = 20, job_id: str | None = None) -> list[RunRecord]:
         with self._conn() as conn:
@@ -256,15 +303,18 @@ class SqliteRunStore:
         *,
         limit: int = 20,
         include_custom_history: bool = False,
+        include_research_history: bool = False,
     ) -> list[RunRecord]:
         """Return recent runs for the supplied scheduled-job IDs."""
         ids = sorted(set(job_ids))
-        if not ids and not include_custom_history:
+        if not ids and not include_custom_history and not include_research_history:
             return []
         placeholders = ", ".join("?" for _ in ids)
         condition = f"job_id IN ({placeholders})" if ids else "0"
         if include_custom_history:
             condition += " OR job_id LIKE 'custom:%'"
+        if include_research_history:
+            condition += " OR job_id LIKE 'research:%'"
         with self._conn() as conn:
             rows = conn.execute(
                 f"SELECT * FROM job_runs WHERE ({condition}) "
@@ -302,7 +352,7 @@ class SqliteRunStore:
         reaped: list[str] = []
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id, job_id, started_at FROM job_runs WHERE status = 'running'",
+                "SELECT id, job_id, started_at FROM job_runs WHERE status = 'running' AND job_id NOT LIKE 'research:%'",
             ).fetchall()
             for row in rows:
                 started = _parse_dt(row["started_at"])
@@ -327,7 +377,7 @@ class SqliteRunStore:
         reaped: list[str] = []
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT id FROM job_runs WHERE status = 'running'",
+                "SELECT id FROM job_runs WHERE status = 'running' AND job_id NOT LIKE 'research:%'",
             ).fetchall()
             for row in rows:
                 reaped.extend(

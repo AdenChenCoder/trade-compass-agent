@@ -5,6 +5,7 @@ import hashlib
 import uuid
 import time
 import threading
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -90,13 +91,16 @@ class WorkflowRunContext:
     trace_writer: TurnTraceWriter
     started_at: str
     inputs_hash: str
+    bot_assignments: dict = field(default_factory=dict, compare=False, repr=False)
+    parent_cancelled: Callable[[], bool] | None = field(default=None, compare=False, repr=False)
     cancelled: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
     external_cancelled: threading.Event | None = field(default=None, compare=False, repr=False)
     active_steps: dict[str, dict] = field(default_factory=dict, compare=False, repr=False)
     state_lock: threading.Lock = field(default_factory=threading.Lock, compare=False, repr=False)
 
     def is_cancelled(self) -> bool:
-        return self.cancelled.is_set() or bool(self.external_cancelled and self.external_cancelled.is_set())
+        return (self.cancelled.is_set() or bool(self.external_cancelled and self.external_cancelled.is_set())
+                or bool(self.parent_cancelled and self.parent_cancelled()))
 
     @property
     def trace_path(self) -> Path:
@@ -201,6 +205,8 @@ def run_workflow_asset(
     cancel_event: threading.Event | None = None,
     _depth: int = 0,
     _visited: tuple[str, ...] = (),
+    _bot_assignments: dict | None = None,
+    _parent_cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     _validate_inputs(manifest, inputs)
     if _depth > MAX_SUBWORKFLOW_DEPTH:
@@ -219,8 +225,12 @@ def run_workflow_asset(
         trace_writer=TurnTraceWriter(root / "workflow_runs" / workflow_run_id),
         started_at=_utc_now(),
         inputs_hash=_hash(inputs),
+        bot_assignments=_bot_assignments or {},
+        parent_cancelled=_parent_cancelled,
         external_cancelled=cancel_event,
     )
+    from trade_compass_agent.runtime.workflows.inspection import save_definition
+    save_definition(context.trace_writer.run_dir, manifest, context.bot_assignments)
     context.record("builtin.started", {"workflow_id": manifest.id, "trigger": trigger})
     outputs: dict[str, WorkflowStepResult] = {}
     warnings: list[str] = []
@@ -412,7 +422,13 @@ def _execute_steps_once(
         if context.is_cancelled():
             context.record("builtin.cancelled", {"before_step": step.id})
             return
-        context.record("builtin.step_started", {"step_id": step.id, "type": step.type, "uses": step.uses})
+        from trade_compass_agent.runtime.workflows.inspection import save_receipt, step_description
+        input_steps = set(step_description(step)['input_steps'])
+        if step.id in context.bot_assignments:
+            input_steps.update(step.depends_on)
+        attempt_id = uuid.uuid4().hex
+        context.record("builtin.step_started", {"step_id": step.id, "type": step.type, "uses": step.uses,
+                                              "input_steps": sorted(input_steps), 'attempt_id': attempt_id})
         if not _step_condition_met(step, inputs):
             result = WorkflowStepResult(
                 step_id=step.id,
@@ -435,9 +451,13 @@ def _execute_steps_once(
                 workflow_directory=_workflow_asset_directory(manifest),
                 manifest=manifest,
                 cancel_event=context.cancelled,
+                bot_assignment=context.bot_assignments.get(step.id),
+                on_event=lambda name, data, step_id=step.id: context.record(name, {**data, "workflow_step_id": step_id}),
+                is_cancelled=context.is_cancelled,
             )
         if context.is_cancelled():
             return
+        save_receipt(context.trace_writer.run_dir, step.id, result.output, attempt_id)
         outputs[step.id] = result
         warnings.extend(result.warnings)
         if step.persist_artifact and persist:
@@ -447,13 +467,18 @@ def _execute_steps_once(
         result_output = _output_as_dict(result.output)
         result_data = result_output.get("data") if isinstance(result_output.get("data"), dict) else {}
         result_error = str(result_output.get("error") or result_data.get("error") or "")
+        verification = result_output.get("verification") or result_data.get("verification") or {}
         context.record(
             "builtin.step_finished",
             {
                 "step_id": step.id,
                 "warning_count": len(result.warnings),
-                "status": "failed" if result_error else "degraded" if result_data.get("degraded") or result_output.get("degraded") else "completed",
+                "status": ("skipped" if result_output.get('skipped') else
+                           "failed" if verification.get("execution") == "failed" else
+                           "degraded" if verification.get("status") == "incomplete" else
+                           "failed" if result_error else "degraded" if result_data.get("degraded") or result_output.get("degraded") else "completed"),
                 **({"error": result_error} if result_error else {}),
+                **({"verification": verification} if verification else {}),
             },
         )
 
@@ -472,6 +497,8 @@ def run_workflow_asset_by_id(
     cancel_event: threading.Event | None = None,
     _depth: int = 0,
     _visited: tuple[str, ...] = (),
+    _bot_assignments: dict | None = None,
+    _parent_cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     workflows = load_workflow_assets(directory)
     manifest = workflows.get(workflow_id)
@@ -489,6 +516,8 @@ def run_workflow_asset_by_id(
         cancel_event=cancel_event,
         _depth=_depth,
         _visited=_visited,
+        _bot_assignments=_bot_assignments,
+        _parent_cancelled=_parent_cancelled,
     )
 
 
@@ -531,13 +560,15 @@ def _compose_workflow_output(
     warnings: list[str],
 ) -> dict[str, Any]:
     primary_step_id, primary = _primary_step_payload(manifest, outputs)
+    from trade_compass_agent.runtime.report_contract import combine_verifications, incomplete
+    verification = combine_verifications({key: _output_as_dict(value.output) for key, value in outputs.items()})
     primary = {key: value for key, value in primary.items() if key != "steps"}
     merged_warnings = [*warnings]
     if isinstance(primary.get("warnings"), list):
         merged_warnings.extend(str(item) for item in primary["warnings"])
     if primary.get("error"):
         merged_warnings.append(f"primary output step failed: {primary_step_id}: {primary['error']}")
-    degraded = bool(primary.get("error") or primary.get("degraded"))
+    degraded = bool(primary.get("error") or primary.get("degraded") or incomplete(verification))
     degraded_steps = []
     degradation_errors = []
     for result in outputs.values():
@@ -557,6 +588,7 @@ def _compose_workflow_output(
         "as_of": str(primary.get("as_of") or inputs.get("as_of") or ""),
         "primary_step_id": primary_step_id,
         "warnings": list(dict.fromkeys(merged_warnings)),
+        **({"verification": verification} if verification else {}),
         "no_trade_disclaimer": not manifest.risk_policy.get("executes_paper_trades", False),
         **({"degraded": True, "degraded_steps": degraded_steps,
             "primary_output_failed": bool(primary.get("primary_output_failed", primary.get("error")
@@ -761,22 +793,58 @@ def _run_step(
     workflow_directory: Path,
     manifest: WorkflowManifest,
     cancel_event: threading.Event | None = None,
+    bot_assignment: dict | None = None,
+    on_event=None,
+    is_cancelled: Callable[[], bool] | None = None,
 ) -> WorkflowStepResult:
+    research_outputs = outputs
+    if bot_assignment:
+        from dataclasses import replace
+        from trade_compass_agent.bots.workflow import research_payload
+        research_outputs = {key: replace(result, output=research_payload(result.output))
+                            for key, result in outputs.items()}
     if step.type == "specialist":
         specialist_id = _prefixed_id(step.uses, "specialist")
-        task = _render_value(step.with_inputs.get("task") or "{inputs}", inputs, outputs)
-        raw_output = run_specialist(stack, specialist_id, task, config=config)
+        task = _render_value(step.with_inputs.get("task") or "{inputs}", inputs, research_outputs)
         profile = load_specialist_profiles().get(specialist_id)
+        linked_work = {}
+        if bot_assignment:
+            from trade_compass_agent.bots.workflow import execute_bot_stage
+            def record_bot_link(data):
+                linked_work.update(data)
+                if on_event:
+                    on_event('bot.assigned', data)
+            bot_result = execute_bot_stage(config, bot_assignment, workflow_run_id=parent_run_id, step_id=step.id,
+                                          task=json.dumps({'task': task, 'upstream': bot_assignment.get('upstream', {})}, ensure_ascii=False, default=str), profile=profile,
+                                          cancelled=is_cancelled or (cancel_event.is_set if cancel_event else lambda: False),
+                                          on_link=record_bot_link)
+            raw_output = bot_result.text
+        else:
+            raw_output = run_specialist(stack, specialist_id, task, config=config,
+                                        on_event=lambda event: on_event(event.event, event.data) if on_event else None)
         output = structure_specialist_output(profile, raw_output) if profile is not None else raw_output
+        if bot_assignment and isinstance(output, dict):
+            output.setdefault('metadata', {}).update(execution_model='bot', bot_id=bot_assignment['bot_id'], bot_work_id=linked_work.get('work_id'))
+            if bot_result.verification:
+                output['verification'] = bot_result.verification
+            if bot_result.degraded:
+                output['degraded'] = True
         return WorkflowStepResult(step_id=step.id, type=step.type, uses=step.uses, output=output)
     if step.type == "workflow":
         workflow_id = _prefixed_id(step.uses, "workflow")
         child_inputs = {
-            key: _render_typed_value(value, inputs, outputs)
+            key: _render_typed_value(value, inputs, research_outputs)
             for key, value in step.with_inputs.items()
         }
         if "as_of" not in child_inputs and "as_of" in inputs:
             child_inputs["as_of"] = inputs["as_of"]
+        child_assignments = None
+        if bot_assignment:
+            from trade_compass_agent.bots.workflow import specialist_target
+            target = specialist_target(step, workflow_directory)
+            if target is None:
+                raise WorkflowError('Bot assignment is not supported for this stage')
+            child_assignments = {target[0]: {**bot_assignment, 'upstream': {key: result.output for key, result in research_outputs.items() if key in step.depends_on}}}
         child_output = run_workflow_asset_by_id(
             workflow_id,
             child_inputs,
@@ -789,6 +857,8 @@ def _run_step(
             _depth=depth + 1,
             _visited=visited,
             cancel_event=cancel_event,
+            _bot_assignments=child_assignments,
+            _parent_cancelled=is_cancelled,
         )
         return WorkflowStepResult(
             step_id=step.id,
@@ -808,7 +878,28 @@ def _run_step(
         if descriptor.category == "reader":
             output = run_reader_tool(tool_id, **args)
             return WorkflowStepResult(step_id=step.id, type=step.type, uses=step.uses, output=output)
-        output = ToolRegistry(stack).execute(tool_id, args)
+        from dataclasses import asdict
+        from trade_compass_agent.ops.job_definition import StepOutput
+        from trade_compass_agent.runtime.report_publication import upstream_evidence
+        from trade_compass_agent.runtime.tools.operations import workflow_report_evidence, workflow_report_findings
+        evidence = [(result.uses.removeprefix("tool:"),
+                          result.output if isinstance(result.output, str) else json.dumps(result.output, ensure_ascii=False))
+                         for key, result in outputs.items() if key in step.depends_on and result.type == "tool"]
+        findings = []
+        for key, result in outputs.items():
+            if key not in step.depends_on or result.type != "workflow":
+                continue
+            owned, rejected = upstream_evidence(data_dir, {key: StepOutput("", _output_as_dict(result.output))},
+                                                f"{parent_run_id}-{key}", trusted_tree=True)
+            evidence.extend(owned)
+            findings.extend(asdict(f) for f in rejected)
+        token = workflow_report_evidence.set(tuple(evidence))
+        finding_token = workflow_report_findings.set(tuple(findings))
+        try:
+            output = ToolRegistry(stack).execute(tool_id, args)
+        finally:
+            workflow_report_evidence.reset(token)
+            workflow_report_findings.reset(finding_token)
         decoded = _output_as_dict(output) or {}
         data = decoded.get("data") if isinstance(decoded.get("data"), dict) else {}
         warnings = tuple(str(w) for w in [*(decoded.get("warnings") or []), *(data.get("warnings") or [])])
@@ -847,6 +938,8 @@ def _with_metadata(
 ) -> dict[str, Any]:
     result = dict(output)
     result["run_id"] = str(result.get("run_id") or context.run_id)
+    if isinstance(result.get("verification"), dict) and "steps" in result["verification"]:
+        result["verification"] = {**result["verification"], "run_id": context.run_id}
     result.setdefault("artifact_id", _hash({"workflow_id": manifest.id, "run_id": context.run_id, "output": output}))
     result.setdefault("created_at", _utc_now())
     result["schema_version"] = 2
@@ -870,6 +963,7 @@ def _degraded_output(
     error: str,
     warnings: list[str],
 ) -> dict[str, Any]:
+    from trade_compass_agent.runtime.report_contract import Finding, verification_result
     degraded_warning = f"workflow degraded: {error}"
     merged_warnings = [*warnings, degraded_warning]
     return _with_metadata(
@@ -882,6 +976,9 @@ def _degraded_output(
             "warnings": merged_warnings,
             "no_trade_disclaimer": not manifest.risk_policy.get("executes_paper_trades", False),
             "degraded": True,
+            "error": error,
+            "verification": verification_result([Finding("execution", "workflow_failed", error)],
+                                                report="unavailable", execution="failed"),
         },
         context,
     )

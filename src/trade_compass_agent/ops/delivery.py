@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import os
 import json
+from dataclasses import replace
 
 from trade_compass_agent.channels.base import ChannelMessage, ChannelRouter
 from trade_compass_agent.config import AppConfig
@@ -150,6 +151,20 @@ class DeliveryRouter:
         if parts:
             return "\n\n---\n\n".join(parts)
         return run.message or run.error or ""
+
+
+def send_bot_reminder(message: ChannelMessage) -> None:
+    """Send a workbench reminder to explicitly configured recipients."""
+    router = _build_channel_router()
+    webhooks = ChannelRouter()
+    for name in ("feishu_webhook", "wecom_webhook", "webhook"):
+        if adapter := router.get_adapter(name):
+            webhooks.register(adapter)
+    webhooks.broadcast_sync(message)
+
+    chat_id = os.environ.get("FEISHU_PUSH_CHAT_ID", "").strip()
+    if chat_id and (feishu := router.get_adapter("feishu_bot")):
+        feishu.send_sync(replace(message, metadata={"chat_id": chat_id}))
 
 
 def _build_channel_router() -> ChannelRouter:

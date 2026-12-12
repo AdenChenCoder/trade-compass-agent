@@ -139,6 +139,7 @@ def build_system_prompt(
     skills: list[SkillInfo],
     skills_config: AgentSkillsConfig | None = None,
     memory_store=None,
+    scoped_memory_dir: Path | None = None,
     rules_enabled: bool = True,
     rules_char_limit: int = 4000,
 ) -> str:
@@ -175,7 +176,7 @@ def build_system_prompt(
         fallback = MemoryStore(memory_dir).format_for_system_prompt()
         if fallback:
             parts.append(fallback)
-    memory_snippets = bootstrap_memory_context(memory_dir)
+    memory_snippets = bootstrap_memory_context(scoped_memory_dir or memory_dir)
     if memory_snippets:
         parts.append(build_memory_context_block(memory_snippets))
     return "\n".join(part for part in parts if part)

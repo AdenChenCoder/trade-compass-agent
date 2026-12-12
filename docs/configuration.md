@@ -231,6 +231,25 @@ The `llm` section selects a provider, model, API-key environment variable,
 timeout, and retry count. Supported adapters include DeepSeek, OpenAI,
 Anthropic, OpenRouter, DashScope, Ollama, and LM Studio.
 
+Set `bot_llm` in the active configuration when Bot conversations and background
+work need a separate connection. If the section is absent, Bots use `llm`.
+The following example uses the DeepSeek API for Bots. Set `DEEPSEEK_API_KEY`
+in the active environment or the application's active `.env` and restart the service.
+
+```yaml
+bot_llm:
+  provider: deepseek
+  model: deepseek-flash
+  api_key_env: DEEPSEEK_API_KEY
+  thinking: true
+```
+
+With `thinking: true`, a Bot can reason before using tools, while interpreting
+tool results, and while reviewing evidence. A resumed Bot work step starts a
+new thinking request from the saved tool receipts. Live tool exchanges retain
+the provider's reasoning only while the call context is active. Application
+history stores the work and its evidence.
+
 The source and installed defaults use LM Studio's OpenAI-compatible server at
 `http://localhost:1234/v1` with `qwen3.8-27b` for chat and image input.
 Start the LM Studio local server and load the model with a 128K context before
@@ -437,6 +456,19 @@ sources and free providers become fallbacks when Tushare fails or returns stale
 data. Minute bars continue to use the existing free providers because this
 integration only supports completed daily bars. Existing caches are retained
 when the option is disabled; subsequent network requests use free sources.
+
+In `auto` mode, the premarket report can also request the latest completed
+U.S. session's three major index closes using the same Tushare daily-data
+setting. The report gives the exchange date and source. A missing daily close
+remains a gap, with any available price snapshot identified by its own time.
+The international index endpoint requires the matching Tushare permission.
+
+Set `data.tushare_calendar_enabled: true` to include Tushare's dated listings
+in the premarket calendar. This option separately authorizes up to five
+read-only queries per brief using `data.tushare_token_env`. The requests send
+dates, and matching to holdings and watchlists happens locally. Free listings
+keep their own coverage status. Issuer announcements provide the verified
+dividend and unlock amounts. The report shows the source and any gaps.
 
 Batch requests follow the same preference. Large stock screens fetch Tushare
 history by trading date and reuse the existing cache; batch fundamentals use

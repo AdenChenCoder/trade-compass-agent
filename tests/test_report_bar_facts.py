@@ -159,11 +159,12 @@ def test_write_memory_is_checked_after_reads_in_the_same_batch():
             executed.append(name)
             return bars()[1] if name == "get_bars" else '{"path":"saved.md"}'
 
+    from report_contract_helpers import publish_facts
     result = _execute_tool_calls([
         ToolCall("read", "get_bars", '{"symbol":"601928"}'),
         ToolCall("write", "write_memory", json.dumps({"scope": "trade-log",
                  "content": "601928 支撑8.89（今日低）"})),
-    ], Tools(), None)
+    ], Tools(), None, memory_report=lambda text, rows: publish_facts(text, rows, invalid_ref=True))
     assert executed == ["get_bars"]
     assert json.loads(result["write"])["fact_check_failed"] is True
 
@@ -181,13 +182,15 @@ def test_rejected_memory_can_be_corrected_without_replaying_reads():
             return json.dumps({"scope": "trade-log", "path": "saved.md"})
 
     evidence = [bars()]
+    from report_contract_helpers import publish_facts
     wrong = _execute_tool_calls([ToolCall("bad", "write_memory", json.dumps({
-        "scope": "trade-log", "content": "601928 今日低点8.89"}))], Tools(), None, evidence)
+        "scope": "trade-log", "content": "601928 今日低点8.89"}))], Tools(), None, evidence,
+        memory_report=lambda text, rows: publish_facts(text, rows, invalid_ref=True))
     evidence.append(("write_memory", wrong["bad"]))
     quality = assess_data_quality(evidence)
     assert quality.degraded and "未保存" in " ".join(quality.warnings)
     correct = _execute_tool_calls([ToolCall("good", "write_memory", json.dumps({
-        "scope": "trade-log", "content": "601928 今日低点8.90，昨日低点8.89"}))], Tools(), None, evidence)
+        "scope": "trade-log", "content": "601928 今日低点8.90，昨日低点8.89"}))], Tools(), None, evidence, memory_report=publish_facts)
     evidence.append(("write_memory", correct["good"]))
     assert executed == ["write_memory"]
     assert not assess_data_quality(evidence).degraded
@@ -205,6 +208,9 @@ def test_agent_consumer_saves_only_the_corrected_memory(tmp_path, monkeypatch, a
     original = ToolRegistry.execute
 
     def stream(messages, **kwargs):
+        from report_contract_helpers import report_reply
+        if result := report_reply(messages, invalid_ref=len(calls) == 2):
+            return result
         calls.append(kwargs)
         if len(calls) == 1:
             return ChatCompletion(content=None, tool_calls=[ToolCall("read", "get_bars", '{"symbol":"601928"}')])
@@ -226,10 +232,11 @@ def test_agent_consumer_saves_only_the_corrected_memory(tmp_path, monkeypatch, a
     monkeypatch.setattr(ToolRegistry, "execute", execute)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
         llm=LLMConfig(provider="disabled"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
-    agent = loop.AgentLoop.from_config(config)
+    agent = loop.AgentLoop.from_config(config, verify_report_grounding=True)
     agent.report_date = archive_date
     result = agent.run_turn("核对日记并记录", session_id="scheduler-journal-facts")
     chunks = list((config.memory_dir / "tree" / "trade-log").glob("*.md"))
-    assert len(chunks) == 1 and "今日低点8.90" in chunks[0].read_text()
+    assert len(chunks) == 1 and "最低价 8.9元/股（2026-10-21" in chunks[0].read_text()
+    assert "最低价 8.89元/股（2026-10-20" in chunks[0].read_text()
     assert "今日低点8.89" not in chunks[0].read_text()
     assert len(calls) == 4 and not result.degraded

@@ -204,22 +204,26 @@ def tool_search_stock_news(stack: MarketStack, *, symbol: str, limit: int = 10) 
         resp.raise_for_status()
         text = resp.text.strip().strip("();")
         data = json.loads(text)
+        result = data.get("result") if isinstance(data, dict) and data.get("code", 0) in (0, "0") else None
+        articles_raw = result.get("cmsArticleWebOld") if isinstance(result, dict) else None
+        if isinstance(articles_raw, dict):
+            articles_raw = articles_raw.get("list")
+        if not isinstance(articles_raw, list) or any(not isinstance(item, dict) for item in articles_raw):
+            raise ValueError("新闻来源返回格式不完整")
     except Exception as exc:
         return json.dumps(
             {"symbol": symbol, "news": [], "error": short_error_message(exc)},
             ensure_ascii=False,
         )
 
-    articles_raw = data.get("result", {}).get("cmsArticleWebOld", [])
-    if isinstance(articles_raw, dict):
-        articles_raw = articles_raw.get("list", [])
-
     articles: list[dict] = []
     for item in articles_raw[:limit]:
+        published_at = str(item.get("date") or "").strip()
         articles.append({
             "title": str(item.get("title", "")).strip(),
             "summary": str(item.get("content", "")).strip()[:200],
-            "time": str(item.get("date", "")).strip(),
+            "time": published_at,
+            "published_at": published_at,
             "source": str(item.get("mediaName", "")).strip(),
             "url": str(item.get("url", "")).strip(),
         })
@@ -232,40 +236,28 @@ def tool_search_stock_news(stack: MarketStack, *, symbol: str, limit: int = 10) 
 
 def tool_search_announcements(stack: MarketStack, *, symbol: str, limit: int = 8) -> str:
     """Fetch recent company announcements via Eastmoney announcement API."""
-    import requests
+    from trade_compass_agent.data.announcements import announcement_page, document_url
 
     if not symbol.strip():
         return json.dumps({"error": "symbol required"}, ensure_ascii=False)
 
-    url = "https://np-anotice-stock.eastmoney.com/api/security/ann"
-    params = {
-        "sr": "-1",
-        "page_size": str(limit),
-        "page_index": "1",
-        "ann_type": "SHA,SZA",
-        "client_source": "web",
-        "f_node": "0",
-        "s_node": "0",
-        "stock_list": symbol.strip(),
-    }
-
     try:
-        rate_limit_domain(url)
-        resp = requests.get(url, params=params, headers=_EM_HEADERS, timeout=6)
-        resp.raise_for_status()
-        data = resp.json()
+        rows = announcement_page(symbol.strip(), size=limit, page=1)["list"]
     except Exception as exc:
         return json.dumps(
             {"symbol": symbol, "announcements": [], "error": short_error_message(exc)},
             ensure_ascii=False,
         )
 
-    items_raw = data.get("data", {}).get("list", [])
     items: list[dict] = []
-    for ann in items_raw[:limit]:
+    for ann in rows[:limit]:
+        if not isinstance(ann, dict):
+            continue
+        url = document_url(str(ann.get("art_code") or ""))
         items.append({
             "title": str(ann.get("title", "")).strip(),
             "time": str(ann.get("notice_date", "")).strip()[:16],
+            **({"url": url} if url else {}),
         })
 
     return json.dumps(

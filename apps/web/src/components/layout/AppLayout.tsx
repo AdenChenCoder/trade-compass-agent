@@ -1,68 +1,92 @@
-import { NavLink, Outlet } from "react-router-dom";
-import { BookOpen, Bot, Brain, Briefcase, ClipboardList, Clock, FlaskConical, Settings, Sparkles } from "lucide-react";
-import coinLogo from "../../../../shared/brand/coin-logo.svg";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { motion } from "motion/react";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
+import { BookOpen, Bot, Brain, Briefcase, ChartNoAxesCombined, ChevronRight, Clock, FileSearch, Menu, MessageSquare, Settings, Sparkles, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-const navLinkClass = ({ isActive }: { isActive: boolean }) =>
-  cn(
-    "inline-flex items-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition-colors",
-    isActive
-      ? "bg-primary text-primary-foreground"
-      : "text-muted-foreground hover:bg-muted hover:text-foreground",
-  );
+const navigation = [
+  { label: "工作空间", items: [
+    { path: "/agent", label: "Agent 对话", icon: MessageSquare },
+    { path: "/bots", label: "我的 Bot", icon: Bot },
+    { path: "/portfolio", label: "模拟持仓", icon: Briefcase },
+    { path: "/research", label: "历史回测", icon: ChartNoAxesCombined },
+  ] },
+  { label: "知识与执行", items: [
+    { path: "/memory", label: "记忆", icon: Brain },
+    { path: "/rules", label: "规则", icon: BookOpen },
+    { path: "/skills", label: "技能", icon: Sparkles },
+    { path: "/jobs", label: "日常任务", icon: Clock },
+    { path: "/audit", label: "审计回放", icon: FileSearch },
+  ] },
+  { label: "偏好设置", items: [{ path: "/settings", label: "设置", icon: Settings }] },
+];
 
 export function AppLayout() {
+  const { pathname } = useLocation();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuToggle = useRef<HTMLButtonElement>(null);
+  const [breadcrumb, setBreadcrumb] = useState<{ path: string; label: string } | null>(null);
+  const updateBreadcrumb = useCallback((path: string, label: string) => setBreadcrumb({ path, label }), []);
+  const closeMenu = useCallback(() => { setMenuOpen(false); menuToggle.current?.focus(); }, []);
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); closeMenu(); }
+    };
+    const desktop = window.matchMedia("(min-width: 768px)");
+    const onResize = () => { if (desktop.matches) setMenuOpen(false); };
+    window.addEventListener("keydown", onKey);
+    desktop.addEventListener("change", onResize);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      desktop.removeEventListener("change", onResize);
+    };
+  }, [closeMenu, menuOpen]);
+  const current = navigation.flatMap(group => group.items).find(item => item.path === pathname || pathname.startsWith(`${item.path}/`));
+
+  const childLabel = breadcrumb?.path === pathname ? breadcrumb.label : null;
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <header className="shrink-0 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
-        <div className="container flex min-h-14 flex-wrap items-center gap-2 py-2 sm:flex-nowrap sm:justify-between sm:gap-4">
-          <div className="flex items-center gap-2 font-semibold tracking-tight">
-            <img src={coinLogo} alt="" width={32} height={32} className="h-8 w-8 shrink-0" />
-            <span>交易罗盘</span>
-          </div>
-          <nav className="flex w-full items-center gap-1 overflow-x-auto whitespace-nowrap sm:w-auto" aria-label="主导航">
-            <NavLink to="/agent" className={navLinkClass}>
-              <Bot className="h-4 w-4" aria-hidden />
-              Agent
-            </NavLink>
-            <NavLink to="/portfolio" className={navLinkClass}>
-              <Briefcase className="h-4 w-4" aria-hidden />
-              持仓
-            </NavLink>
-            <NavLink to="/research" className={navLinkClass}>
-              <FlaskConical className="h-4 w-4" aria-hidden />
-              研究
-            </NavLink>
-            <NavLink to="/memory" className={navLinkClass}>
-              <Brain className="h-4 w-4" aria-hidden />
-              记忆
-            </NavLink>
-            <NavLink to="/audit" className={navLinkClass}>
-              <ClipboardList className="h-4 w-4" aria-hidden />
-              审计
-            </NavLink>
-            <NavLink to="/rules" className={navLinkClass}>
-              <BookOpen className="h-4 w-4" aria-hidden />
-              规则
-            </NavLink>
-            <NavLink to="/skills" className={navLinkClass}>
-              <Sparkles className="h-4 w-4" aria-hidden />
-              技能
-            </NavLink>
-            <NavLink to="/jobs" className={navLinkClass}>
-              <Clock className="h-4 w-4" aria-hidden />
-              任务
-            </NavLink>
-            <NavLink to="/settings" className={navLinkClass}>
-              <Settings className="h-4 w-4" aria-hidden />
-              设置
-            </NavLink>
+    <div className="workbench-shell">
+      <a href="#workspace" className="skip-link">跳到主要内容</a>
+      <aside className="workbench-rail">
+        <NavLink to="/agent" className="workbench-brand" aria-label="交易罗盘首页" onClick={() => setMenuOpen(false)}>
+          <span className="brand-mark" aria-hidden="true" />
+          <span className="brand-wordmark"><strong>交易罗盘</strong><small>TRADE COMPASS</small></span>
+        </NavLink>
+        <button ref={menuToggle} className="mobile-menu-toggle" type="button" aria-label={menuOpen ? "收起导航" : "展开导航"} aria-expanded={menuOpen} aria-controls="workbench-navigation" onClick={() => setMenuOpen(!menuOpen)}>
+          {menuOpen ? <X size={20} /> : <Menu size={20} />}
+        </button>
+        {menuOpen ? <button type="button" tabIndex={-1} aria-label="收起菜单" className="mobile-menu-backdrop" onClick={closeMenu} /> : null}
+        <nav id="workbench-navigation" className={cn("workbench-navigation", menuOpen && "is-open")} aria-label="主导航">
+          {navigation.map(group => (
+            <div className="navigation-group" key={group.label}>
+              <p className="navigation-label">{group.label}</p>
+              {group.items.map(({ path, label, icon: Icon }) => (
+                <NavLink key={path} to={path} title={label} aria-label={label} onClick={() => setMenuOpen(false)} className={({ isActive }) => cn("workspace-link", isActive && "is-active")}>
+                  {({ isActive }) => <>
+                  {isActive ? <motion.span layoutId="workspace-navigation" className="navigation-selection" aria-hidden="true" transition={{ duration: .3, ease: [.22, 1, .36, 1] }} /> : null}
+                  <Icon size={19} strokeWidth={1.7} aria-hidden />
+                  <span>{label}</span>
+                  <ChevronRight className="navigation-arrow" size={15} aria-hidden />
+                  </>}
+                </NavLink>
+              ))}
+            </div>
+          ))}
+        </nav>
+      </aside>
+      <div className="workbench-body" inert={menuOpen || undefined}>
+        <header className="workbench-topbar">
+          <nav className="workspace-breadcrumb" aria-label="当前位置"><span>工作台</span><ChevronRight size={13} aria-hidden />
+            {current && childLabel ? <><Link to={current.path}>{current.label}</Link><ChevronRight size={13} aria-hidden /><strong aria-current="page" title={childLabel}>{childLabel}</strong></> : <strong aria-current="page">{current?.label ?? "交易罗盘"}</strong>}
           </nav>
-        </div>
-      </header>
-      <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        <Outlet />
-      </main>
+          <span className="workbench-date">{new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date())}</span>
+        </header>
+        <main id="workspace" tabIndex={-1} className="workspace-content">
+          <Outlet context={updateBreadcrumb} />
+        </main>
+      </div>
     </div>
   );
 }

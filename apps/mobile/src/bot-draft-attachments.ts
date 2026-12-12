@@ -1,0 +1,63 @@
+import type { BotAttachment } from '../../shared/bot-attachments';
+import { transactBotDraft } from '../../shared/bot-draft-store';
+import type { QuestionReply } from '../../shared/bot-attention';
+
+export type AttachmentDraft = {
+  sources: BotAttachment[];
+  request?: { id: string; text: string; reply?: QuestionReply };
+};
+
+export const botDraftPrefix = (computerId: string) => `compass.bot-draft.v1:${computerId}:`;
+export type AttachmentDraftKey = [computerId: string, botId: string];
+
+export async function loadAttachmentDraft(key: AttachmentDraftKey): Promise<AttachmentDraft> {
+  if (!globalThis.indexedDB) return { sources: [] };
+  return transactBotDraft('readonly', (entries, result) => {
+    const request = entries.get(key);
+    request.onsuccess = () => result(request.result ?? { sources: [] });
+  });
+}
+
+export function saveAttachmentDraft(key: AttachmentDraftKey, draft: AttachmentDraft): Promise<void> {
+  return transactBotDraft('readwrite', entries => {
+    if (draft.sources.length || draft.request) entries.put(draft, key);
+    else entries.delete(key);
+  });
+}
+
+export function acknowledgeAttachmentDraft(key: AttachmentDraftKey, id: string, { onlyCurrentDraft = false } = {}): Promise<boolean> {
+  return transactBotDraft('readwrite', (entries, result) => {
+    const request = entries.get(key);
+    request.onsuccess = () => {
+      const sent = (request.result as AttachmentDraft | undefined)?.request;
+      if (sent?.id !== id) { result(false); return; }
+      const textKey = botDraftPrefix(key[0]) + key[1];
+      try {
+        const currentText = localStorage.getItem(textKey);
+        if (onlyCurrentDraft && currentText !== null && currentText !== sent.text) { result(false); return; }
+        if (currentText === sent.text) localStorage.removeItem(textKey);
+      } catch {
+        result(false);
+        return;
+      }
+      // Keep the request recoverable until the acknowledged text has been cleared.
+      entries.delete(key);
+      result(true);
+    };
+  });
+}
+
+export async function forgetBotDrafts(computerId: string): Promise<void> {
+  for (const key of Object.keys(localStorage)) {
+    if (key.startsWith(botDraftPrefix(computerId))) localStorage.removeItem(key);
+  }
+  if (!globalThis.indexedDB) return;
+  await transactBotDraft<void>('readwrite', entries => {
+    const keys = entries.getAllKeys();
+    keys.onsuccess = () => {
+      for (const key of keys.result) {
+        if (Array.isArray(key) && key[0] === computerId) entries.delete(key);
+      }
+    };
+  });
+}

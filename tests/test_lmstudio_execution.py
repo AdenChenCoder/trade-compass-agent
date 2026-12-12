@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import time
 import threading
@@ -411,8 +411,9 @@ def test_autonomous_hallucinated_fill_is_not_published_or_learned(tmp_path, monk
     monkeypatch.setattr(loop, "curate_turn_insight", lambda **kwargs: learned.append(kwargs))
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     AutonomousTradingStore(config.data_dir).set_enabled(True)
-    with pytest.raises(AgentTurnError, match="缺少本轮成交回执"):
-        ScheduledAgentSession(config, job_id="autonomous_trading").run("检查并执行交易", timeout=5)
+    scheduled = ScheduledAgentSession(config, job_id="autonomous_trading")
+    scheduled.run("检查并执行交易", timeout=5)
+    assert scheduled.degraded and scheduled.verification["report"] == "unavailable"
     assert not learned and not (config.data_dir / "paper_trades.jsonl").exists()
     session = next((config.data_dir / "agent_sessions").glob("*.jsonl"))
     assert claim not in session.read_text()
@@ -432,6 +433,20 @@ def test_reasoning_only_finish_uses_one_readonly_finalization_without_replaying_
 
     def handler(request):
         requests.append(request)
+        from report_contract_helpers import report_reply
+        payload = json.loads(request.content)
+        messages = [SimpleNamespace(content=message.get("content", "")) for message in payload.get("messages", [])]
+        if "prompt" in payload:
+            assert payload["max_tokens"] == (8192 if model.startswith("qwen3.5") else 16384)
+            user_json = payload["prompt"].split("<|im_start|>user\n", 1)[1].split("<|im_end|>", 1)[0]
+            messages = [SimpleNamespace(content=user_json)]
+        publication = report_reply(messages) if messages else None
+        if publication:
+            if "prompt" in payload:
+                body = 'data: ' + json.dumps({"choices": [{"text": publication.content, "finish_reason": "stop"}]}) + '\n\ndata: [DONE]\n\n'
+                return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+            return httpx.Response(200, text=_sse({"index": 0, "delta": {"content": publication.content}, "finish_reason": "stop"}),
+                                  headers={"content-type": "text/event-stream"})
         if len(requests) == 1:
             body = _sse({"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "order", "type": "function",
                 "function": {"name": "place_paper_trade", "arguments": json.dumps({"symbol": "000001", "side": "buy",
@@ -449,7 +464,7 @@ def test_reasoning_only_finish_uses_one_readonly_finalization_without_replaying_
         assert name == "place_paper_trade"
         orders.append(args)
         return json.dumps({"status": "executed", "trade_id": "actual-receipt", "symbol": "000001",
-                           "quantity": 100, "price": 10, "account": "short_stock", "side": "buy"})
+                           "quantity": 100, "price": 10, "account": "short_stock", "side": "buy", "timestamp": "2026-11-10T10:00:00+08:00"})
 
     monkeypatch.setattr("trade_compass_agent.llm.providers._usage_http_client",
                         lambda: httpx.Client(transport=httpx.MockTransport(handler)))
@@ -460,8 +475,9 @@ def test_reasoning_only_finish_uses_one_readonly_finalization_without_replaying_
     AutonomousTradingStore(config.data_dir).set_enabled(True)
     reply = ScheduledAgentSession(config, job_id="autonomous_trading").run("买入000001100股", timeout=5)
     assert len(orders) == 1 and "actual-receipt" in reply
-    assert [r.url.path for r in requests] == ["/v1/chat/completions"] * 3
-    finalization = json.loads(requests[-1].content)
+    assert [r.url.path for r in requests] == ["/v1/chat/completions"] * 3 + ["/v1/completions"] * 2
+    finalization = json.loads(requests[2].content)
+    assert all("tools" not in json.loads(request.content) for request in requests[2:])
     final_messages = json.dumps(finalization["messages"])
     assert "tools" not in finalization and "actual-receipt" in final_messages
     assert "private reasoning" not in final_messages and "private" not in reply
@@ -474,26 +490,34 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
     store = SqliteRunStore(config.data_dir / "scheduler.db")
     stopped = threading.Event()
 
-    def resolve(*_args, **_kwargs):
-        try:
-            while True:
-                _remaining_request_time()
-                time.sleep(.005)
-        finally:
-            stopped.set()
-
-    reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
     job = JobDefinition(id="probe", name="probe", description="", schedule="", workflow_id="postmarket_archive",
-                        agent_session="probe", trading_day_only=False, timeout_seconds=.08)
+                        agent_session="probe", trading_day_only=False, timeout_seconds=.25)
 
     async def run():
-        heartbeat = asyncio.create_task(asyncio.sleep(.02, result="alive"))
+        event_loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+
+        def resolve(*_args, **_kwargs):
+            event_loop.call_soon_threadsafe(started.set)
+            try:
+                while True:
+                    _remaining_request_time()
+                    time.sleep(.005)
+            finally:
+                stopped.set()
+
+        async def poll():
+            await started.wait()
+            return not stopped.is_set()
+
+        reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
+        heartbeat = asyncio.create_task(poll())
         result = await JobExecutor(config, store, reflection=reflection).execute(job, trigger="cli")
-        assert heartbeat.done() and await heartbeat == "alive"
+        assert heartbeat.done() and heartbeat.result()
         return result
 
     result = asyncio.run(run())
-    assert result.status == "timed_out" and stopped.is_set()
+    assert result.status == "timed_out" and stopped.wait(1)
 
 
 @pytest.mark.parametrize("stalled", [False, True])
@@ -540,6 +564,8 @@ def test_job_deadline_stops_current_llm_and_prevents_memory_fallback(tmp_path, m
                        steps=(engine.WorkflowStep(id="dreaming", type="tool", uses="tool:builtin.run_dreaming",
                            with_inputs={"job_id": "probe", "as_of": "2026-10-16"}),), timeout_seconds=30)
     stack = engine.MarketStack.from_config(config)
+    # Admission and execution must use the same frozen workflow definition.
+    monkeypatch.setattr(engine, "load_workflow_assets", lambda: {manifest.id: manifest})
     monkeypatch.setattr(engine, "run_workflow_asset_by_id", lambda _id, inputs, **kwargs:
                         engine.run_workflow_asset(manifest, inputs, stack=stack, **kwargs))
     store = SqliteRunStore(config.data_dir / "scheduler.db")
@@ -548,11 +574,20 @@ def test_job_deadline_stops_current_llm_and_prevents_memory_fallback(tmp_path, m
     started = time.monotonic()
     run = asyncio.run(JobExecutor(config, store).execute(job, trigger="api"))
     assert time.monotonic() - started < .8
-    assert run.status == "timed_out" and closed and len(requests) == 1
+    assert run.status == "timed_out"
+    assert stream_closed.wait(.5) and closed and len(requests) == 1
     assert not (tmp_path / "incorrect-fallback").exists()
     assert not (tmp_path / "late-write").exists()
-    record = json.loads((config.data_dir / "workflow_runs" / run.id / "run.json").read_text())
+    # The scheduler's terminal record is authoritative; its daemon may flush
+    # the derived workflow diagnostic immediately after returning.
+    record_path = config.data_dir / "workflow_runs" / run.id / "run.json"
+    flush_deadline = time.monotonic() + .5
+    while not record_path.exists() and time.monotonic() < flush_deadline:
+        time.sleep(.005)
+    record = json.loads(record_path.read_text())
     assert record["status"] == "timed_out"
+    assert not (tmp_path / "incorrect-fallback").exists()
+    assert not (tmp_path / "late-write").exists()
 
 
 def test_qwen38_vision_keeps_explicit_output_limit(monkeypatch, tmp_path):

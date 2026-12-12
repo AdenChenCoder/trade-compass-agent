@@ -36,6 +36,7 @@ def test_minute_primary_fetches_one_symbol_without_full_market_lookup(monkeypatc
     assert bars[0].symbol == symbol
     assert bars[0].close == 4.617
     assert bars[0].adjusted is False
+    assert bars[0].source == "akshare"
     assert get.call_count == 1
     assert get.call_args.kwargs["params"]["secid"] == f"{market}.{symbol}"
     assert get.call_args.kwargs["timeout"] == 1.5
@@ -52,6 +53,7 @@ def test_sina_minute_supports_etfs_and_preserves_raw_prices_and_timestamp(monkey
     assert bars[0].symbol == symbol
     assert bars[0].timestamp == datetime(2026, 9, 10, 15)
     assert bars[0].adjusted is False
+    assert bars[0].source == "sina"
     assert bars[0].volume == 11646200
     assert bars[0].amount == 53777488.5895
     assert get.call_count == 1
@@ -72,6 +74,7 @@ def test_etf_minute_falls_back_after_primary_disconnect_without_background_retri
     chain = ChainProvider([primary, SinaMinuteProvider(timeout=1)])
     bars = chain.get_bars("510300", "5m", 1)
     assert bars[0].close == 4.617
+    assert bars[0].source == "sina"
     assert chain.last_resolved_provider == "sina"
     assert get.call_count == 2
     assert primary.ak.method_calls == []

@@ -8,6 +8,7 @@ import json
 import re
 import socket
 import ssl
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from html import unescape
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -84,14 +85,35 @@ def fetch_url_text(
     max_bytes: int = _DEFAULT_MAX_BYTES,
 ) -> str:
     """Fetch a public URL and return extracted text content."""
+    return fetch_url_content(url, max_chars=max_chars, max_bytes=max_bytes)["content"]
+
+
+def fetch_url_content(url: str, *, max_chars: int = _DEFAULT_MAX_CHARS,
+                      max_bytes: int = _DEFAULT_MAX_BYTES) -> dict:
+    """Preserve structured PDF evidence alongside the compatible text field."""
     if max_chars <= 0 or max_bytes <= 0:
-        return "(failed to fetch URL: response limits must be positive)"
+        return {"content": "(failed to fetch URL: response limits must be positive)"}
     try:
         result = _fetch_with_redirects(url, max_bytes=max_bytes)
         if result.status >= 400:
-            return f"(failed to fetch URL: HTTP {result.status} {result.reason})"
+            return {"content": f"(failed to fetch URL: HTTP {result.status} {result.reason})"}
 
         content_type = result.headers.get("content-type", "")
+        if "application/pdf" in content_type.lower() or result.body.startswith(b"%PDF-"):
+            from trade_compass_agent.runtime.pdf_evidence import extract_pdf, unavailable
+
+            evidence = unavailable("response_truncated", result.body) if result.truncated else extract_pdf(result.body, max_chars=max_chars)
+            evidence["retrieved_at"] = datetime.now(timezone.utc).isoformat()
+            evidence["source_url"] = redact_url_for_display(url)
+            from trade_compass_agent.runtime.pdf_metrics import financial_table_facts
+
+            evidence["reported_metrics"], evidence["normalization_gaps"] = financial_table_facts(evidence)
+            content = "\n\n".join(f"--- 第 {page['page']} 页 ---\n{page['text']}" for page in evidence["pages"])
+            if evidence["status"] == "unavailable":
+                content = "PDF未能读取，本轮未取得可核验的正文或表格。"
+            elif evidence["status"] == "partial":
+                content += "\n[仅提取了部分页面或表格，不能据此判断全文未披露某项信息。]"
+            return {"content": content, "pdf_evidence": evidence}
         raw = _decode_body(result.body, content_type)
         if "json" in content_type.lower():
             text = raw
@@ -105,11 +127,14 @@ def fetch_url_text(
             text = text[:max_chars]
         if was_truncated:
             text += "\n... [内容已截断]"
-        return text or "(empty response)"
+        return {"content": text or "(empty response)"}
     except _BlockedURL as exc:
-        return f"(blocked URL: {exc})"
+        return {"content": f"(blocked URL: {exc})"}
     except Exception as exc:
-        return f"(failed to fetch URL: {exc})"
+        from trade_compass_agent.llm.providers import check_execution_active
+
+        check_execution_active()
+        return {"content": f"(failed to fetch URL: {exc})"}
 
 
 def _fetch_with_redirects(url: str, *, max_bytes: int) -> _HTTPResult:
@@ -283,7 +308,8 @@ def redact_url_for_display(url: str) -> str:
 
 def tool_fetch_url(url: str) -> str:
     """Tool entry point for the agent to call."""
-    text = fetch_url_text(url)
+    document = fetch_url_content(url)
+    text = document["content"]
     display_url = redact_url_for_display(url)
     reader_extract = _safe_reader_extract(display_url, text)
     return json.dumps(
@@ -292,6 +318,9 @@ def tool_fetch_url(url: str) -> str:
             "content": text,
             "chars": len(text),
             "reader_extract": reader_extract,
+            **({"pdf_evidence": document["pdf_evidence"]} if "pdf_evidence" in document else {}),
+            **({"unavailable": True, "error": "PDF未能读取，未取得可核验的正文或表格。"}
+               if document.get("pdf_evidence", {}).get("status") == "unavailable" else {}),
         },
         ensure_ascii=False,
     )

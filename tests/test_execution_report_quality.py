@@ -10,7 +10,8 @@ def test_rejections_remain_visible_separately_from_data_failures():
     reason = "T+1：当日买入的份额下一交易日才可卖出"
     results = [
         ("place_paper_trade", json.dumps({"error": reason, "trade_rejected": True})),
-        ("place_paper_trade", json.dumps({"status": "executed", "trade_id": "other-order"})),
+        ("place_paper_trade", json.dumps({"status": "executed", "trade_id": "other-order", "symbol": "000001", "account": "short_stock",
+                                                  "side": "buy", "quantity": 100, "price": 10.0, "timestamp": "2026-11-11T09:38:00"})),
         ("get_bars", json.dumps({"symbol": "000001", "error": "timeout"})),
     ]
     quality = assess_data_quality(results)
@@ -27,7 +28,7 @@ def test_rejected_quote_failure_keeps_its_actual_reason():
     assert quality.execution_warnings == [reason]
     assert not quality.warnings and not quality.degraded
     unexpected = assess_data_quality([("place_paper_trade", '{"error":"provider unavailable"}')])
-    assert unexpected.warnings
+    assert not unexpected.warnings and unexpected.execution_warnings
 
 
 def test_final_report_and_saved_history_label_rejection_truthfully(tmp_path, monkeypatch):
@@ -49,6 +50,8 @@ def test_final_report_and_saved_history_label_rejection_truthfully(tmp_path, mon
         ChatCompletion(
             content="本轮卖出未成交。工具确认当日买入受T+1限制，持仓与资金均未改变。下次执行前须核对可卖数量，本轮不重复下单，也不把历史买入视为新成交。"
         ),
+        ChatCompletion(content='{"schema_version":1,"items":[]}'),
+        ChatCompletion(content='{"missing":[]}'),
     ]
     monkeypatch.setattr(
         loop,
@@ -70,8 +73,8 @@ def test_final_report_and_saved_history_label_rejection_truthfully(tmp_path, mon
     )
     agent = loop.AgentLoop.from_config(config)
     result = agent.run_turn("尝试卖出当日刚买入的100股", session_id="scheduler-rejection-report")
-    assert reason in result.summary and "未成交记录" in result.summary
+    assert reason in result.summary and "本次未成交" in result.summary
     assert "暂不可用" not in result.summary and "数据可用性" not in result.summary
     assert not result.degraded
     saved = "\n".join(p.read_text() for p in config.data_dir.rglob("*.jsonl"))
-    assert "未成交记录" in saved and "暂不可用" not in saved
+    assert "本次未成交" in saved and "暂不可用" not in saved

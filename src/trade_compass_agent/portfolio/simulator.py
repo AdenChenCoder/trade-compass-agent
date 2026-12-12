@@ -17,6 +17,7 @@ from trade_compass_agent.config import TradingCostConfig
 from trade_compass_agent.data.network import run_with_timeout
 from trade_compass_agent.domain import AccountKind, PaperTrade, PortfolioPosition
 from trade_compass_agent.portfolio.costs import estimate_trade_fee
+from trade_compass_agent.portfolio.market_rules import daily_price_limits
 
 
 logger = logging.getLogger(__name__)
@@ -80,8 +81,10 @@ class PaperPortfolio:
         if trade.suspended:
             return False, "停牌标的不可交易"
         if trade.previous_close:
-            up_limit = round(trade.previous_close * (1 + trade.price_limit_pct), 2)
-            down_limit = round(trade.previous_close * (1 - trade.price_limit_pct), 2)
+            try:
+                down_limit, up_limit = daily_price_limits(trade.symbol, trade.previous_close, trade.price_limit_pct)
+            except ValueError as exc:
+                return False, str(exc)
             if trade.side == "buy" and trade.price > up_limit:
                 return False, f"买入价超过涨停价（涨停价 {up_limit}）"
             if trade.side == "sell" and trade.price < down_limit:
@@ -478,11 +481,14 @@ class JsonPaperPortfolio(PaperPortfolio):
         *,
         skip_t1: bool = False,
         before_record: Callable[[PaperPortfolio], None] | None = None,
+        before_validate: Callable[[PaperPortfolio], None] | None = None,
     ) -> None:
         from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
         with portfolio_transaction(self.path):
             self.trades = self._load()
+            if before_validate is not None:
+                before_validate(self)
             ok, message = self.validate_trade(trade, skip_t1=skip_t1)
             if not ok:
                 raise ValueError(message)

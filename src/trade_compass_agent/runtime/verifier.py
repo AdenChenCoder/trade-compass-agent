@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 
 
 def unverified_execution_claim(text: str, tool_results: list[tuple[str, str]]) -> bool:
-    """Reject affirmative current-trade claims without an execution receipt.
+    """Legacy offline diagnostic; must not gate publication or business state.
+
+    Detect affirmative current-trade claims without an execution receipt.
 
     Advice, rejected orders, and queried historical trades are not executions.
     This is a high-precision check; it does not infer orders from natural language.

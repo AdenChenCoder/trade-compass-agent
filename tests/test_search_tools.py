@@ -81,6 +81,55 @@ class TestSearchStockNews:
         assert result["count"] == 0
         assert result["news"] == []
 
+    @pytest.mark.parametrize("body", [{}, {"result": {"cmsArticleWebOld": {}}},
+                                      {"result": {"cmsArticleWebOld": [None]}},
+                                      {"code": 1, "result": {"cmsArticleWebOld": []}}])
+    def test_invalid_provider_payload_is_not_a_successful_empty_search(self, stack, body):
+        response = MagicMock(text=json.dumps(body))
+        with patch("requests.get", return_value=response):
+            result = json.loads(tool_search_stock_news(stack, symbol="000001"))
+
+        assert result == {"symbol": "000001", "news": [], "error": "新闻来源返回格式不完整"}
+
+    def test_batch_preserves_each_symbol_time_and_fetch_state_through_publication(self, stack, monkeypatch):
+        from trade_compass_agent.runtime.report_contract import EvidenceCatalog, Observation, ReportDocument, validate_document
+        from trade_compass_agent.runtime.report_quality import assess_data_quality
+
+        items = [{"title": "来源中的新闻标题", "date": "2026-12-04 07:51:00",
+                  "mediaName": "供应商刊载媒体", "url": "https://example.com/a"}]
+
+        def get(_url, *, params, **_kwargs):
+            symbol = json.loads(params["param"])["keyword"]
+            if symbol == "001280":
+                raise TimeoutError("timed out")
+            rows = items if symbol == "600519" else []
+            return MagicMock(text=json.dumps({"result": {"cmsArticleWebOld": {"list": rows}}}))
+
+        monkeypatch.setattr("trade_compass_agent.runtime.tools.search.rate_limit_domain", lambda _url: None)
+        with patch("requests.get", side_effect=get):
+            raw = tool_batch_search_news(stack, symbols="600519,000001,001280")
+
+        result = json.loads(raw)
+        assert result["count"] == 2
+        assert result["results"] == {"600519": [{"title": "来源中的新闻标题", "date": "2026-12-04 07:51:00",
+            "published_at": "2026-12-04 07:51:00", "source": "供应商刊载媒体", "url": "https://example.com/a"}],
+            "000001": []}
+        assert result["errors"] == {"001280": "Timeout"}
+        warnings = assess_data_quality([("batch_search_news", raw)]).warnings
+        assert set(warnings) == {"批量个股新闻（000001）返回 0 条", "批量个股新闻（001280）暂不可用"}
+        evidence = EvidenceCatalog.build([("batch_search_news", raw)], run_scope="batch-news")
+        headline, = (fact for fact in evidence.facts.values() if fact.metric == "title")
+        assert (headline.entity, headline.observed_at, headline.pointer) == (
+            "600519", "2026-12-03T23:51:00+00:00", "/results/600519/0/title")
+        document = ReportDocument(schema_version=1, items=[
+            Observation(id="headline", type="fact", section="overview", ref=headline.reference),
+        ])
+        findings, rendered, _ = validate_document(document, evidence)
+        assert not findings
+        assert "2026-12-04 07:51:00" in rendered["headline"]
+        assert "供应商刊载媒体" in rendered["headline"]
+        assert "https://example.com/a" in rendered["headline"]
+
     def test_batch_search_news_bounds_each_request(self, stack):
         with patch(
             "trade_compass_agent.runtime.tools.batch.run_with_timeout",

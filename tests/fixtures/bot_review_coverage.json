@@ -1,0 +1,142 @@
+{
+  "scope": "Captured synthetic-note report: missing review rows and premature persistence coverage",
+  "audit_items": [
+    {
+      "id": "inf-sample-limit",
+      "text": "数据性质被明确标记为示例行情，不能支持任何投资观点。笔记自身约定在示例数据下仅验证流程。因此，以下所有统计结果（包括基准收益）仅作为流程验证的产出，不得用于推断真实市场行为或策略有效性。"
+    },
+    {
+      "id": "inf-no-event",
+      "text": "在覆盖的46根日线中，按定义（收盘价>前5日最高价×1.0）检测到的突破事件数为0。由于没有触发事件，无法计算“突破后”的实际毛收益，因此无法将事件收益与基准收益进行对比，也无法验证“价格突破后通常上涨”这一观点。"
+    },
+    {
+      "id": "inf-baseline-context",
+      "text": "基准统计显示，在无事件触发的同区间内，38个合格日的平均毛收益为正，且71.1%的日子收益为正。但这只是背景市场表现，不代表突破策略的超额收益。由于事件数为0，该基准仅用于说明流程中基准构造的正确性，不能替代事件对比。"
+    },
+    {
+      "id": "gap-full-period",
+      "text": "任务要求历史区间为2020-01-01至2026-11-01，但实际数据仅覆盖2026-09-17至2026-11-01（46根日线），远小于请求区间。缺失2020-01-01至2026-09-16期间的数据，无法进行长周期验证。"
+    },
+    {
+      "id": "gap-event-evidence",
+      "text": "由于覆盖区间内突破事件数为0，缺少任何“突破后”的收益样本。无法提供事件收益的均值、中位数或分布，因此无法完成对“价格突破后通常上涨”观点的实质性验证。"
+    }
+  ],
+  "extraction": {
+    "rows": [
+      {
+        "id": "inf-sample-limit",
+        "numbers": []
+      },
+      {
+        "id": "inf-no-event",
+        "numbers": [
+          {
+            "statement": "在覆盖的46根日线中，按定义（收盘价>前5日最高价×1.0）检测到的突破事件数为0。",
+            "value": 46,
+            "unit": "根",
+            "role": "evidence_coverage",
+            "relation": "eq"
+          },
+          {
+            "statement": "在覆盖的46根日线中，按定义（收盘价>前5日最高价×1.0）检测到的突破事件数为0。",
+            "value": 5,
+            "unit": "日",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "在覆盖的46根日线中，按定义（收盘价>前5日最高价×1.0）检测到的突破事件数为0。",
+            "value": 1.0,
+            "unit": "",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "在覆盖的46根日线中，按定义（收盘价>前5日最高价×1.0）检测到的突破事件数为0。",
+            "value": 0,
+            "unit": "",
+            "role": "business_quantity",
+            "relation": "eq"
+          }
+        ]
+      },
+      {
+        "id": "inf-baseline-context",
+        "numbers": [
+          {
+            "statement": "基准统计显示，在无事件触发的同区间内，38个合格日的平均毛收益为正，且71.1%的日子收益为正。",
+            "value": 38,
+            "unit": "个",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "基准统计显示，在无事件触发的同区间内，38个合格日的平均毛收益为正，且71.1%的日子收益为正。",
+            "value": 71.1,
+            "unit": "%",
+            "role": "business_quantity",
+            "relation": "eq"
+          }
+        ]
+      },
+      {
+        "id": "gap-full-period",
+        "numbers": [
+          {
+            "statement": "任务要求历史区间为2020-01-01至2026-11-01，但实际数据仅覆盖2026-09-17至2026-11-01（46根日线），远小于请求区间。",
+            "value": "2020-01-01",
+            "unit": "",
+            "role": "time_identity",
+            "relation": "eq"
+          },
+          {
+            "statement": "任务要求历史区间为2020-01-01至2026-11-01，但实际数据仅覆盖2026-09-17至2026-11-01（46根日线），远小于请求区间。",
+            "value": "2026-11-01",
+            "unit": "",
+            "role": "time_identity",
+            "relation": "eq"
+          },
+          {
+            "statement": "任务要求历史区间为2020-01-01至2026-11-01，但实际数据仅覆盖2026-09-17至2026-11-01（46根日线），远小于请求区间。",
+            "value": "2026-09-17",
+            "unit": "",
+            "role": "time_identity",
+            "relation": "eq"
+          },
+          {
+            "statement": "任务要求历史区间为2020-01-01至2026-11-01，但实际数据仅覆盖2026-09-17至2026-11-01（46根日线），远小于请求区间。",
+            "value": 46,
+            "unit": "根",
+            "role": "evidence_coverage",
+            "relation": "eq"
+          }
+        ]
+      },
+      {
+        "id": "gap-event-evidence",
+        "numbers": [
+          {
+            "statement": "由于覆盖区间内突破事件数为0，缺少任何“突破后”的收益样本。",
+            "value": 0,
+            "unit": "",
+            "role": "business_quantity",
+            "relation": "eq"
+          }
+        ]
+      }
+    ]
+  },
+  "audit": {
+    "reviews": []
+  },
+  "coverage": {
+    "missing": [
+      {
+        "requirement": "保存研究成果",
+        "reason": "报告提供了分析结果，但执行记录（execution_records）为空，且未见任何关于文件保存或持久化操作的记录，无法确认研究成果已按要求保存。",
+        "gap_ids": []
+      }
+    ]
+  }
+}

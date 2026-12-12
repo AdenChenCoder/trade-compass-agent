@@ -74,7 +74,10 @@ def structure_specialist_output(profile: SpecialistProfile, output: str) -> dict
             },
         }
         if parsed is not None:
-            payload.update({key: parsed[key] for key in ("error", "incomplete_reason") if key in parsed})
+            payload.update({key: parsed[key] for key in ("error", "incomplete_reason", "status", "decisions", "research_evidence", "analyst_assessments", "verification") if key in parsed})
+            if isinstance(parsed.get("metadata"), dict):
+                payload["metadata"].update({key: parsed["metadata"][key]
+                    for key in ("plan_asset", "plan_asset_version") if key in parsed["metadata"]})
     else:
         payload = parsed if parsed is not None else {"raw_output": output}
         metadata = payload.setdefault("metadata", {})

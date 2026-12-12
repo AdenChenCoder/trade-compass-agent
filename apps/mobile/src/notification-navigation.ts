@@ -1,8 +1,10 @@
 // A notification click can arrive before React mounts or while the PWA is suspended.
 // The worker retains that intent until the mounted app acknowledges it.
-type Click = { id: string };
+type Click = { id: string; deliveryId?: string; created_at?: number };
 const valid = (value: unknown): value is Click => !!value && typeof value === 'object'
-  && 'id' in value && typeof value.id === 'string' && /^[a-f0-9]{32}$/.test(value.id);
+  && 'id' in value && typeof value.id === 'string' && /^[a-f0-9]{32}$/.test(value.id)
+  && (!('created_at' in value) || (typeof value.created_at === 'number' && Number.isFinite(value.created_at)))
+  && (!('deliveryId' in value) || (typeof value.deliveryId === 'string' && /^[a-f0-9]{32}$/.test(value.deliveryId)));
 
 async function exchange(message: { type: string; id?: string }): Promise<unknown> {
   const registration = await navigator.serviceWorker.getRegistration();
@@ -17,10 +19,10 @@ async function exchange(message: { type: string; id?: string }): Promise<unknown
   });
 }
 
-export function listenForNotificationNavigation(open: (id: string) => void) {
+export function listenForNotificationNavigation(open: (click: Click) => void) {
   if (!('serviceWorker' in navigator)) return () => {};
   let active = true;
-  const receive = (value: unknown) => { if (active && valid(value)) open(value.id); };
+  const receive = (value: unknown) => { if (active && valid(value)) open(value); };
   const pull = () => { void exchange({ type: 'compass-navigation-get' }).then(receive).catch(() => {}); };
   const visible = () => { if (document.visibilityState === 'visible') pull(); };
   const message = (event: MessageEvent) => {

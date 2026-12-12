@@ -139,6 +139,7 @@ class TurnResponsePayload(BaseModel):
     interrupted: bool = False
     warnings: list[str] = Field(default_factory=list)
     degraded: bool = False
+    verification: dict = Field(default_factory=dict)
 
 
 class ControlRequest(BaseModel):
@@ -212,6 +213,7 @@ class SessionMessagePayload(BaseModel):
     timestamp: str | None = None
     sections: list[SessionSectionPayload] | None = None
     tool_calls: list[ToolCallPayload] | None = None
+    verification: dict | None = None
 
 
 class SessionDetailPayload(BaseModel):
@@ -374,6 +376,7 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
         interrupted=result.interrupted,
         warnings=list(getattr(result, "warnings", []) or []),
         degraded=bool(getattr(result, "degraded", False)),
+        verification=dict(getattr(result, "verification", {}) or {}),
         sections=[
             TurnSectionPayload(
                 title=s.title,
@@ -524,7 +527,8 @@ def list_sessions_payload(store: SessionStore, limit: int, cursor: str | None = 
             before = (value[0], value[1])
         except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
             raise HTTPException(422, "invalid session cursor") from exc
-    items = store.list_recent(limit + 1, exclude_prefix=SCHEDULER_SESSION_PREFIX, before=before)
+    from trade_compass_agent.bots.ownership import bot_sessions
+    items = store.list_recent(limit + 1, exclude_prefix=SCHEDULER_SESSION_PREFIX, before=before, exclude_session_ids=set(bot_sessions(store.path.parent)))
     next_cursor = None
     if len(items) > limit:
         last = items[limit - 1]
@@ -579,6 +583,7 @@ def _session_message_payload(message) -> SessionMessagePayload:
         timestamp=message.timestamp.isoformat() if message.timestamp else None,
         sections=sections or None,
         tool_calls=tool_calls or None,
+        verification=getattr(message, "verification", None),
     )
 
 
@@ -655,6 +660,9 @@ def update_agent_session(session_id: str, body: SessionUpdateRequest) -> Session
 @router.delete("/sessions/{session_id}", status_code=204)
 def delete_agent_session(session_id: str) -> None:
     store = _session_store()
+    from trade_compass_agent.bots.ownership import bot_sessions
+    if session_id in bot_sessions(store.path.parent):
+        raise HTTPException(409, "请从 Bot 设置归档，保留工作和研究历史")
     if not store.delete(session_id):
         raise HTTPException(status_code=404, detail="session not found")
 

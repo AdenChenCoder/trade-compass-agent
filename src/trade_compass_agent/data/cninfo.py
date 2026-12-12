@@ -72,11 +72,9 @@ class AkshareCninfoProvider:
             end_date = end.strftime("%Y%m%d")
 
             if hasattr(self.ak, "stock_individual_notice_report"):
+                # AkShare renamed these parameters without changing their order.
                 return self.ak.stock_individual_notice_report(
-                    security=normalized,
-                    symbol="全部",
-                    begin_date=begin_date,
-                    end_date=end_date,
+                    normalized, "全部", begin_date, end_date,
                 )
             if hasattr(self.ak, "stock_zh_a_disclosure_report_cninfo"):
                 return self.ak.stock_zh_a_disclosure_report_cninfo(
@@ -111,6 +109,10 @@ class AkshareCninfoProvider:
             )
             event_type = str(row.get("公告类型") or row.get("category") or "公告")
             timestamp = _parse_timestamp(date_value)
+            payload = {"provider": self.name}
+            published_date = str(row.get("公告日期", ""))
+            if published_date == timestamp.date().isoformat():
+                payload["published_date"] = published_date
             events.append(
                 Event(
                     symbol=normalized,
@@ -118,7 +120,7 @@ class AkshareCninfoProvider:
                     title=str(title).strip(),
                     timestamp=timestamp,
                     source="akshare/cninfo",
-                    payload={"provider": self.name},
+                    payload=payload,
                 )
             )
         if not events:

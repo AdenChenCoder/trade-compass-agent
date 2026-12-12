@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from trade_compass_agent.config import AppConfig
@@ -70,6 +71,17 @@ class ScheduledAgentSession:
         run_id: str = "",
         attempt: int = 1,
         initial_portfolio: dict | None = None,
+        session_id: str | None = None,
+        verify_report_grounding: bool | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+        allowed_symbols: frozenset[str] | None = None,
+        structured_output: bool = False,
+        output_issues: Callable[[str], list[str]] | None = None,
+        initial_evidence: list[tuple[str, str]] | None = None,
+        initial_findings: list[dict] | None = None,
+        report_task: str | None = None,
+        premarket_report: bool = False,
+        weekly_strategy_report: bool = False,
     ) -> None:
         self.config = replace(
             config,
@@ -86,18 +98,29 @@ class ScheduledAgentSession:
         self.run_id = run_id
         self.step_id = step_id
         self.initial_portfolio = initial_portfolio
+        self._external_cancelled = is_cancelled
+        self._allowed_symbols = allowed_symbols
+        self._structured_output = structured_output
+        self._output_issues = output_issues
         self.attempt = max(1, int(attempt))
         self.warnings: list[str] = []
         self.degraded = False
-        self._verify_report_grounding = job_id in {"close", "eod_review", "postmarket", "weekly"} or (
-            job_id == "premarket" and str(step_id or "").startswith("agent_briefing")
-        )
+        self.verification: dict = {}
+        self._initial_evidence = list(initial_evidence or [])
+        self._initial_findings = list(initial_findings or [])
+        self._report_task = report_task
+        self._premarket_report = premarket_report
+        self._weekly_strategy_report = weekly_strategy_report
+        specialized = premarket_report or weekly_strategy_report or job_id == "autonomous_trading"
+        self._verify_report_grounding = specialized if verify_report_grounding is None else verify_report_grounding
         self.run_date = run_date or date.today()
         d = self.run_date.isoformat()
         if step_id:
             self.session_id = f"scheduler-{job_id}-{step_id}-{d}"
         else:
             self.session_id = f"scheduler-{job_id}-{d}"
+        if session_id is not None:
+            self.session_id = session_id
 
     def run(self, prompt: str, *, timeout: int = 1800) -> str:
         """Run an Agent turn. Raises on failure — no silent degradation.
@@ -110,7 +133,7 @@ class ScheduledAgentSession:
         """
         from trade_compass_agent.runtime.exceptions import AgentUnavailableError
         from trade_compass_agent.data.network import drain_timeout_workers, run_with_timeout
-        from trade_compass_agent.runtime.loop import AgentLoop, TOOL_ROUND_LIMIT_MESSAGE
+        from trade_compass_agent.runtime.loop import AgentLoop
         from trade_compass_agent.ops.autonomous_trading import JOB_ID
         from trade_compass_agent.llm.providers import _request_cancelled, _request_deadline
         import threading
@@ -127,6 +150,7 @@ class ScheduledAgentSession:
         def cancelled() -> bool:
             from trade_compass_agent.portfolio.trading_policy import AutonomousTradingStore
             return (stopped.is_set() or time.monotonic() >= deadline
+                    or bool(self._external_cancelled and self._external_cancelled())
                     or bool(parent_cancelled and parent_cancelled())
                     or (self.job_id == JOB_ID and not AutonomousTradingStore(self.config.data_dir).read()))
 
@@ -152,6 +176,16 @@ class ScheduledAgentSession:
                 )
                 agent.report_date = self.run_date.isoformat()
                 agent.verify_report_grounding = self._verify_report_grounding
+                agent.structured_output = self._structured_output
+                agent.output_issues = self._output_issues
+                agent.initial_evidence = self._initial_evidence
+                agent.initial_findings = self._initial_findings
+                agent.capture_task_report_completion = self.job_id.startswith("prompt-") and not self._verify_report_grounding
+                agent.report_task = self._report_task
+                agent.premarket_report = self._premarket_report
+                agent.premarket_timing = self.job_id == "premarket"
+                agent.weekly_strategy_report = self._weekly_strategy_report
+                agent.report_run_id = self.run_id or ""
                 agent.initial_portfolio = self.initial_portfolio
                 if self.job_id == "morning_plan" and self.step_id == "agent_plan":
                     from trade_compass_agent.portfolio.planning import premarket_reference_date
@@ -160,12 +194,14 @@ class ScheduledAgentSession:
                     agent._tools.planning_reference_date = reference_date
                 excluded = set(SCHEDULER_EXCLUDED_TOOLS)
                 if self._tool_whitelist is not None:
+                    agent._tools.allowed_tools = frozenset(self._tool_whitelist)
                     all_tools = {
                         s.get("function", s).get("name", "")
                         for s in agent._tools.schemas
                     }
                     excluded |= all_tools - self._tool_whitelist
                 agent._tools._exclude_tools = excluded
+                agent._tools.allowed_symbols = self._allowed_symbols
                 agent._tools.trade_execution_guard = guard_execution
                 for store_name in ("_memory_store", "_skill_store"):
                     store = getattr(agent, store_name, None)
@@ -173,11 +209,16 @@ class ScheduledAgentSession:
                         store._commit_guard = guard_execution
                 turn_options = {"is_cancelled": cancelled}
                 dated_prompt = (f"本次任务日期：{self.run_date.isoformat()}（{self.config.scheduler.timezone}）。"
-                                "本任务的今天及本周均以此日期为基准，工具取回时间不改变归档日。\n\n" + prompt)
+                                "本任务的今天及本周均以此日期为基准，工具取回时间不改变归档日。\n"
+                                f"本次独立执行标识：{self.run_id or '未提供'}；执行尝试：{self.attempt}。"
+                                "同一会话中的先前报告与工具记录属于历史运行，不代表本次任务已经执行。"
+                                "即使任务文字相同，也须完成本次要求的取数或检查；不可复述旧报告冒充新结果。"
+                                "先前写操作属于历史成交或操作记录，不因再次执行而重放。\n\n" + prompt)
                 response = agent.run_turn(wrap_scheduler_prompt(dated_prompt), session_id=self.session_id,
                                           **turn_options)
                 self.warnings = list(getattr(response, "warnings", []) or [])
                 self.degraded = getattr(response, "degraded", False) is True
+                self.verification = dict(getattr(response, "verification", {}) or {})
                 if getattr(response, "interrupted", False) is True:
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"Scheduled agent {self.job_id} deadline reached")
@@ -188,8 +229,6 @@ class ScheduledAgentSession:
                 )
                 if not text:
                     raise AgentUnavailableError(f"Agent returned empty response for job {self.job_id}")
-                if text.startswith(TOOL_ROUND_LIMIT_MESSAGE):
-                    raise AgentUnavailableError(f"Agent reached tool round limit for job {self.job_id}")
                 return text
 
         try:
@@ -219,7 +258,10 @@ async def run_agent_step(
     step_id: str | None = None,
     tool_whitelist: set[str] | None = None,
 ) -> StepOutput:
-    """Shared Agent step executor. Agent failure = step failure = Job failure."""
+    """Keep report completeness separate from actual agent execution failure."""
+    from dataclasses import asdict
+    from trade_compass_agent.runtime.report_publication import upstream_evidence
+    evidence, findings = upstream_evidence(ctx.config.data_dir, ctx.upstream, ctx.run_id)
     session = ScheduledAgentSession(
         ctx.config,
         job_id=job_id,
@@ -229,14 +271,30 @@ async def run_agent_step(
         run_id=ctx.run_id,
         initial_portfolio=(ctx.upstream.get("portfolio_check", StepOutput.empty()).data
                            if job_id == "morning_plan" and step_id == "agent_plan" else None),
+        initial_evidence=[*ctx.report_evidence, *evidence],
+        initial_findings=[*ctx.report_findings, *(asdict(f) for f in findings)],
+        report_task=ctx.report_task,
+        premarket_report=ctx.premarket_report,
+        weekly_strategy_report=ctx.weekly_strategy_report,
     )
     timeout = ctx.step_timeout_seconds or 1800
+    started_at = datetime.now()
     try:
         text = await asyncio.to_thread(session.run, prompt, timeout=timeout)
     except Exception as exc:
+        # The turn may already have executed operations before report failure.
+        # Its persisted typed terminal record survives this wrapper and reopen.
+        from trade_compass_agent.runtime.session import SessionStore
+        saved = SessionStore(ctx.config.data_dir / "agent_sessions").load(session.session_id)
+        last = saved.messages[-1] if saved and saved.messages else None
+        if last and last.timestamp >= started_at and last.verification:
+            return StepOutput(message="报告未完成，操作记录已保留", data={
+                "analysis": last.content, "degraded": True, "verification": last.verification,
+                "session_id": session.session_id, "error": "报告未完成，操作记录已保留"})
         raise StepExecutionError(f"Agent 执行失败 ({job_id}): {exc}") from exc
-    return StepOutput(message="Agent 分析完成", data={"analysis": text,
-        "warnings": session.warnings, "degraded": session.degraded, "session_id": session.session_id})
+    return StepOutput(message="部分分析待核实" if session.degraded else "Agent 分析完成", data={"analysis": text,
+        "warnings": session.warnings, "degraded": session.degraded, "session_id": session.session_id,
+        "verification": session.verification})
 
 
 def _select_scheduler_response_text(summary: str | None, session_file: Path) -> str:

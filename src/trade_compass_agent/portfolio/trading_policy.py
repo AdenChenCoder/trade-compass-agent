@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import fcntl
 import json
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from trade_compass_agent.concurrency import atomic_write, get_path_lock
+from trade_compass_agent.concurrency import atomic_write, file_transaction
 from trade_compass_agent.domain import AccountKind
 from trade_compass_agent.portfolio.accounts import AccountStore
 
@@ -23,17 +21,9 @@ class TradeRejected(ValueError):
         self.payload = {"error": message, "code": code, "trade_rejected": True, **details}
 
 
-@contextmanager
 def portfolio_transaction(ledger_path: Path):
-    """Serialize ledger commits and switch changes across threads and processes."""
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    with get_path_lock(ledger_path):
-        with ledger_path.with_suffix(".lock").open("a") as lock_file:
-            fcntl.flock(lock_file, fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock_file, fcntl.LOCK_UN)
+    """Serialize commits and switch changes with the existing reentrant file lock."""
+    return file_transaction(ledger_path.resolve().with_suffix(".lock"))
 
 
 class AutonomousTradingStore:
@@ -58,8 +48,8 @@ class AutonomousTradingStore:
         return enabled
 
 
-def require_single_account(data_dir: Path, account: AccountKind):
-    matches = [a for a in AccountStore(data_dir / "accounts.json").list() if a.kind == account]
+def require_single_account(data_dir: Path, account: AccountKind, *, initialize: bool = True):
+    matches = [a for a in AccountStore(data_dir / "accounts.json", initialize=initialize).list() if a.kind == account]
     if len(matches) != 1:
         raise ValueError(f"账户类型 {account.value} 对应 {len(matches)} 个账户，无法确定持仓归属")
     return matches[0]
@@ -71,6 +61,12 @@ def buying_power(portfolio: PaperPortfolio, data_dir: Path, account: AccountKind
     if not math.isfinite(capital) or capital < 0:
         raise ValueError(f"账户 {matched.name} 的总资金无效")
     return portfolio.cash_balance(account, capital)
+
+
+def account_capital_weight_pct(market_value: float, capital: float | None) -> float | None:
+    if capital is None or not math.isfinite(capital) or capital <= 0:
+        return None
+    return round(market_value / capital * 100, 2)
 
 
 def account_balances(portfolio: PaperPortfolio, data_dir: Path) -> list[dict]:

@@ -4,10 +4,18 @@ import json
 import math
 import re
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from trade_compass_agent.data.quality import DataQualityLayer
 from trade_compass_agent.data.metadata import bars_metadata
 from trade_compass_agent.runtime.market_stack import MarketStack
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def _daily_bar_date(timestamp: datetime) -> str:
+    local = timestamp.astimezone(_SHANGHAI) if timestamp.tzinfo is not None else timestamp
+    return local.date().isoformat()
 
 
 def _meta_tag(source: str, freshness: str = "realtime") -> dict:
@@ -43,6 +51,7 @@ def tool_get_bars(stack: MarketStack, *, symbol: str, timeframe: str = "1d", lim
         "bars": [
             {
                 "timestamp": bar.timestamp.isoformat(),
+                **({"trade_date": _daily_bar_date(bar.timestamp)} if timeframe == "1d" else {}),
                 "open": bar.open,
                 "high": bar.high,
                 "low": bar.low,
@@ -140,17 +149,20 @@ def tool_get_events(stack: MarketStack, *, symbol: str, limit: int = 5) -> str:
             {"symbol": symbol, "events": [], "error": str(exc), "provider": getattr(stack.cninfo_provider, "name", None)},
             ensure_ascii=False,
         )
+    observations = []
+    for event in events:
+        observation = {
+            "title": event.title,
+            "event_type": event.event_type,
+            "timestamp": event.timestamp.isoformat(),
+            "source": event.source,
+        }
+        if published_date := event.payload.get("published_date"):
+            observation["published_date"] = published_date
+        observations.append(observation)
     payload = {
         "symbol": symbol,
         "provider": getattr(stack.cninfo_provider, "name", None),
-        "events": [
-            {
-                "title": event.title,
-                "event_type": event.event_type,
-                "timestamp": event.timestamp.isoformat(),
-                "source": event.source,
-            }
-            for event in events
-        ],
+        "events": observations,
     }
     return json.dumps(payload, ensure_ascii=False)

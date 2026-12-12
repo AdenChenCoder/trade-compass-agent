@@ -171,6 +171,13 @@ def tool_compute_volume_ratio(
         "current_volume": int(current_vol),
         "avg_volume": int(avg_vol),
         "volume_ratio": round(ratio, 3),
+        "volume_basis": {
+            "formula": "current_volume / mean(last period bar volumes)",
+            "includes_current_bar": True,
+            "window_start": df.index[-period].isoformat(),
+            "window_end": df.index[-1].isoformat(),
+            "bar_count": period,
+        },
         "interpretation": _volume_interpretation(ratio),
     }, ensure_ascii=False)
 

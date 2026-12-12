@@ -1,19 +1,21 @@
+import { executionLabels } from '../../shared/execution-labels';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
+import { ReadState } from './ReadState';
 
-export interface Notice { title: string; message: string; severity: string; task_status?: string | null }
+export interface Notice { bot_id?: string | null; bot_work_id?: string | null; bot_artifact_id?: string | null; bot_observation_event_id?: string | null; bot_observation_kind?: 'suspension' | null; title: string; message: string; severity: string; task_status?: string | null; research_task_id?: string | null; research_check_id?: string | null }
 
 function noticeResult(notice: Notice): { tone: 'error' | 'warning' | ''; label: string } {
-  if (notice.task_status === 'failed') return { tone: 'error', label: '任务失败' };
+  if (notice.task_status === 'failed') return { tone: 'error', label: executionLabels.failed };
   if (notice.task_status === 'timed_out') return { tone: 'error', label: '任务超时' };
-  if (notice.task_status === 'degraded') return { tone: 'warning', label: '结果不完整' };
-  if (notice.severity === 'error') return { tone: 'error', label: '任务失败' };
+  if (notice.task_status === 'degraded') return { tone: 'warning', label: executionLabels.degraded };
+  if (notice.severity === 'error') return { tone: 'error', label: executionLabels.failed };
   if (notice.severity === 'warning' || notice.severity === 'critical') return { tone: 'warning', label: '提醒' };
   return { tone: '', label: '任务结果' };
 }
 
-export function TaskMessages({ notices, notificationClick }: { notices: Notice[]; notificationClick: string | null }) {
+export function TaskMessages({ notices, notificationClick, readState }: { notices: Notice[]; notificationClick: string | null; readState?: 'loading' | 'unavailable' }) {
   const [active, setActive] = useState<{ notice: Notice; opener: HTMLButtonElement; entry: string } | null>(null);
   const navigation = useRef<{ entry: string; returning: boolean } | null>(null);
   const returnToList = useCallback(() => {
@@ -35,9 +37,9 @@ export function TaskMessages({ notices, notificationClick }: { notices: Notice[]
     return { notice, key: `${content}:${occurrence}`, result: noticeResult(notice) };
   });
   return <section className="notices-view" aria-label="任务结果">
-    <div className="section-heading"><h2>最近的任务</h2><span>{notices.length} 条消息</span></div>
-    {notices.length === 0 ? <div className="empty"><Icon name="bell" /><h3>还没有任务消息</h3><p>任务结果和提醒会出现在这里。</p></div> : cards.map(({ notice, key, result }) => <article className={`task-card ${result.tone ? `task-${result.tone}` : ''}`} key={key}>
-      <button className="task-card-open" aria-label={`查看任务详情：${notice.title}`} aria-haspopup="dialog"
+    <div className="section-heading"><h2>最近的任务</h2>{notices.length > 0 || !readState ? <span>{notices.length} 条消息</span> : null}</div>
+    {notices.length === 0 && readState ? <ReadState subject="任务消息" state={readState} /> : notices.length === 0 ? <div className="empty"><Icon name="bell" /><h3>还没有任务消息</h3><p>任务结果和提醒会出现在这里。</p></div> : cards.map(({ notice, key, result }) => <article className={`task-card ${result.tone ? `task-${result.tone}` : ''}`} key={key}>
+      <button className="task-card-open" aria-label={`查看任务详情：${notice.title}`} aria-description={result.label} aria-haspopup="dialog"
         onClick={event => {
           const entry = crypto.randomUUID();
           // A user gesture creates one history entry, independent of effect replays.
@@ -115,6 +117,9 @@ function NoticeDetails({ notice, opener, entry, onReturn, onClose }: { notice: N
       <div className="notice-sheet-content" tabIndex={0} aria-label="完整任务消息">
         <h3 className="detail-section-title">完整消息</h3>
         <Markdown text={notice.message} />
+        {notice.bot_id ? <a className="secondary notice-bot-link" href={`?${new URLSearchParams({
+          bot: notice.bot_id, ...(notice.bot_observation_event_id ? { observation: notice.bot_observation_event_id } : {}),
+        })}`}>{notice.bot_observation_kind === 'suspension' ? '查看停牌依据' : notice.bot_observation_event_id ? '查看公告依据' : '打开 Bot 继续交流'}</a> : null}
       </div>
       <div className="notice-sheet-actions">
         {copyStatus ? <p role="status">{copyStatus}</p> : null}

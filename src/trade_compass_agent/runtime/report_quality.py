@@ -10,12 +10,24 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from trade_compass_agent.runtime.report_metrics import (
+    reported_metric_facts, volume_basis_facts, research_metric_issues,
+)
+
 
 @dataclass
 class DataQuality:
     warnings: list[str] = field(default_factory=list)
     degraded: bool = False
     execution_warnings: list[str] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)
+    failed_news_queries: dict[str, str] = field(default_factory=dict)
+    empty_news_queries: dict[str, str] = field(default_factory=dict)
+
+    def reject(self, code, message, tool, scope=""):
+        self.degraded = True
+        self.findings.append({"category": "data", "code": code, "message": message,
+                              "tool": tool, "scope": scope})
 
 
 _CORE_DATA = {"analyze_portfolio", "get_bars", "batch_get_bars", "sina_realtime_quote",
@@ -25,7 +37,7 @@ _LABELS = {"analyze_portfolio": "持仓行情", "get_bars": "K线", "batch_get_b
            "get_market_constraints": "交易约束", "get_fund_flow": "资金流", "get_chip_distribution": "筹码数据"}
 _LABELS.update({"compute_ma": "均线", "compute_rsi": "RSI", "compute_macd": "MACD",
                 "compute_bollinger": "布林带", "compute_volume_ratio": "量比", "get_fundamentals": "基本面",
-                "search_stock_news": "个股新闻", "search_announcements": "公告",
+                "search_stock_news": "个股新闻", "batch_search_news": "批量个股新闻", "search_announcements": "公告",
                 "search_market_flash": "市场快讯", "search_hot_stocks": "热门股数据"})
 
 
@@ -37,6 +49,16 @@ def payloads(tool_results):
             continue
         if isinstance(value, dict):
             yield name, value
+            if name == "dispatch_specialists":
+                from trade_compass_agent.runtime.specialists.multi_agent.evidence import nested_research_receipts
+
+                for tool, result in nested_research_receipts(value):
+                    try:
+                        receipt = json.loads(result)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(receipt, dict):
+                        yield tool, receipt
 
 
 def review_report_evidence(text, task, tool_results, llm_call) -> list[str]:
@@ -72,6 +94,12 @@ def review_report_evidence(text, task, tool_results, llm_call) -> list[str]:
         "只核对原文已经写出的事实；省略不等于矛盾，不能要求补齐所有原始数据、引用格式、全局前置条件或未谈及的细节。"
         "原文数值与给定字段相等时应判为一致；不要为了提出问题而重写正确内容。"
         "来源不全时应写未知或待核实。条件性建议可以保留，但其事实前提必须有依据。"
+        "reported_metrics是本轮抓取文本明确报道的数值及期间，不是对来源真实性的认证；"
+        "逐项核对元/万元/亿元、营业收入/营业总收入、归母/扣非、单季/累计、减少/净减少。"
+        "不同来源或期间不得拼接推算。volume_basis说明量比窗口是否包含当期，不能改写分母。"
+        "占比升降须有相同分母和可比期间；当期占比较高不证明占比提升。区分均量与相对均量的倍数。"
+        "确定性因果解释须有来源支持；现金流增加本身不能证明主营盈利质量改善，应核对来源披露的原因。"
+        "明确标为可能、假设的解释不是已证实的因果；不要仅因出现因果词就拒绝有依据或有条件的解释。"
         '仅返回 JSON {"valid":true,"issues":[]}；有错则 valid=false，issues 为 [{"line":1,'
         '"reason":"最短字段差异、来源日期或缺失证据，80字以内"}]。'
         "line必须使用输入report_lines的一基行号；最多8项，每项只写直接依据，不展开推演过程。"
@@ -122,6 +150,12 @@ def _quality_queries(name, data):
             timeframe = f"error:{data.get('content_hash', '')}"
         # Fact-check repairs retain the existing same-bucket correction contract;
         # runtime/invalid-bucket failures need the stronger receipt correlation.
+    if name == "batch_search_news" and isinstance(data.get("results"), dict):
+        for symbol, items in data["results"].items():
+            yield (name, symbol, timeframe), {"news": items}
+        for symbol, error in data.get("errors", {}).items():
+            yield (name, symbol, timeframe), {"error": error}
+        return
     if name == "sina_realtime_quote" or name == "batch_get_bars":
         results = ({row["symbol"]: row for row in data.get("quotes", []) if isinstance(row, dict) and row.get("symbol")}
                    if name == "sina_realtime_quote" else data.get("results", {}))
@@ -149,8 +183,11 @@ def assess_data_quality(tool_results, *, planning_reference_date: str | None = N
     latest = {}
     result = DataQuality()
     for name, data in payloads(tool_results):
-        if name == "place_paper_trade" and data.get("trade_rejected") is True and data.get("error"):
-            result.execution_warnings.append(str(data["error"]))
+        if name in {"place_paper_trade", "batch_paper_trades"}:
+            from trade_compass_agent.runtime.report_execution import execution_evidence
+            records = execution_evidence([(name, json.dumps(data))]).records
+            result.execution_warnings.extend(str(data["error"]) if name == "place_paper_trade" and data.get("trade_rejected") is True
+                else row["message"] for row in records if row["status"] in {"rejected", "unknown"})
             continue
         if (name == "write_memory" and data.get("path") and data.get("content_hash")
                 and not any(data.get(key) for key in ("error", "fact_check_failed", "execution_unconfirmed"))):
@@ -166,7 +203,7 @@ def assess_data_quality(tool_results, *, planning_reference_date: str | None = N
         label = _LABELS.get(name, name)
         if name == "write_memory" and data.get("fact_check_failed"):
             result.warnings.append(f"记忆未保存（{scope}）：{'；'.join(data.get('issues', []))}")
-            result.degraded = True
+            result.reject("memory_validation_failed", result.warnings[-1], name, scope)
             continue
         if data.get("error") or data.get("unavailable") is True:
             if name == "write_memory":
@@ -174,12 +211,20 @@ def assess_data_quality(tool_results, *, planning_reference_date: str | None = N
                 continue
             reason = "查询参数有误，未取得对应数据" if data.get("error_type") == "invalid_arguments" else "暂不可用"
             result.warnings.append(f"{label}{'（' + scope + '）' if scope else ''}{reason}")
-            result.degraded |= name in _CORE_DATA
+            if name == "batch_search_news":
+                result.failed_news_queries[scope] = result.warnings[-1]
+            if name in _CORE_DATA:
+                result.reject("invalid_arguments" if data.get("error_type") == "invalid_arguments" else "source_unavailable",
+                              result.warnings[-1], name, scope)
+        if name == "batch_search_news" and data.get("news") == []:
+            result.warnings.append(f"{label}（{scope}）返回 0 条")
+            result.empty_news_queries[scope] = result.warnings[-1]
         if isinstance(data.get("unavailable"), list) and data["unavailable"]:
             result.warnings.append(f"{label}部分数据未取得：{', '.join(data['unavailable'])}")
         if data.get("errors"):
             result.warnings.append(f"{label}部分查询未取得数据")
-            result.degraded |= name in _CORE_DATA
+            if name in _CORE_DATA:
+                result.reject("partial_source_failure", result.warnings[-1], name, scope)
         if name == "get_fundamentals" and data.get("has_real_fundamentals") is False:
             result.warnings.append(f"{scope}真实基本面数据未取得，不能据此判断估值")
         result.warnings.extend(str(w) for w in data.get("warnings", []) if isinstance(w, str))
@@ -198,7 +243,7 @@ def assess_data_quality(tool_results, *, planning_reference_date: str | None = N
                     stale.append(p["symbol"])
             if stale:
                 result.warnings.append(f"持仓价格未更新：{', '.join(stale)}，不能据此判断当前盈亏")
-                result.degraded = True
+                result.reject("valuation_unavailable", result.warnings[-1], name, ",".join(stale))
     result.warnings = list(dict.fromkeys(result.warnings))
     result.execution_warnings = list(dict.fromkeys(result.execution_warnings))
     return result
@@ -207,7 +252,8 @@ def assess_data_quality(tool_results, *, planning_reference_date: str | None = N
 def report_facts(tool_results) -> dict:
     """Small evidence snapshot for a read-only report correction."""
     facts = {}
-    for name, data in payloads(tool_results):
+    observations = list(payloads(tool_results))
+    for name, data in observations:
         if data.get("error"):
             continue
         for row in data.get("quotes", []) if name == "sina_realtime_quote" else []:
@@ -236,6 +282,10 @@ def report_facts(tool_results) -> dict:
                         fact["price"] = row.get("last_price")
         if data.get("symbol") and name == "compute_ma":
             facts.setdefault(data["symbol"], {})["ma"] = data.get("ma", {})
+    for row in reported_metric_facts(observations):
+        facts.setdefault(row["symbol"], {}).setdefault("reported_metrics", []).append(row)
+    for row in volume_basis_facts(observations):
+        facts.setdefault(row["symbol"], {}).setdefault("volume_basis", []).append(row)
     return facts
 
 
@@ -351,6 +401,14 @@ def _instrument_name_claims(line, symbol, tool_names, verified_names=(), *, iden
                           r"(?=\s*(?:[|/—–（(]|$))", line)
     explicit_heading = re.match(r"\s*#{1,6}\s.*(?:候选|持仓|标的|股票)", line)
     adjacent = [value for value in adjacent if value in verified_names or explicit_heading or identity_cell]
+    if explicit_heading:
+        # Descriptive heading suffixes are not part of the issuer identity.
+        # Keep the full verified name (including ST/N/C prefixes); never accept
+        # an arbitrary company name merely because it starts with a known name.
+        suffix = r"(?:持仓|详细|技术|基本面|行情)?(?:表现|分析|复核|复盘)"
+        adjacent = [next((name for name in sorted(verified_names, key=len, reverse=True)
+                          if value.startswith(name) and re.fullmatch(suffix, value[len(name):])), value)
+                    for value in adjacent]
     for claimed in direct + reverse + adjacent:
         named_fields = re.findall(r"(?:^|[,，])\s*(?:公司名称|股票名称|名称|简称|name)\s*[:：=]\s*([^,，]+)", claimed)
         yield from (value.strip().rstrip("*") for value in named_fields)
@@ -416,16 +474,17 @@ def _fund_flow_issues(text, tool_results, reference_date):
         else:
             for match in re.finditer(r"(?<![\w])([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9]*?)\s*"
                                      r"(?:净?流入|净?流出)?\s*[（(]?\s*" + amount + r"\s*(亿|万|元)", line):
-                label = re.sub(r"(?:净?流入|净?流出|约)$", "", match[1])
+                label = re.sub(r"(?:净?流入|净?流出|约|以)$", "", match[1])
                 if label and not re.search(r"合计|总计|总额|超|至少|上限|均|与|资金|净流|单日|主力", label):
                     claims.append((label, match[2], match[3], "净流出" in match[0] or "净流出" in section))
         for label, raw, unit, outflow in claims:
             label = re.sub(r"\s*[（(]\d{6}[）)]$", "", label)
-            # Reports may append a classification ("固态电池概念") or shorten
+            # Reports may append a classification ("固态电池概念板块") or shorten
             # it ("金融"). Only unambiguous aliases can be checked numerically.
             matches = [(key, name, value) for key, rows in snapshots.items() for name, value in rows.items()
-                       if name == label or re.sub(r"(?:行业|概念)$", "", label) == name
-                       or re.sub(r"(?:行业|概念)$", "", name) == label]
+                       if name == label or (key != "main_force_top" and
+                           {label, re.sub(r"(?:行业|概念)?板块$|(?:行业|概念)$", "", label)}
+                           & {name, re.sub(r"(?:行业|概念)?板块$|(?:行业|概念)$", "", name)})]
             if not matches:
                 matches = [(key, name, value) for key, rows in snapshots.items() for name, value in rows.items()
                            if len(label) >= 2 and name.startswith(label)]
@@ -526,6 +585,11 @@ def _relative_date_issues(text, reference_date):
     stamp = r"(?:(?:\d{4})-)?\d{1,2}[-/]\d{1,2}"
     patterns = [rf"(?P<date>{stamp})\s*[（(]\s*(?P<label>今日|明日|昨日)\s*[）)]",
                 rf"(?P<label>今日|明日|昨日)\s*[（(]\s*(?P<date>{stamp})\s*[）)]"]
+    weekdays = "一二三四五六日"
+    weekday_patterns = [
+        rf"(?<![\d/-])(?P<date>{stamp})\s*[（(]?\s*(?:周|星期)(?P<weekday>[一二三四五六日天])",
+        rf"(?:周|星期)(?P<weekday>[一二三四五六日天])\s*[（(]\s*(?P<date>{stamp})(?![\d/-])",
+    ]
     issues = []
     for line in text.splitlines():
         if re.search(r"原文|旧文|原记录|历史记录|此前记录|曾写|新闻标题", line):
@@ -541,6 +605,18 @@ def _relative_date_issues(text, reference_date):
                     continue
                 if actual != expected:
                     issues.append(f"相对日期与报告日期{reference}不一致：{match[0]}，{match['label']}应为{expected}")
+        for pattern in weekday_patterns:
+            for match in re.finditer(pattern, line):
+                context = reference
+                # Relative headings can cross a calendar-year boundary.
+                relative = re.search(r"(今日|明日|昨日)\s*[（(]?\s*$", line[:match.start()])
+                if relative:
+                    context += timedelta(days={"昨日": -1, "今日": 0, "明日": 1}[relative[1]])
+                observed = _report_date_context(match["date"], context.isoformat())
+                if observed:
+                    expected_weekday = weekdays[date.fromisoformat(observed).weekday()]
+                    if expected_weekday != match["weekday"].replace("天", "日"):
+                        issues.append(f"日期星期不一致：{observed}标注为周{match['weekday']}，应为周{expected_weekday}")
     return issues
 
 
@@ -668,7 +744,7 @@ def _market_open_issues(text, tool_results, reference_date):
 
 
 def _unverified_tool_citations(text, tool_results):
-    available = {name for name, _ in tool_results}
+    available = {name for name, _ in tool_results} | {name for name, _ in payloads(tool_results)}
     issues = []
     prose = re.sub(r"```.*?```", "", text, flags=re.S)
     for line in prose.splitlines():
@@ -682,6 +758,7 @@ def _unverified_tool_citations(text, tool_results):
 
 
 def report_issues(text: str, tool_results, *, reference_date=None) -> list[str]:
+    # Legacy offline diagnostics. Runtime publication uses report_contract.
     """Check explicit identities and arithmetic relationships, not trading strategy."""
     facts = report_facts(tool_results)
     verified_names = {fact["name"] for fact in facts.values() if fact.get("name")}
@@ -691,6 +768,7 @@ def report_issues(text: str, tool_results, *, reference_date=None) -> list[str]:
     issues.extend(_news_date_issues(re.sub(r"[*`]", "", text), tool_results, reference_date))
     current_symbol = next(iter(facts)) if len(facts) == 1 else None
     plain = re.sub(r"\*{2,}|`", "", text)
+    issues.extend(research_metric_issues(plain, payloads(tool_results), reference_date))
     issues.extend(_fund_flow_issues(plain, tool_results, reference_date))
     issues.extend(_market_open_issues(plain, tool_results, reference_date))
     tool_names = {name for name, _ in tool_results} | _LABELS.keys()

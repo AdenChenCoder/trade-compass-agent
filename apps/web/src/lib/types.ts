@@ -297,8 +297,9 @@ export interface CustomJob {
 export interface JobRun {
   id: string;
   job_id: string;
-  status: "queued" | "running" | "completed" | "degraded" | "failed" | "skipped" | "timed_out";
+  status: "queued" | "running" | "completed" | "degraded" | "failed" | "skipped" | "timed_out" | "interrupted";
   started_at: string;
+  execution_started_at?: string | null;
   finished_at?: string | null;
   ok: boolean;
   message: string;

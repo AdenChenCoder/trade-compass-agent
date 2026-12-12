@@ -88,6 +88,8 @@ class ContextBuilder:
         skills: list[SkillInfo],
         skills_config: AgentSkillsConfig | None = None,
         memory_store=None,
+        scoped_memory_dir=None,
+        system_override: str | None = None,
         rules_enabled: bool = True,
         rules_char_limit: int = 4000,
         compression_config=None,
@@ -96,11 +98,12 @@ class ContextBuilder:
         self.memory_dir = memory_dir
         self.skills = skills
         self._compression_config = compression_config
-        self._system = build_system_prompt(
+        self._system = system_override if system_override is not None else build_system_prompt(
             memory_dir=memory_dir,
             skills=skills,
             skills_config=skills_config,
             memory_store=memory_store,
+            scoped_memory_dir=scoped_memory_dir,
             rules_enabled=rules_enabled,
             rules_char_limit=rules_char_limit,
         )

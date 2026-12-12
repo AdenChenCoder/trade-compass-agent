@@ -4,10 +4,11 @@ import json
 import time
 from datetime import datetime
 from collections.abc import Callable
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from uuid import uuid4
 
 from trade_compass_agent.config import AppConfig, load_app_config
-from trade_compass_agent.runtime.exceptions import AttachmentInputError, AgentTurnError, LLMIncompleteResponseError, TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import AttachmentInputError, AgentTurnError, LLMIncompleteResponseError, ModelRateLimited, TurnInterruptedError
 from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
@@ -29,6 +30,7 @@ from trade_compass_agent.runtime.intake import enrich_user_message, parse_attach
 from trade_compass_agent.runtime.learning import curate_turn_insight
 from trade_compass_agent.runtime.mcp.client import get_mcp_registry
 from trade_compass_agent.runtime.tools.registry import PARALLEL_SAFE_TOOLS, ToolRegistry
+from trade_compass_agent.runtime.tools.research_tasks import RESEARCH_TASK_NAMES
 from trade_compass_agent.runtime.types import TurnEvent, TurnResponse, TurnSection
 from trade_compass_agent.runtime.background_review import ReviewNudgeTracker, spawn_background_review, is_committed_mutation, resume_background_reviews
 from trade_compass_agent.memory.memory_store import MemoryStore
@@ -104,6 +106,11 @@ def _execute_tool_calls(
     is_cancelled: Callable[[], bool] | None,
     prior_tool_results=(),
     reference_date=None,
+    memory_report=None,
+    on_receipt=None,
+    *,
+    on_start=None,
+    on_finish=None,
 ) -> dict[str, str]:
     """Execute tool calls with selective parallelism.
 
@@ -120,6 +127,8 @@ def _execute_tool_calls(
     sequential = [(i, tc) for i, tc in enumerate(tool_calls) if tc.name not in PARALLEL_SAFE_TOOLS]
 
     def _run_parallel(tc):
+        if on_start:
+            on_start(tc)
         try:
             result = run_with_timeout(
                 lambda: tools.execute(tc.name, tc.arguments),
@@ -142,29 +151,48 @@ def _execute_tool_calls(
                     break
                 tc_id, result = future.result()
                 results[tc_id] = result
+                if on_finish:
+                    on_finish(futures[future], result)
     else:
         for _, tc in parallel:
             if is_cancelled and is_cancelled():
                 break
             tc_id, result = _run_parallel(tc)
             results[tc_id] = result
+            if on_finish:
+                on_finish(tc, result)
+
+    if on_receipt:
+        for _, tc in parallel:
+            if tc.id in results:
+                on_receipt(tc, results[tc.id])
 
     for _, tc in sequential:
         if is_cancelled and is_cancelled():
             break
-        if tc.name == "write_memory":
-            from trade_compass_agent.runtime.report_quality import report_issues
+        if on_start:
+            on_start(tc)
+        execution_arguments = tc.arguments
+        memory_verification = None
+        if tc.name == "write_memory" and memory_report is not None:
             try:
-                arguments = json.loads(tc.arguments) if isinstance(tc.arguments, str) else tc.arguments
-                content = arguments.get("content", "") if isinstance(arguments, dict) else ""
-                evidence = [*prior_tool_results, *((call.name, results[call.id]) for call in tool_calls if call.id in results)]
-                issues = report_issues(content, evidence, reference_date=reference_date) if isinstance(content, str) else []
+                arguments = json.loads(tc.arguments) if isinstance(tc.arguments, str) else dict(tc.arguments)
             except (ValueError, TypeError):
-                issues = []  # Normal tool argument validation owns malformed arguments.
-            if issues:
-                results[tc.id] = json.dumps({"error": "记忆内容与本轮事实不一致，未保存；请修正后再提交",
-                    "scope": arguments.get("scope", ""), "fact_check_failed": True, "issues": issues}, ensure_ascii=False)
-                continue
+                arguments = {}
+            if isinstance(arguments.get("content"), str) and arguments["content"].strip():
+                evidence = [*prior_tool_results, *((call.name, results[call.id]) for call in tool_calls if call.id in results)]
+                publication = memory_report(arguments["content"], evidence)
+                memory_verification = publication.verification
+                if memory_verification["status"] != "complete":
+                    results[tc.id] = json.dumps({"error": "记忆尚未通过核验，未保存", "fact_check_failed": True,
+                        "scope": arguments.get("scope", ""), "verification": memory_verification,
+                        "issues": [row["message"] for row in memory_verification["findings"]]}, ensure_ascii=False)
+                    if on_receipt:
+                        on_receipt(tc, results[tc.id])
+                    if on_finish:
+                        on_finish(tc, results[tc.id])
+                    continue
+                execution_arguments = json.dumps({**arguments, "content": publication.text}, ensure_ascii=False)
         if tc.name in {"batch_get_bars", "batch_get_fundamentals", "batch_search_news"}:
             try:
                 results[tc.id] = run_with_timeout(
@@ -173,12 +201,30 @@ def _execute_tool_calls(
                 )
             except TimeoutError as exc:
                 results[tc.id] = json.dumps({"error": str(exc), "timed_out": True}, ensure_ascii=False)
+            if on_receipt:
+                on_receipt(tc, results[tc.id])
         else:
-            results[tc.id] = tools.execute(tc.name, tc.arguments)
+            try:
+                results[tc.id] = tools.execute(tc.name, execution_arguments)
+            except BaseException:
+                if on_receipt and tc.name in {"place_paper_trade", "batch_paper_trades", "write_memory"}:
+                    on_receipt(tc, json.dumps({"error": "操作中断，结果待核对", "execution_unconfirmed": True}))
+                raise
+            if memory_verification:
+                try:
+                    receipt = json.loads(results[tc.id])
+                    if isinstance(receipt, dict):
+                        results[tc.id] = json.dumps({**receipt, "verification": memory_verification}, ensure_ascii=False)
+                except (ValueError, TypeError):
+                    pass
+            if on_receipt:
+                on_receipt(tc, results[tc.id])
+        if on_finish:
+            on_finish(tc, results[tc.id])
 
     for tc in tool_calls:
         if tc.id not in results:
-            results[tc.id] = json.dumps({"error": "cancelled"}, ensure_ascii=False)
+            results[tc.id] = json.dumps({"error": "cancelled", "status": "not_submitted", "execution_started": False}, ensure_ascii=False)
 
     return results
 
@@ -189,12 +235,24 @@ class AgentLoop:
     stack: MarketStack
     session_store: SessionStore
     on_event: Callable[[TurnEvent], None] | None = None
+    activity_snapshot: Callable[[str], dict | None] | None = field(default=None, kw_only=True)
     memory_actor: str = "agent"
     skill_actor: str = "agent"
     report_date: str | None = None
     planning_reference_date: str | None = None
     initial_portfolio: dict | None = None
     verify_report_grounding: bool = False
+    initial_evidence: list[tuple[str, str]] = field(default_factory=list)
+    initial_tool_messages: list[ChatMessage] = field(default_factory=list)
+    initial_findings: list[dict] = field(default_factory=list)
+    report_run_id: str = ""
+    report_task: str | None = None
+    capture_task_report_completion: bool = False
+    premarket_report: bool = False
+    premarket_timing: bool = False
+    structured_output: bool = False
+    output_issues: Callable[[str], list[str]] | None = None
+    weekly_strategy_report: bool = False
     _tools: ToolRegistry = field(init=False)
     _event_seq: int = field(init=False, default=0)
     _nudge: ReviewNudgeTracker = field(init=False)
@@ -204,18 +262,22 @@ class AgentLoop:
     _session_summaries: SessionSummaryStore = field(init=False)
     _consolidation: ConsolidationWorker = field(init=False)
 
+    bot_context: object | None = None
+
     def __post_init__(self) -> None:
         mcp = get_mcp_registry()
-        self._skill_store = SkillStore(self.config.memory_dir / "skills")
+        memory_root = self.bot_context.private_memory_root if self.bot_context else self.config.memory_dir
+        private_data = self.bot_context.private_data_root if self.bot_context else self.config.data_dir
+        self._skill_store = SkillStore(memory_root / "skills")
         from trade_compass_agent.memory.write_gate import SemanticWriteGate
         self._write_gate = SemanticWriteGate(skill_store=self._skill_store)
         self._memory_store = MemoryStore(
-            self.config.memory_dir,
+            memory_root,
             write_gate=self._write_gate,
             min_inject_confidence=self.config.memory.governance.min_inject_confidence,
         )
-        self._obs_store = ObservationStore(self.config.data_dir / "observations.db")
-        self._session_summaries = SessionSummaryStore(self.config.data_dir / "sessions.db")
+        self._obs_store = ObservationStore(private_data / "observations.db")
+        self._session_summaries = SessionSummaryStore(private_data / "sessions.db")
 
         def _consolidation_llm(system_prompt: str, user_content: str) -> str:
             from trade_compass_agent.llm.providers import llm_maintenance_mode
@@ -244,6 +306,7 @@ class AgentLoop:
             observation_store=self._obs_store,
             memory_actor=self.memory_actor,
             skill_actor=self.skill_actor,
+            bot_context=self.bot_context,
         )
         self._event_seq = 0
         self._nudge = ReviewNudgeTracker()
@@ -271,7 +334,7 @@ class AgentLoop:
 
     def _maybe_background_review(self, messages: list, *, source_session_id="", source_turn_id="") -> None:
         """Check nudge thresholds and spawn background review if needed."""
-        if self.memory_actor == "background_review":
+        if self.bot_context or self.memory_actor == "background_review":
             return
         if not self.config.allow_external_llm_memory:
             return
@@ -384,6 +447,11 @@ class AgentLoop:
         from trade_compass_agent.llm.native_session import native_session_guard
         from trade_compass_agent.llm.providers import llm_request_deadline
 
+        if session_id:
+            from trade_compass_agent.bots.ownership import bot_sessions
+            bot_id = bot_sessions(self.config.data_dir).get(session_id)
+            if bot_id and (self.bot_context is None or self.bot_context.claim["bot"]["id"] != bot_id or self.bot_context.claim["session_id"] != session_id):
+                raise AgentTurnError("请从对应 Bot 的对话入口继续，保留它的工作范围和历史。", status_code=409)
         resolved_session = self.session_store.get_or_create(session_id)
         guard = (native_session_guard(self.config.data_dir, resolved_session.session_id)
                  if self.config.llm.provider == "codex" else nullcontext())
@@ -418,7 +486,10 @@ class AgentLoop:
         client = create_chat_client(self.config)
         self._nudge.reset_turn_flags()
         skills_cfg = load_agent_skills_config()
-        skills = discover_skills(memory_dir=self.config.memory_dir, skills_config=skills_cfg)
+        if self.bot_context:
+            from trade_compass_agent.runtime.skills import AgentSkillsConfig
+            skills_cfg = AgentSkillsConfig(enabled_skills=frozenset({"bot-notes-research"}) if self.bot_context.claim["purpose"] == "work" else frozenset())
+        skills = discover_skills(memory_dir=self.bot_context.private_memory_root if self.bot_context else self.config.memory_dir, skills_config=skills_cfg)
         from trade_compass_agent.portfolio.trading_policy import AutonomousTradingStore
         from trade_compass_agent.runtime.bootstrap import build_trading_policy
 
@@ -428,10 +499,12 @@ class AgentLoop:
             skills=skills,
             skills_config=skills_cfg,
             memory_store=self._memory_store,
+            scoped_memory_dir=self.bot_context.private_memory_root if self.bot_context else None,
+            system_override=self.bot_context.coordination_system(self.config) if self.bot_context else None,
             rules_enabled=self.config.rules.enabled,
             rules_char_limit=self.config.rules.char_limit,
             compression_config=self.config.context_compression,
-            trading_policy=build_trading_policy(
+            trading_policy="\n本 Bot 仅有研究权限，不具备交易授权。" if self.bot_context else build_trading_policy(
                 autonomous_trading_enabled,
                 interactive=self.memory_actor == "agent",
             ),
@@ -439,13 +512,16 @@ class AgentLoop:
         session = self.session_store.get_or_create(session_id)
         from trade_compass_agent.llm.native_session import NativeConversation
         native_conversation = None
-        publish_after_verification = session.session_id.startswith("scheduler-")
+        buffer_answer = session.session_id.startswith("scheduler-") or self.verify_report_grounding
         if turn_id:
             self._emit(
                 "turn_started",
                 {"turn_id": turn_id, "session_id": session.session_id},
             )
         parsed_attachments = parse_attachments(attachments)
+        attachment_evidence = [("user_statement", json.dumps({"content": att.content}, ensure_ascii=False))
+                               for att in parsed_attachments if att.type == "text" and isinstance(att.content, str)]
+        buffer_answer |= bool(attachment_evidence)
         native_images = ([att for att in parsed_attachments if att.type == "image"]
                          if isinstance(client, NativeAgentClient) else [])
         enriched = enrich_user_message(
@@ -466,8 +542,14 @@ class AgentLoop:
         self._tools.set_trade_context(
             message, attachments=enriched[len(message.strip()):].strip() if attachments else "",
             previous_reply=next((m.content for m in reversed(history) if m.role == "assistant" and m.content), ""),
+            request_id=turn_id,
         )
-        messages = context.build_messages(history, enriched)
+        model_request = enriched
+        if self.capture_task_report_completion:
+            from trade_compass_agent.runtime.report_publication import TASK_REPORT_STATUS_INSTRUCTION
+            model_request += TASK_REPORT_STATUS_INSTRUCTION
+        messages = context.build_messages(history, model_request)
+        messages.extend(self.initial_tool_messages)
 
         # Phase 0: token budget check — Phase 1 trim (in ContextBuilder) + Phase 2 summarize
         window = getattr(client, "context_window", None)
@@ -493,7 +575,7 @@ class AgentLoop:
                         "context: ~%s tokens (%.0f%% of %s budget) — triggering Phase 2 summarization",
                         f"{_est_tokens:,}", _usage * 100, f"{_budget.context_budget:,}",
                     )
-                    self._emit("status", {"text": "🗜️ 上下文过长，生成摘要中…"})
+                    self._emit("status", {"text": "🗜️ 上下文过长，生成摘要中…", "phase": "context"})
                     try:
                         def _summarize_llm(sys_prompt: str, user_prompt: str) -> str:
                             msgs = [
@@ -600,28 +682,120 @@ class AgentLoop:
             elif name == "skill_manage" and is_committed_mutation(name, arguments, result):
                 self._nudge.on_skill_write()
             section = _section_from_tool(name, result)
-            if section:
+            if section and not buffer_answer:
                 sections.append(section)
                 self._emit("section", _section_to_dict(section))
 
         def native_delta(chunk: str) -> None:
             nonlocal final_text
             final_text += chunk
-            if not publish_after_verification:
+            if not buffer_answer:
                 self._emit("delta", {"text": chunk})
 
-        native_tool_started = {}
+        tool_started: dict[str, tuple[str, float]] = {}
 
-        def native_tool_result(tc, result):
-            self._emit("tool_end", build_tool_end_payload(tc.name, native_tool_started.pop(tc.id), result))
+        def start_tool(tc):
+            activity_id = uuid4().hex
+            tool_started[tc.id] = activity_id, time.monotonic()
+            self._emit("tool_start", {
+                **build_tool_start_payload(tc.name, tc.arguments),
+                "activity_id": activity_id,
+            })
+
+        def finish_tool(tc, result):
+            activity_id, started = tool_started.pop(tc.id)
+            self._emit("tool_end", {
+                **build_tool_end_payload(tc.name, started, result),
+                "activity_id": activity_id,
+            })
+
+        def activity_metadata(outcome: str) -> dict:
+            if not self.activity_snapshot:
+                return {}
+            snapshot = self.activity_snapshot(outcome)
+            return {"turn_id": turn_id, **({"turn_activity": snapshot} if snapshot else {})}
+
+        def read_only_report_call(system, user):
+            _check_cancelled()
+            review_messages = [ChatMessage(role="system", content=system), ChatMessage(role="user", content=user)]
+            counter = getattr(client, "measure_input_tokens", None)
+            measured = counter(review_messages) if callable(counter) else None
+            tokens = measured.input_tokens if measured is not None else _budget.estimate(review_messages)
+            limit = _budget.context_budget
+            if measured is not None and measured.context_window > 0:
+                limit = min(limit, max(0, measured.context_window - (reserve if type(reserve) is int else 0)))
+            if tokens > limit:
+                from trade_compass_agent.runtime.exceptions import LLMContextBudgetError
+                raise LLMContextBudgetError("报告核验所需依据超出本轮上下文预算")
+            if isinstance(client, NativeAgentClient):
+                def reject_review_tool(_tc):
+                    raise AgentTurnError("报告复核阶段不能执行工具")
+                reviewed = client.run_agent(review_messages, tools=[], execute_tool=reject_review_tool,
+                    on_delta=lambda _chunk: None, is_cancelled=is_cancelled, max_calls=1)
+            else:
+                reviewed = client.stream_complete(review_messages, tools=None,
+                    on_delta=lambda _chunk: None, is_cancelled=is_cancelled)
+            return reviewed.content or ""
+
+        def validate_memory(content, evidence):
+            from trade_compass_agent.llm.providers import check_execution_active
+            from trade_compass_agent.runtime.report_publication import publish_report, persist_publication
+            def active():
+                _check_cancelled()
+                check_execution_active()
+            # Scheduling instructions are not evidence. Only this turn's trade
+            # tools can supply execution records, never the draft or a ledger read.
+            scheduled = self.memory_actor == "scheduler"
+            sources = evidence if scheduled else [("user_statement", json.dumps({"content": message})), *evidence]
+            operations = [(name, raw) for name, raw in evidence
+                          if name in {"place_paper_trade", "batch_paper_trades"}] if scheduled else []
+            publication = publish_report(task="仅保留拟保存记忆的含义和必要依据，不扩展结论范围：\n" + content,
+                draft=content, tool_results=sources, current_tool_results=operations,
+                run_scope=f"{session.session_id}:memory:{uuid4().hex}", run_id=self.report_run_id,
+                call=read_only_report_call, check_active=active)
+            publication.verification.update(persist_publication(self.config.data_dir, publication, check_active=active))
+            return publication
+
+        memory_report = validate_memory if self.memory_actor == "scheduler" or self.verify_report_grounding else None
+
+        persisted_receipts = set()
+
+        def persist_receipt(tc, result):
+            if tc.id in persisted_receipts:
+                return
+            persisted_receipts.add(tc.id)
             tool_calls_log.append((tc.name, result))
+            if self.bot_context and self.bot_context.claim.get("close_review") and tc.name not in {"bot_decide", "bot_close_observations"}:
+                self.bot_context.close_receipts.append((tc.name, result))
             messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
             self.session_store.append(session, SessionMessageRecord(
                 role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name))
+
+        def terminal_execution():
+            from trade_compass_agent.runtime.report_execution import execution_evidence
+            from trade_compass_agent.runtime.report_contract import Finding, verification_result
+            execution = execution_evidence(tool_calls_log)
+            verified = verification_result([*execution.findings, Finding("report", "turn_incomplete", "报告未完成")],
+                report="unavailable", execution="unknown" if execution.findings else "completed")
+            verified["execution_records"] = execution.records
+            return execution.render(), verified
+
+        def native_tool_result(tc, result):
+            persist_receipt(tc, result)
+            finish_tool(tc, result)
             record_tool_effects(tc.name, tc.arguments, result)
+            self._emit("status", {"text": "正在分析已取得的资料…", "phase": "evidence"})
+
+        def requires_publication(name):
+            from trade_compass_agent.runtime.report_contract import EVIDENCE_TOOLS, PORTFOLIO_OPERATIONS
+            return name in EVIDENCE_TOOLS | PORTFOLIO_OPERATIONS | RESEARCH_TASK_NAMES | {
+                "place_paper_trade", "batch_paper_trades", "write_memory", "dispatch_specialists", "task_run_ledger"}
 
         def native_tool(tc) -> str:
+            nonlocal buffer_answer
             _check_cancelled()
+            if requires_publication(tc.name):
+                buffer_answer = True
             assistant = ChatMessage(role="assistant", tool_calls=[{
                 "id": tc.id, "type": "function",
                 "function": {"name": tc.name, "arguments": tc.arguments},
@@ -629,9 +803,8 @@ class AgentLoop:
             messages.append(assistant)
             self.session_store.append(session, SessionMessageRecord(
                 role="assistant", content="", timestamp=datetime.now(), tool_calls=assistant.tool_calls))
-            self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
-            native_tool_started[tc.id] = time.monotonic()
-            result = _execute_tool_calls([tc], self._tools, is_cancelled, tool_calls_log, self.report_date)[tc.id]
+            start_tool(tc)
+            result = _execute_tool_calls([tc], self._tools, is_cancelled, tool_calls_log, self.report_date, memory_report, persist_receipt)[tc.id]
             native_tool_result(tc, result)
             return result
 
@@ -661,8 +834,27 @@ class AgentLoop:
                         self.session_store.set_title(session, suggest_session_title(message, self.config))
                     else:
                         self.session_store.maybe_set_title_from_first_message(session, message)
+            if self.bot_context:
+                from trade_compass_agent.llm.providers import ToolCall
+
+                for name in self.bot_context.named_skills():
+                    native_tool(ToolCall(
+                        id=f"private-skill-{uuid4().hex}", name="bot_read_skill",
+                        arguments=json.dumps({"name": name}),
+                    ))
+                    _check_cancelled()
+            if self.memory_actor == "research" and self._tools.allowed_symbols:
+                # Research identity is mandatory, not a model-selected step.
+                # Use the existing bounded tool path and current-turn receipts
+                # so both API and native models see the same actual evidence.
+                from trade_compass_agent.llm.providers import ToolCall
+                native_tool(ToolCall(
+                    id=f"research-identity-{uuid4().hex}", name="sina_realtime_quote",
+                    arguments=json.dumps({"symbols": ",".join(sorted(self._tools.allowed_symbols))}),
+                ))
+                _check_cancelled()
             if native:
-                self._emit("status", {"text": "思考中…"})
+                self._emit("status", {"text": "思考中…", "phase": "model"})
                 completion = client.run_agent(
                     messages, tools=self._tools.schemas, execute_tool=native_tool,
                     on_delta=native_delta, is_cancelled=is_cancelled,
@@ -671,18 +863,24 @@ class AgentLoop:
                 )
                 final_text = completion.content or ""
                 incomplete_reason = completion.incomplete_reason or incomplete_reason
+                if self.bot_context and self.bot_context.claim["purpose"] == "work" and (
+                    (self.bot_context.action and not incomplete_reason)
+                    or getattr(self.bot_context, "pending_experiment", None)
+                ):
+                    from trade_compass_agent.bots.context import BotCheckpoint
+                    raise BotCheckpoint(tool_calls_log, self.bot_context.action)
             for _round in range(0 if native else max_rounds):
                 _check_cancelled()
                 is_last_round = (_round == max_rounds - 1)
                 if _round:
                     compact_context(in_turn=True, request_tools=None if is_last_round else self._tools.schemas)
                     _check_cancelled()
-                self._emit("status", {"text": "思考中…"})
+                self._emit("status", {"text": "思考中…", "phase": "evidence" if tool_calls_log else "model"})
 
                 def _on_delta(chunk: str) -> None:
                     nonlocal final_text
                     final_text += chunk
-                    if not publish_after_verification:
+                    if not buffer_answer:
                         self._emit("delta", {"text": chunk})
 
                 try:
@@ -715,6 +913,8 @@ class AgentLoop:
                                if getattr(completion, "reasoning_content", "") else {}),
                         )
                 if effective_tool_calls:
+                    if any(requires_publication(tc.name) for tc in effective_tool_calls):
+                        buffer_answer = True
                     assistant_tool_calls = [
                         {
                             "id": tc.id,
@@ -746,6 +946,10 @@ class AgentLoop:
                         is_cancelled,
                         tool_calls_log,
                         self.report_date,
+                        memory_report,
+                        persist_receipt,
+                        on_start=start_tool,
+                        on_finish=finish_tool,
                     )
                     tool_batch_timed_out = False
                     for tc in completion.tool_calls:
@@ -756,33 +960,31 @@ class AgentLoop:
                             )
                         except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
                             pass
-                        tool_calls_log.append((tc.name, result))
-                        self._emit("tool_start", build_tool_start_payload(tc.name, tc.arguments))
-                        self._emit("tool_end", build_tool_end_payload(tc.name, time.monotonic(), result))
-                        tool_msg = ChatMessage(
-                            role="tool",
-                            content=result,
-                            tool_call_id=tc.id,
-                            name=tc.name,
-                        )
-                        messages.append(tool_msg)
-                        self.session_store.append(
-                            session,
-                            SessionMessageRecord(
-                                role="tool",
-                                content=result,
-                                timestamp=datetime.now(),
-                                tool_call_id=tc.id,
-                                name=tc.name,
-                            ),
-                        )
+                        persist_receipt(tc, result)
                         record_tool_effects(tc.name, tc.arguments, result)
+                    if self.bot_context and self.bot_context.claim["purpose"] == "work":
+                        from trade_compass_agent.bots.context import BotCheckpoint
+                        raise BotCheckpoint(tool_calls_log, self.bot_context.action)
+                    if self.bot_context and self.bot_context.action and self.bot_context.action.text:
+                        final_text = self.bot_context.action.text
+                        break
                     if tool_batch_timed_out:
-                        self._emit("status", {"text": "部分数据源超时，基于已有结果整理结论…"})
+                        self._emit("status", {"text": "部分数据源超时，基于已有结果整理结论…", "phase": "summary"})
                         break
                     continue
 
                 raw_final = (completion.content or "").strip()
+                if (_round == 0 and max_rounds >= 3 and session.session_id.startswith("scheduler-")
+                        and any(m.role == "tool" for m in session.messages) and not tool_calls_log and not self.initial_evidence):
+                    # A repeated scheduled run has no current execution record.
+                    # Reconsider once inside the existing round/deadline budget.
+                    # No tool has run, so this cannot replay this turn's writes.
+                    messages.extend([ChatMessage(role="assistant", content=raw_final), ChatMessage(role="system", content=(
+                        "本次独立执行尚无任何工具记录。先前会话的取数与成交只代表历史运行。"
+                        "请重新判断当前任务是否需要本轮取数或检查；需要则调用相应工具，不能把旧报告作为本次执行结果。"
+                        "不要重放历史写操作；若本次任务确实无需工具，可直接回答。"))])
+                    final_text = ""
+                    continue
                 final_text, _leftover = _parse_dsml_tool_calls(raw_final)
                 if _leftover:
                     logger.warning("Stripped %d unparsable DSML tool call(s) from final text", len(_leftover))
@@ -790,7 +992,7 @@ class AgentLoop:
 
             if not final_text:
                 _check_cancelled()
-                self._emit("status", {"text": "整理已有工具结果…"})
+                self._emit("status", {"text": "整理已有工具结果…", "phase": "summary"})
                 force_prompt = ChatMessage(
                     role="user",
                     content=(
@@ -804,7 +1006,7 @@ class AgentLoop:
                 def _on_forced_delta(chunk: str) -> None:
                     nonlocal forced_text
                     forced_text += chunk
-                    if not publish_after_verification:
+                    if not buffer_answer:
                         self._emit("delta", {"text": chunk})
 
                 try:
@@ -840,105 +1042,116 @@ class AgentLoop:
                             "Stripped %d unparsable DSML tool call(s) from forced final text",
                             len(_leftover),
                         )
-                except Exception:
+                except Exception as exc:
+                    if self.bot_context and isinstance(exc, ModelRateLimited):
+                        raise
                     logger.exception("Forced final summary failed after tool round limit")
 
             if not final_text:
+                incomplete_reason = incomplete_reason or "未生成最终答复"
                 final_text = TOOL_ROUND_LIMIT_MESSAGE
 
-            from trade_compass_agent.runtime.verifier import unverified_execution_claim
-            from trade_compass_agent.runtime.report_quality import (
-                assess_data_quality, report_facts, report_issues, report_portfolio_facts, report_settlement_facts, retain_rejected_report,
-                review_report_evidence,
-            )
+            from trade_compass_agent.runtime.report_quality import assess_data_quality
             def review_call(system, user):
-                _check_cancelled()
-                review_messages = [ChatMessage(role="system", content=system), ChatMessage(role="user", content=user)]
-                if native:
-                    def reject_review_tool(_tc):
-                        raise AgentTurnError("报告复核阶段不能执行工具")
-                    reviewed = client.run_agent(review_messages, tools=[], execute_tool=reject_review_tool,
-                        on_delta=lambda _chunk: None, is_cancelled=is_cancelled, max_calls=1)
-                else:
-                    reviewed = client.stream_complete(review_messages, tools=None,
-                        on_delta=lambda _chunk: None, is_cancelled=is_cancelled)
-                return reviewed.content or ""
+                return read_only_report_call(system, user)
 
-            if publish_after_verification and unverified_execution_claim(final_text, tool_calls_log):
-                retain_rejected_report(self.config.data_dir, session.session_id, final_text,
-                                       ["成交声明缺少匹配的本轮回执"])
-                raise AgentTurnError("报告声称已成交，但缺少本轮成交回执；本轮执行未确认，请核对账本")
-            issues = report_issues(final_text, tool_calls_log, reference_date=self.report_date)
-            if self.verify_report_grounding and final_text != TOOL_ROUND_LIMIT_MESSAGE:
-                try:
-                    issues.extend(review_report_evidence(final_text, message, tool_calls_log, review_call))
-                except AgentTurnError as exc:
-                    retain_rejected_report(self.config.data_dir, session.session_id, final_text, [str(exc)])
-                    raise
-            if issues:
-                retain_rejected_report(self.config.data_dir, session.session_id, final_text, issues)
-                correction_limit = 2 if self.verify_report_grounding else 1
-                correction_issues = list(issues)
-                for correction_index in range(correction_limit):
-                    correction = [ChatMessage(role="system", content=(
-                        "只校正报告，不执行任何操作。以给定本轮事实修正标的名称、日期、高低价、数值关系和证据缺口，"
-                        "保留有依据的结论与数据缺口；不能编造成交或补造数据。只输出最终完整报告，"
-                        "仅改已指出的错处，保留其余正确内容；不要新增计算结果，无法核实的派生百分比直接删除并保留原始数值。"
-                        "对问题涉及的整句或表格整行重新核对数值、单位、日期和来源归属，不能只替换数字或引用标签。"
-                        "新闻中的历史估值与基本面工具的当前估值必须分别表述，不能把工具数值写成新闻曾披露的数值；"
-                        "若无法清楚区分来源，删去冲突断言并保留待核实说明。先前指出的问题也不能再次引入。"
-                        "历史日期的当日不能改成今日；FIFO净盈亏已扣分配费用，不能用价差乘数量替换。"
-                        "不写校正过程、行号、审查步骤或开发说明。")),
-                        ChatMessage(role="user", content=json.dumps({"report": final_text,
-                            "issues": issues, "previous_issues": correction_issues, "facts": report_facts(tool_calls_log),
-                            "portfolio_facts": report_portfolio_facts(tool_calls_log),
-                            "settlement_facts": report_settlement_facts(tool_calls_log),
-                            "report_date": self.report_date,
-                            **({"task": message, "tool_results": tool_calls_log} if self.verify_report_grounding else {
-                                "market_tool_results": [(name, raw) for name, raw in tool_calls_log
-                                                        if name in {"get_market_pulse", "get_fund_flow"}]
-                            })}, ensure_ascii=False))]
-                    _check_cancelled()
-                    if native:
-                        def reject_tool(_tc):
-                            raise AgentTurnError("报告校正阶段不能执行工具")
-                        corrected = client.run_agent(correction, tools=[], execute_tool=reject_tool,
-                            on_delta=lambda _chunk: None, is_cancelled=is_cancelled, max_calls=1)
-                    else:
-                        corrected = client.stream_complete(correction, tools=None,
-                            on_delta=lambda _chunk: None, is_cancelled=is_cancelled)
-                    candidate = (corrected.content or "").strip()
-                    remaining = report_issues(candidate, tool_calls_log, reference_date=self.report_date)
-                    if self.verify_report_grounding and candidate:
-                        remaining.extend(review_report_evidence(candidate, message, tool_calls_log, review_call))
-                    if not candidate or unverified_execution_claim(candidate, tool_calls_log):
-                        retain_rejected_report(self.config.data_dir, session.session_id, candidate,
-                                               remaining or ["校正报告为空或成交声明未核实"])
-                        raise AgentTurnError("报告中的标的或数值关系未能核实，本轮结果未发布")
-                    if not remaining:
-                        final_text = candidate
+            publication = None
+            verification = {}
+            report_evidence = [*self.initial_evidence, *attachment_evidence, *tool_calls_log]
+            from trade_compass_agent.llm.providers import check_execution_active
+
+            def publication_active():
+                _check_cancelled()
+                check_execution_active()
+
+            if self.verify_report_grounding and not self.structured_output:
+                self._emit("status", {"text": "正在核对报告与数据来源…", "phase": "verification"})
+                from trade_compass_agent.runtime.report_publication import portfolio_account_labels, publish_report
+
+                publication = publish_report(
+                    task=self.report_task or message, draft=final_text, tool_results=report_evidence,
+                    run_scope=f"{session.session_id}:{turn_id or uuid4().hex}",
+                    run_id=self.report_run_id, current_tool_results=tool_calls_log,
+                    call=review_call, check_active=publication_active,
+                    premarket=self.premarket_report, weekly_strategy=self.weekly_strategy_report,
+                    premarket_timing=self.premarket_timing,
+                    portfolio_account_names=portfolio_account_labels(self.config.data_dir, report_evidence)
+                    if self.bot_context else None,
+                )
+            elif not self.structured_output:
+                from trade_compass_agent.runtime.report_publication import publish_task_report
+
+                publication = publish_task_report(
+                    draft=final_text, tool_results=report_evidence, run_scope=f"{session.session_id}:{turn_id or uuid4().hex}",
+                    run_id=self.report_run_id, current_tool_results=tool_calls_log, check_active=publication_active,
+                    capture_completion=self.capture_task_report_completion,
+                )
+            elif self.structured_output and self.output_issues:
+                # Machine-readable specialist output belongs to its domain schema.
+                # Never reinterpret its JSON strings as natural-language trade claims.
+                for attempt in range(3):
+                    issues = self.output_issues(final_text)
+                    if not issues:
                         break
-                    retain_rejected_report(self.config.data_dir, session.session_id, candidate, remaining)
-                    if correction_index + 1 == correction_limit:
-                        raise AgentTurnError("报告中的标的或数值关系未能核实，本轮结果未发布")
-                    final_text, issues = candidate, remaining
-                    correction_issues = list(dict.fromkeys([*correction_issues, *remaining]))
+                    if attempt == 2:
+                        raise AgentTurnError("结构化结果未通过数据契约校验：" + "; ".join(issues))
+                    final_text = read_only_report_call(
+                        "只修复所给结构化结果的契约错误，保留有效内容与真实缺口；不得执行操作或补造证据。",
+                        json.dumps({"task": message, "document": final_text, "issues": issues,
+                                    "receipts": report_evidence}, ensure_ascii=False))
+            if publication is not None:
+                final_text = publication.text
+                verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
                             if self.initial_portfolio is not None else [])
-            quality = assess_data_quality([*initial_data, *tool_calls_log], planning_reference_date=self.planning_reference_date)
-            if quality.warnings:
-                final_text += "\n\n数据可用性：\n" + "\n".join(f"- {w}" for w in quality.warnings)
-            if quality.execution_warnings:
+            data_tool_calls = [(name, raw) for name, raw in tool_calls_log if name not in RESEARCH_TASK_NAMES and name != "bot_decide"]
+            quality = assess_data_quality([*initial_data, *data_tool_calls], planning_reference_date=self.planning_reference_date)
+            data_warnings = list(quality.warnings)
+            if publication is not None:
+                from trade_compass_agent.runtime.report_contract import Finding, incomplete, verification_result
+                findings = [*verification["findings"], *self.initial_findings]
+                findings.extend(quality.findings)
+                if incomplete_reason:
+                    findings.append(asdict(Finding("execution", "execution_incomplete", incomplete_reason)))
+                verification = verification_result(
+                    findings, report=verification["report"],
+                    execution="incomplete" if incomplete_reason else verification["execution"],
+                    data="insufficient" if (quality.degraded or verification["data"] != "available"
+                                            or any(finding["category"] == "data" for finding in self.initial_findings)) else "available",
+                    review_status=verification["review_status"],
+                    rejected_items=verification.get("rejected_items", ()),
+                )
+                verification["execution_records"] = publication.artifact["execution_records"]
+                quality.degraded |= incomplete(verification)
+                publication.verification = verification
+                publication.artifact["verification"] = verification
+                quality.warnings = list(dict.fromkeys([*quality.warnings, *(f["message"] for f in findings)]))
+                data_warnings = [warning for warning in data_warnings if warning not in publication.data_warnings]
+            if data_warnings and not self.structured_output:
+                final_text += "\n\n数据可用性：\n" + "\n".join(f"- {w}" for w in data_warnings)
+            if self.initial_findings and publication is not None:
+                final_text += "\n\n待核实事项：\n" + "\n".join(f"- {f['message']}" for f in self.initial_findings)
+            if quality.execution_warnings and not self.structured_output and publication is None:
                 final_text += "\n\n未成交记录：\n" + "\n".join(f"- {w}" for w in quality.execution_warnings)
             if incomplete_reason:
                 quality.degraded = True
                 quality.warnings.append(incomplete_reason)
-                final_text += "\n\n" + incomplete_reason
-            final_text += "".join(build_report_evidence(final_text, tool_calls_log))
-            if publish_after_verification:
+                if not self.structured_output:
+                    final_text += "\n\n" + incomplete_reason
+            if not self.structured_output and not self.verify_report_grounding:
+                final_text += _build_provenance_footer(data_tool_calls) or ""
+            if publication is not None:
+                from trade_compass_agent.runtime.report_publication import persist_publication
+
+                publication.artifact["published_text"] = final_text
+                verification.update(persist_publication(
+                    self.config.data_dir, publication, check_active=publication_active))
+            if buffer_answer:
                 self._emit("delta", {"text": final_text})
 
             section_payload = [_section_to_dict(s) for s in sections]
+            _check_cancelled()
+            check_execution_active()
             self.session_store.append(
                 session,
                 SessionMessageRecord(
@@ -946,6 +1159,8 @@ class AgentLoop:
                     content=final_text,
                     timestamp=datetime.now(),
                     sections=section_payload or None,
+                    verification=verification or None,
+                    metadata=activity_metadata("partial" if quality.degraded else "done"),
                 ),
             )
             response = TurnResponse(
@@ -955,11 +1170,12 @@ class AgentLoop:
                 turn_id=turn_id,
                 warnings=quality.warnings,
                 degraded=quality.degraded,
+                verification=verification,
             )
             published_response = response
             if native_conversation:
                 native_conversation.commit(session.messages, context=self.session_store.load_context(session))
-            if not quality.degraded:
+            if not quality.degraded and self.bot_context is None:
                 from trade_compass_agent.llm.providers import llm_request_deadline
                 try:
                     with llm_request_deadline(time.monotonic() + self.config.llm.timeout,
@@ -970,6 +1186,12 @@ class AgentLoop:
                 except LLMExecutionCancelled:
                     _check_cancelled()  # User stop is distinct from parent workflow expiry.
                     raise
+                except TurnInterruptedError:
+                    raise
+                except Exception as exc:
+                    _check_cancelled()
+                    check_execution_active()
+                    logger.warning("Learning archive failed after publication (%s)", type(exc).__name__)
             self._nudge.on_user_turn()
             review_messages = messages + [ChatMessage(role="assistant", content=final_text)]
             try:
@@ -988,14 +1210,18 @@ class AgentLoop:
                     "turn_id": turn_id,
                     "warnings": quality.warnings,
                     "degraded": quality.degraded,
+                    "verification": verification,
                 },
             )
             return response
         except (TurnInterruptedError, LLMExecutionCancelled) as exc:
             if isinstance(exc, LLMExecutionCancelled) and not (is_cancelled and is_cancelled()):
                 if published_response is None:
+                    execution_text, terminal_verification = terminal_execution()
                     self.session_store.append(session, SessionMessageRecord(
-                        role="assistant", content="任务已超时或停止，已有记录已保留。", timestamp=datetime.now()))
+                        role="assistant", content="任务已超时或停止，已有记录已保留。" + execution_text,
+                        timestamp=datetime.now(), verification=terminal_verification,
+                        metadata=activity_metadata("failed")))
                 raise
             section_payload = [_section_to_dict(s) for s in sections]
             if published_response is not None:
@@ -1004,7 +1230,9 @@ class AgentLoop:
                 response = replace(published_response, interrupted=True)
                 self._update_session_summary(session, tool_calls_log, final_text)
             else:
-                summary = _interrupt_summary(getattr(exc, "partial", "") or final_text)
+                execution_text, terminal_verification = terminal_execution()
+                summary = (_interrupt_summary("") + execution_text if buffer_answer
+                           else _interrupt_summary(getattr(exc, "partial", "") or final_text) + execution_text)
                 self.session_store.append(
                     session,
                     SessionMessageRecord(
@@ -1012,6 +1240,8 @@ class AgentLoop:
                         content=summary,
                         timestamp=datetime.now(),
                         sections=section_payload or None,
+                        verification=terminal_verification,
+                        metadata=activity_metadata("stopped"),
                     ),
                 )
                 response = TurnResponse(
@@ -1020,6 +1250,8 @@ class AgentLoop:
                     sections=sections,
                     turn_id=turn_id,
                     interrupted=True,
+                    degraded=True,
+                    verification=terminal_verification,
                 )
             self._emit(
                 "interrupted",
@@ -1033,13 +1265,20 @@ class AgentLoop:
             )
             return response
         except Exception as exc:
+            from trade_compass_agent.bots.context import BotCheckpoint
+            if isinstance(exc, BotCheckpoint):
+                raise
             error_summary = str(exc) if isinstance(exc, AttachmentInputError) else f"分析过程中出现错误：{type(exc).__name__}"
+            execution_text, terminal_verification = terminal_execution()
+            error_summary += execution_text
             self.session_store.append(
                 session,
                 SessionMessageRecord(
                     role="assistant",
                     content=error_summary,
                     timestamp=datetime.now(),
+                    verification=terminal_verification,
+                    metadata=activity_metadata("failed"),
                 ),
             )
             raise
@@ -1163,8 +1402,7 @@ def _compact_forecast_summary(result: str) -> TurnSection | None:
     )
 
 
-import re
-
+# Legacy offline diagnostics; never used as a publication or execution gate.
 _DIRECTIONAL_PATTERN = re.compile(
     r"(买入|卖出|加仓|减仓|建仓|清仓|做多|做空|追涨|抄底|建议介入|可以买|适合买|建议卖)",
 )
@@ -1186,7 +1424,7 @@ def build_report_evidence(analysis_text: str, tool_calls_log: list[tuple[str, st
     """Check the selected analysis before adding factual receipts to its text."""
     from trade_compass_agent.runtime.verifier import trade_receipt_section
     return [part for part in (trade_receipt_section(tool_calls_log),
-            _check_data_gap(analysis_text, tool_calls_log), _build_provenance_footer(tool_calls_log)) if part]
+            _build_provenance_footer(tool_calls_log)) if part]
 
 
 def _check_data_gap(final_text: str, tool_calls_log: list[tuple[str, str]]) -> str | None:
@@ -1259,6 +1497,15 @@ def _extract_symbols_from_specialist_result(result: str) -> set[str]:
             continue
         output = item.get("output", "")
         task = item.get("task", "")
+        try:
+            out_parsed = json.loads(output)
+        except (ValueError, TypeError):
+            out_parsed = None
+        if item.get("error") or isinstance(out_parsed, dict) and (
+            out_parsed.get("error") or out_parsed.get("incomplete_reason")
+            or out_parsed.get("status") == "needs_review"
+        ):
+            continue
         # Symbols mentioned in task are considered covered if the specialist succeeded
         if output and '"error"' not in output[:200]:
             covered.update(_SYMBOL_PATTERN.findall(task))

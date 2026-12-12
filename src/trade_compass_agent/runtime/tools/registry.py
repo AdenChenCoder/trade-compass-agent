@@ -5,11 +5,13 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+from trade_compass_agent.runtime.tools.research_tasks import RESEARCH_TASK_SCHEMAS, RESEARCH_TASK_NAMES, tool_research_tasks
 from trade_compass_agent.data.providers import ALL_TIMEFRAMES
 from trade_compass_agent.runtime.types import TurnEvent
 from trade_compass_agent.runtime.market_stack import MarketStack
 from trade_compass_agent.runtime.tools.research import RESEARCH_TOOL_SCHEMAS, tool_strategy_research
 from trade_compass_agent.runtime.tools.dispatch import tool_dispatch_specialists
+from trade_compass_agent.bots.evidence_boundary import PUBLIC_TEXT_TOOLS
 from trade_compass_agent.runtime.tools.fetch_url import tool_fetch_url
 from trade_compass_agent.runtime.tools.market import (
     tool_get_bars,
@@ -159,7 +161,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "fetch_url",
-            "description": "Fetch and extract plain text from an HTTP(S) URL.",
+            "description": "Read a public HTTP(S) page or PDF. PDFs retain page/table/cell evidence, units and periods; unavailable or unrecognized tables are explicitly reported.",
             "parameters": {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
@@ -956,6 +958,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 BASE_TOOL_SCHEMAS.extend([CATALYST_CALENDAR_TOOL_SCHEMA, IDEA_GENERATION_TOOL_SCHEMA, *RESEARCH_TOOL_SCHEMAS])
+BASE_TOOL_SCHEMAS.extend(RESEARCH_TASK_SCHEMAS)
 for _schema in BASE_TOOL_SCHEMAS:
     _function = _schema["function"]
     if _function["name"] == "emit_signal":
@@ -977,6 +980,9 @@ def _refresh_dynamic_schema(schema: dict[str, Any]) -> dict[str, Any]:
         return schema
     refreshed = json.loads(json.dumps(schema, ensure_ascii=False))
     refreshed["function"]["description"] = _dispatch_specialists_description()
+    from trade_compass_agent.runtime.specialists.assets import load_specialist_profiles
+    names = sorted(load_specialist_profiles())
+    refreshed["function"]["parameters"]["properties"]["tasks"]["items"]["properties"]["specialist"]["enum"] = names
     return refreshed
 
 
@@ -1044,8 +1050,10 @@ class ToolRegistry:
         exclude_tools: set[str] | None = None,
         memory_actor: str = "agent",
         skill_actor: str = "agent",
+        bot_context=None,
     ) -> None:
         self.stack = stack
+        self.bot_context = bot_context
         self.on_event = on_event
         self._mcp = mcp_registry
         self._memory_store = memory_store
@@ -1053,6 +1061,8 @@ class ToolRegistry:
         self._session_summary_store = session_summary_store
         self._obs_store = observation_store
         self._exclude_tools: set[str] = exclude_tools or set()
+        self.allowed_tools: frozenset[str] | None = None
+        self.allowed_symbols: frozenset[str] | None = None
         self._consecutive_failures: dict[str, int] = {}
         self._memory_actor: str = memory_actor
         self._skill_actor: str = skill_actor
@@ -1063,7 +1073,9 @@ class ToolRegistry:
         self.trade_execution_guard = None
         self.planning_reference_date = None
 
-    def set_trade_context(self, message: str, *, attachments: str = "", previous_reply: str = "") -> None:
+    def set_trade_context(self, message: str, *, attachments: str = "", previous_reply: str = "", request_id: str | None = None) -> None:
+        from uuid import uuid4
+        self._research_request_id = request_id or uuid4().hex
         self._trade_user_message = message if self._memory_actor == "agent" else ""
         self._completed_user_orders = []
         self._trade_authorization = None
@@ -1106,12 +1118,18 @@ class ToolRegistry:
                 schemas.extend(self._mcp.tool_schemas)
             except Exception:
                 pass
+        if self.bot_context is not None:
+            schemas = self.bot_context.schemas
         if self._exclude_tools:
             schemas = [
                 s for s in schemas
                 if s.get("function", {}).get("name") not in self._exclude_tools
                 and s.get("name") not in self._exclude_tools
             ]
+        if self.allowed_tools is not None:
+            schemas = [s for s in schemas if s.get("function", s).get("name") in self.allowed_tools]
+        if self._memory_actor != "agent":
+            schemas = [s for s in schemas if s.get("function", s).get("name") not in RESEARCH_TASK_NAMES]
         return schemas
 
     def execute(self, name: str, arguments: str | dict | None) -> str:
@@ -1120,10 +1138,30 @@ class ToolRegistry:
         from trade_compass_agent.runtime.exceptions import TurnInterruptedError
         check_execution_active()
 
-        if name in self._exclude_tools:
+        if self.bot_context is not None:
+            try:
+                self.bot_context.guard(name, arguments)
+            except ValueError as exc:
+                return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+        if name in self._exclude_tools or (self.allowed_tools is not None and name not in self.allowed_tools):
             return json.dumps({"error": f"Tool '{name}' is not available in this context"}, ensure_ascii=False)
+        if name in RESEARCH_TASK_NAMES and self._memory_actor != "agent":
+            return json.dumps({"error": "Research task management is only available in interactive conversations"})
+        if self.allowed_symbols is not None and name in {"get_bars", "get_fundamentals", "sina_realtime_quote", "search_announcements", "search_stock_news"}:
+            try:
+                args = json.loads(arguments) if isinstance(arguments, str) else arguments or {}
+                value = args.get("symbols" if name == "sina_realtime_quote" else "symbol", "")
+                requested = {s.strip().upper() for s in value.split(",")}
+                allowed = {alias for symbol in self.allowed_symbols for alias in (symbol, symbol[2:], symbol[2:] + "." + symbol[:2])}
+                if not requested or not requested <= allowed:
+                    return json.dumps({"error": "Instrument is outside this research task's scope"})
+            except (ValueError, AttributeError, TypeError):
+                return json.dumps({"error": "Invalid research instrument arguments"})
         try:
             result = self._execute(name, arguments)
+            if self.bot_context is not None and name in PUBLIC_TEXT_TOOLS:
+                result = self.bot_context.capture_external_result(name, result)
             if self._trade_user_message and name in {"analyze_portfolio", "get_market_constraints", "image_ocr", "image_analyze", "fetch_url"}:
                 self._trade_context_evidence["tool_results"].append({"tool": name, "arguments": arguments, "result": result})
             if name in {"place_paper_trade", "batch_paper_trades"} and self._trade_authorization:
@@ -1144,6 +1182,8 @@ class ToolRegistry:
             raise
         except Exception as exc:
             check_execution_active()
+            if self.bot_context is not None and name in PUBLIC_TEXT_TOOLS:
+                return json.dumps({"error": "本次没有取得可用的外部资料", "tool": name}, ensure_ascii=False)
             error_payload: dict[str, Any] = {"error": str(exc), "tool": name}
             try:
                 args = json.loads(arguments) if isinstance(arguments, str) else arguments or {}
@@ -1167,8 +1207,23 @@ class ToolRegistry:
         elif isinstance(arguments, dict):
             args = arguments
         memory_dir = self.stack.config.memory_dir
+        if self.bot_context is not None and name == "bot_tool_info":
+            return json.dumps(self.bot_context.tool_info(args.get("name")), ensure_ascii=False)
+        if self.bot_context is not None and name == "bot_use_tool":
+            from trade_compass_agent.runtime.schema_validator import validate_schema
+            target = args.get("name")
+            if target not in self.bot_context.discovered_tools:
+                raise ValueError("先读取此工具的输入定义")
+            definition = self.bot_context.tool_info(target)
+            validate_schema(args.get("arguments"), definition["function"]["parameters"])
+            # Re-enter the normal executor: every nested call gets the same
+            # lease, capability, budget and existing business policy checks.
+            self.bot_context.dispatched_use_tools.append(str(target))
+            return self.execute(target, args["arguments"])
+        if self.bot_context is not None and name.startswith("bot_"):
+            return self.bot_context.execute(name, args, self.stack)
 
-        if name in {"save_strategy_research", "run_strategy_backtest", "get_strategy_research"}:
+        if name == "get_strategy_research":
             return tool_strategy_research(self.stack, name, args)
 
         if name == "get_bars":
@@ -1272,6 +1327,9 @@ class ToolRegistry:
                 query=query,
                 limit=int(args.get("limit", 5)),
             )
+        if name in RESEARCH_TASK_NAMES:
+            return tool_research_tasks(self.stack.config, name, args, actor=self._memory_actor,
+                                       user_message=self._trade_user_message, request_id=getattr(self, "_research_request_id", ""))
         if name == "schedule_task":
             from trade_compass_agent.runtime.tools.scheduler_tool import tool_schedule_task
             return tool_schedule_task(

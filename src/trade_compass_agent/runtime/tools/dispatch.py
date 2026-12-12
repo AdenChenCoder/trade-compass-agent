@@ -5,10 +5,12 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
+from uuid import uuid4
 
 from trade_compass_agent.config import AppConfig
 from trade_compass_agent.llm.providers import LLMExecutionCancelled, check_execution_active
 from trade_compass_agent.runtime.exceptions import TurnInterruptedError
+from trade_compass_agent.runtime.activity_events import specialist_result_preview
 from trade_compass_agent.runtime.types import TurnEvent
 from trade_compass_agent.runtime.market_stack import MarketStack
 from trade_compass_agent.runtime.specialists.assets import load_specialist_profiles
@@ -81,11 +83,12 @@ def _run_sequential(
         if not name:
             results.append({"error": "missing specialist name", "task": task})
             continue
+        activity_id = uuid4().hex
         if on_event:
             on_event(
                 TurnEvent(
                     event="specialist_started",
-                    data=_specialist_event_data(name, task),
+                    data={**_specialist_event_data(name, task), "activity_id": activity_id},
                 )
             )
         try:
@@ -109,7 +112,8 @@ def _run_sequential(
                     event="specialist_done",
                     data={
                         **_specialist_event_data(name, task),
-                        "preview": output[:500],
+                        "activity_id": activity_id,
+                        "preview": specialist_result_preview(output),
                         "status": status,
                     },
                 )
@@ -133,19 +137,6 @@ def _run_parallel(
             with event_lock:
                 on_event(evt)
 
-    for item in tasks:
-        if not isinstance(item, dict):
-            continue
-        name = str(item.get("specialist") or item.get("name") or "")
-        task_text = str(item.get("task") or item.get("message") or "")
-        if name:
-            _safe_emit(
-                TurnEvent(
-                    event="specialist_started",
-                    data=_specialist_event_data(name, task_text),
-                )
-            )
-
     def _invoke(idx: int, item: dict) -> tuple[int, dict]:
         check_execution_active()
         if not isinstance(item, dict):
@@ -154,6 +145,11 @@ def _run_parallel(
         task_text = str(item.get("task") or item.get("message") or "")
         if not name:
             return idx, {"error": "missing specialist name", "task": task_text}
+        activity_id = uuid4().hex
+        _safe_emit(TurnEvent(
+            event="specialist_started",
+            data={**_specialist_event_data(name, task_text), "activity_id": activity_id},
+        ))
         try:
             output = run_specialist(
                 stack, name, task_text, config=app_config, on_event=_safe_emit,
@@ -174,7 +170,8 @@ def _run_parallel(
                 event="specialist_done",
                 data={
                     **_specialist_event_data(name, task_text),
-                    "preview": output[:500],
+                    "activity_id": activity_id,
+                    "preview": specialist_result_preview(output),
                     "status": status,
                 },
             )

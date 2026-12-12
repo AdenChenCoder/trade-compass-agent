@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -149,10 +149,30 @@ class LLMConfig:
     vision_model: str = ""  # fallback model for vision tasks (e.g. gpt-4o-mini)
     vision_provider: str = ""  # provider for vision_model (defaults to main provider)
     vision_api_key_env: str = ""  # API key env for vision provider (defaults to main)
+    thinking: bool | None = None  # DeepSeek mode; None uses the API default
 
     def __post_init__(self) -> None:
         if type(self.native_max_tool_calls) is not int or self.native_max_tool_calls < 1:
             raise ValueError("llm.native_max_tool_calls must be an integer >= 1")
+        if self.thinking is not None and type(self.thinking) is not bool:
+            raise ValueError("llm.thinking must be a boolean")
+
+    @classmethod
+    def from_mapping(cls, settings: dict) -> LLMConfig:
+        return cls(
+            provider=str(settings.get("provider", "disabled")),
+            model=str(settings.get("model", "deepseek-flash")),
+            api_key_env=str(settings.get("api_key_env", "DEEPSEEK_API_KEY")),
+            timeout=float(settings.get("timeout", 900.0)),
+            max_retries=int(settings.get("max_retries", 2)),
+            cli_path=str(settings.get("cli_path", "")),
+            agent_timeout=float(settings.get("agent_timeout", 3600.0)),
+            native_max_tool_calls=settings.get("native_max_tool_calls", 30),
+            vision_model=str(settings.get("vision_model", "")),
+            vision_provider=str(settings.get("vision_provider", "")),
+            vision_api_key_env=str(settings.get("vision_api_key_env", "")),
+            thinking=settings.get("thinking"),
+        )
 
 
 @dataclass(frozen=True)
@@ -162,6 +182,7 @@ class DataConfig:
     tushare_enabled: bool = False
     tushare_token_env: str = "TUSHARE_TOKEN"
     cninfo_enabled: bool = True
+    tushare_calendar_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -281,6 +302,12 @@ class AppConfig:
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     context_compression: CompressionConfig = field(default_factory=CompressionConfig)
     allow_external_llm_memory: bool = False
+    bot_llm: LLMConfig | None = None
+
+    def for_bot(self) -> AppConfig:
+        if self.bot_llm is None or self.llm is self.bot_llm:
+            return self
+        return replace(self, llm=self.bot_llm)
 
 
 def ensure_runtime_dirs(settings: Settings) -> None:
@@ -331,6 +358,9 @@ def load_app_config(path: Path | None = None) -> AppConfig:
     watchlists_raw = raw.get("watchlists", {}) or {}
     agent_raw = raw.get("agent", {}) or {}
     llm_raw = raw.get("llm", {}) or {}
+    bot_llm_raw = raw.get("bot_llm")
+    if bot_llm_raw is not None and not isinstance(bot_llm_raw, dict):
+        raise ValueError("bot_llm must be a mapping of model connection settings")
     debate_raw = raw.get("debate", {}) or {}
     data_raw = raw.get("data", {}) or {}
     privacy_raw = raw.get("privacy", {}) or {}
@@ -369,6 +399,7 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             tushare_enabled=bool(data_raw.get("tushare_enabled", False)),
             tushare_token_env=str(data_raw.get("tushare_token_env", "TUSHARE_TOKEN")),
             cninfo_enabled=bool(data_raw.get("cninfo_enabled", True)),
+            tushare_calendar_enabled=data_raw.get("tushare_calendar_enabled") is True,
         ),
         trading_costs=TradingCostConfig(
             commission_rate=float(costs_raw.get("commission_rate", 0.0003)),
@@ -409,19 +440,8 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             multimodal=bool(agent_raw.get("multimodal", True)),
             llm_session_titles=bool(agent_raw.get("llm_session_titles", False)),
         ),
-        llm=LLMConfig(
-            provider=str(llm_raw.get("provider", "disabled")),
-            model=str(llm_raw.get("model", "deepseek-flash")),
-            api_key_env=str(llm_raw.get("api_key_env", "DEEPSEEK_API_KEY")),
-            timeout=float(llm_raw.get("timeout", 900.0)),
-            max_retries=int(llm_raw.get("max_retries", 2)),
-            cli_path=str(llm_raw.get("cli_path", "")),
-            agent_timeout=float(llm_raw.get("agent_timeout", 3600.0)),
-            native_max_tool_calls=llm_raw.get("native_max_tool_calls", 30),
-            vision_model=str(llm_raw.get("vision_model", "")),
-            vision_provider=str(llm_raw.get("vision_provider", "")),
-            vision_api_key_env=str(llm_raw.get("vision_api_key_env", "")),
-        ),
+        llm=LLMConfig.from_mapping(llm_raw),
+        bot_llm=LLMConfig.from_mapping(bot_llm_raw) if bot_llm_raw is not None else None,
         debate=DebateConfig(
             max_debate_rounds=int(debate_raw.get("max_debate_rounds", 2)),
             enable_research_phase=bool(debate_raw.get("enable_research_phase", True)),
