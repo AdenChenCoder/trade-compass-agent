@@ -11,6 +11,7 @@ export type BotSubmission = {
   work_id?: string;
   expected_work_revision?: number;
   reply_to_question?: QuestionReply;
+  questionAnswer?: boolean;
 };
 
 export type StoredSubmission = { request: BotSubmission; rejection?: string };
@@ -54,7 +55,7 @@ export function settleSubmission(id: string, requestId: string, rejection?: stri
       } else {
         const textKey = botDraftKey(id);
         try {
-          if (localStorage.getItem(textKey) === current.request.content) localStorage.removeItem(textKey);
+          if (!current.request.questionAnswer && localStorage.getItem(textKey) === current.request.content) localStorage.removeItem(textKey);
         } catch {
           result(false);
           return;

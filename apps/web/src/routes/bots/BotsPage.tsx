@@ -55,7 +55,7 @@ import {
   type BotSubmission,
   type StoredSubmission,
 } from './bot-submission-store';
-import { BotAttentionCard, BotConditionalOrders, BotConversationAttention, BotDelegationReceipt, LabSummary } from '../../../../shared/BotAttentionCard';
+import { BotAttentionCard, BotConditionalOrders, BotConversationAttention, BotDelegationReceipt, LabSummary, type QuestionAnswerDelivery } from '../../../../shared/BotAttentionCard';
 import { BotLiveActivity } from '../../../../shared/BotLiveActivity';
 import { BotQuestionReply } from '../../../../shared/BotQuestionReply';
 import { useBotQuestionDraft } from '../../../../shared/use-bot-question-draft';
@@ -392,6 +392,9 @@ function BotStation({
   const [atBottom, setAtBottom] = useState(true);
   const [sendingMessage, setSendingMessage] = useState(false);
   const seedDraft = useRef<(prompt: string) => void>(() => {});
+  const [choicesReady, setChoicesReady] = useState(false);
+  const [answerDelivery, setAnswerDelivery] = useState<QuestionAnswerDelivery>();
+  const recoverAnswer = useRef<(rejected: boolean) => void>(() => {});
   const chooseQuestion = useRef<(card: Attention | null, suggestedChoice?: string) => void>(() => {});
   const finishSteering = useCallback((workId?: string) => setSteer(current => (current?.id === workId ? null : current)), []);
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -767,7 +770,10 @@ function BotStation({
                     messageText={message?.content}
                     workTitle={view.work.find(work => work.id === card.work_id)?.title}
                     onOpenObservation={showObservation}
+                    choicesDisabled={!choicesReady}
                     onReply={choice => chooseQuestion.current(card, choice)}
+                    answerDelivery={answerDelivery?.attentionId === card.id ? answerDelivery : undefined}
+                    onRecoverAnswer={rejected => recoverAnswer.current(rejected)}
                   />
                 ) : null;
                 return (
@@ -919,6 +925,9 @@ function BotStation({
           workItems={view.work}
           seedRef={seedDraft}
           questionRef={chooseQuestion}
+          recoverAnswerRef={recoverAnswer}
+          onAnswerDelivery={setAnswerDelivery}
+          onChoicesReady={setChoicesReady}
           suggestedQuestion={latestQuestion(entries, view.attentions)}
           attentions={view.attentions}
           onSelectWork={setSteer}
@@ -1423,6 +1432,9 @@ function Composer({
   workItems,
   seedRef,
   questionRef,
+  recoverAnswerRef,
+  onAnswerDelivery,
+  onChoicesReady,
   suggestedQuestion,
   attentions,
   onSelectWork,
@@ -1438,6 +1450,9 @@ function Composer({
   workItems: Snapshot['work'];
   seedRef?: RefObject<(prompt: string) => void>;
   questionRef: RefObject<(card: Attention | null, suggestedChoice?: string) => void>;
+  recoverAnswerRef: RefObject<(rejected: boolean) => void>;
+  onAnswerDelivery: (delivery?: QuestionAnswerDelivery) => void;
+  onChoicesReady: (ready: boolean) => void;
   suggestedQuestion?: Attention;
   attentions: Attention[];
   onSelectWork: (work: { id: string; revision?: number } | null) => void;
@@ -1481,7 +1496,8 @@ function Composer({
   const [readAttempt, setReadAttempt] = useState(0);
   const [editingRejected, setEditingRejected] = useState<string | null>(null);
   const [dropping, setDropping] = useState(false);
-  const seededChoice = useRef<string | null>(null);
+  const sendLock = useRef(false);
+  const answeredQuestions = useRef(new Set<string>());
   const generation = useRef(0);
   const mounted = useRef(false);
   const refresh = useRefresh();
@@ -1524,17 +1540,19 @@ function Composer({
   );
 
   const saved = record && editingRejected !== record.request.request_id ? record : null;
-  const displayedReply = saved ? saved.request.reply_to_question : work ? undefined : reply;
-  questionRef.current = (card, suggestedChoice) => {
-    if (record === undefined || saved || archived) return;
+  const savedAnswer = saved?.request.questionAnswer ? saved.request : null;
+  const answerId = savedAnswer?.reply_to_question?.attention_id;
+  const inlineAnswer = !!answerId && attentions.some(card => card.id === answerId && card.choices.length > 0);
+  const displayedReply = saved && !savedAnswer ? saved.request.reply_to_question : work ? undefined : reply;
+  questionRef.current = (card, answer) => {
+    if (record === undefined || saved || archived || sendLock.current) return;
     const target = card ? questionReply(card) : null;
-    if (card && suggestedChoice && (!content.trim() || content === seededChoice.current)) {
-      seededChoice.current = suggestedChoice;
-      saveReply(suggestedChoice, target);
-      editText(suggestedChoice);
-    } else {
-      saveReply(content, target);
+    if (target && answer) {
+      if (reading || answeredQuestions.current.has(target.attention_id)) return;
+      sendRequest({ request_id: requestId(), content: answer, sources: [], reply_to_question: target, questionAnswer: true });
+      return;
     }
+    saveReply(content, target);
     if (!card) return;
     onSelectWork(null);
     requestAnimationFrame(() => inputRef.current?.focus());
@@ -1547,11 +1565,11 @@ function Composer({
     };
   }
 
-  const workId = saved ? saved.request.work_id : work?.id;
+  const workId = saved && !savedAnswer ? saved.request.work_id : work?.id;
   const displayedWork = workItems.find(item => item.id === workId);
   const workRevision = work?.revision ?? displayedWork?.revision;
-  const displayedTask = saved ? saved.request.task_context : taskContext;
-  const displayedFiles = saved?.request.sources ?? files;
+  const displayedTask = saved && !savedAnswer ? saved.request.task_context : taskContext;
+  const displayedFiles = savedAnswer ? files : saved?.request.sources ?? files;
   const finishDraft = useCallback(
     (sentWorkId?: string) => {
       const remainingText = readTextDraft();
@@ -1580,7 +1598,8 @@ function Composer({
       if (next.request.request_id !== request.request_id) return { saved: next, accepted: false };
 
       try {
-        await botApi(`/${id}/messages`, 'POST', request);
+        const { questionAnswer: _local, ...message } = request;
+        await botApi(`/${id}/messages`, 'POST', message);
       } catch (error) {
         if (!(error instanceof BotApiError) || ![400, 403, 404, 409, 413, 422].includes(error.status)) throw error;
         await settleSubmission(id, request.request_id, error.message);
@@ -1593,9 +1612,30 @@ function Composer({
       if (accepted) refresh();
       if (!mounted.current) return;
       setRecord(remaining);
-      if (accepted && !remaining) finishDraft(request.work_id);
+      if (accepted && request.questionAnswer && request.reply_to_question) {
+        answeredQuestions.current.add(request.reply_to_question.attention_id);
+      } else if (accepted && !remaining) finishDraft(request.work_id);
     },
   });
+
+  function sendRequest(request: BotSubmission) {
+    if (sendLock.current) return;
+    sendLock.current = true;
+    send.mutate(request, { onSettled: () => { sendLock.current = false; } });
+  }
+
+  const choicesReady = record !== undefined && !saved && !reading && !archived && !send.isPending;
+  const answerError = saved?.rejection || (send.error instanceof Error ? send.error.message : undefined);
+  const answerRejected = !!saved?.rejection;
+  useEffect(() => onChoicesReady(choicesReady), [choicesReady, onChoicesReady]);
+  useEffect(() => {
+    onAnswerDelivery(inlineAnswer ? { attentionId: answerId, busy: send.isPending, error: answerError, rejected: answerRejected } : undefined);
+  }, [inlineAnswer, answerId, send.isPending, answerError, answerRejected, onAnswerDelivery]);
+  recoverAnswerRef.current = rejected => {
+    if (!savedAnswer || send.isPending) return;
+    if (rejected) editRejected();
+    else sendRequest(savedAnswer);
+  };
 
   const awaiting = !send.isPending && !saved?.rejection ? saved?.request : undefined;
   const receiptRequestId = awaiting?.request_id ?? null;
@@ -1612,7 +1652,9 @@ function Composer({
         if (!active) return;
         setRecord(remaining);
         if (!remaining) {
-          finishDraft(awaiting.work_id);
+          if (awaiting.questionAnswer && awaiting.reply_to_question) {
+            answeredQuestions.current.add(awaiting.reply_to_question.attention_id);
+          } else finishDraft(awaiting.work_id);
           resetSend();
         }
       })
@@ -1627,6 +1669,11 @@ function Composer({
   function editRejected() {
     if (!saved?.rejection) return;
     const request = saved.request;
+    if (request.questionAnswer) {
+      setEditingRejected(request.request_id);
+      send.reset();
+      return;
+    }
     saveReply(request.content, request.reply_to_question ?? null);
     editText(request.content);
     setFiles(request.sources);
@@ -1654,13 +1701,13 @@ function Composer({
 
   function submit(event: React.FormEvent) {
     event.preventDefault();
-    if (record === undefined || reading || send.isPending || saved?.rejection) return;
+    if (record === undefined || reading || send.isPending || saved?.rejection || inlineAnswer) return;
     if (saved) {
-      send.mutate(saved.request);
+      sendRequest(saved.request);
       return;
     }
     if (!content.trim() || archived || (work && workRevision === undefined)) return;
-    send.mutate({
+    sendRequest({
       request_id: requestId(),
       content,
       sources: files,
@@ -1741,18 +1788,18 @@ function Composer({
             <p role="status" className="bot-composer-status">正在读取发送记录…</p>
           )
         ) : null}
-        {saved?.rejection ? (
+        {!inlineAnswer && (saved?.rejection ? (
           <p role="alert" className="bot-error">{saved.rejection}</p>
         ) : saved && !send.isPending ? (
           <p role="status" className="bot-composer-status">发送状态待确认，可直接重试。</p>
-        ) : null}
-        <ErrorMessage error={send.error ?? fileError ?? draftError} />
+        ) : null)}
+        <ErrorMessage error={(!inlineAnswer ? send.error : null) ?? fileError ?? draftError} />
         <fieldset disabled={send.isPending || (archived && !saved)}>
           <ComposerTextarea
             ref={inputRef}
             aria-label="给 Bot 发消息"
             placeholder={archived ? '恢复 Bot 后继续交流' : '输入研究问题、盯盘条件或交易想法…'}
-            value={saved?.request.content ?? content}
+            value={savedAnswer ? content : saved?.request.content ?? content}
             readOnly={!!saved}
             onChange={e => {
               saveReply(e.target.value, displayedReply ?? null);
@@ -1766,7 +1813,7 @@ function Composer({
                 void selectFiles(pasted);
               }
             }}
-            required
+            required={!savedAnswer}
             maxLength={50000}
           />
           {displayedFiles.length ? (
@@ -1805,7 +1852,7 @@ function Composer({
                 />
               </label>
             ) : <span />}
-            {saved?.rejection ? (
+            {saved?.rejection && !inlineAnswer ? (
               <Button
                 type="button"
                 size="sm"
@@ -1814,16 +1861,16 @@ function Composer({
                   editRejected();
                 }}
               >
-                编辑原消息
+                {savedAnswer ? '关闭提示' : '编辑原消息'}
               </Button>
             ) : (
               <Button
                 type="submit"
                 size="sm"
-                disabled={record === undefined || reading || (!saved && !content.trim()) || send.isPending}
+                disabled={record === undefined || reading || (!saved && !content.trim()) || send.isPending || inlineAnswer}
               >
                 <ArrowUp size={16} />
-                {send.isPending ? '正在保存' : saved ? '重试原消息' : '发送'}
+                {inlineAnswer ? '发送' : send.isPending ? '正在保存' : saved ? '重试原消息' : '发送'}
               </Button>
             )}
           </div>

@@ -222,6 +222,59 @@ function ConditionalOrder({
   );
 }
 
+export type QuestionAnswerDelivery = {
+  attentionId: string;
+  busy: boolean;
+  error?: string;
+  rejected?: boolean;
+};
+
+function InlineQuestionAnswer({ storageKey, disabled, onReply }: {
+  storageKey: string;
+  disabled?: boolean;
+  onReply: (answer: string) => void;
+}) {
+  const [draft, setDraft] = useState(() => {
+    try {
+      return localStorage.getItem(storageKey) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [draftSaved, setDraftSaved] = useState(true);
+
+  return (
+    <>
+      <form className="bot-inline-answer" onSubmit={event => {
+        event.preventDefault();
+        if (!disabled && draft.trim()) onReply(draft.trim());
+      }}>
+        <textarea
+          aria-label="自定义回答"
+          placeholder="输入自己的回答…"
+          rows={1}
+          maxLength={50000}
+          value={draft}
+          readOnly={disabled}
+          onChange={event => {
+            const answer = event.target.value;
+            setDraft(answer);
+            try {
+              if (answer) localStorage.setItem(storageKey, answer);
+              else localStorage.removeItem(storageKey);
+              setDraftSaved(true);
+            } catch {
+              setDraftSaved(false);
+            }
+          }}
+        />
+        <button type="submit" className="bot-inline-answer-send" disabled={disabled || !draft.trim()}>发送回答</button>
+      </form>
+      {!draftSaved && draft.trim() ? <p role="alert" className="bot-inline-alert">回答草稿尚未保存，离开前请复制。</p> : null}
+    </>
+  );
+}
+
 export function BotConversationAttention({
   card,
   request,
@@ -230,7 +283,10 @@ export function BotConversationAttention({
   workTitle,
   onOpenObservation,
   messageText,
+  choicesDisabled,
   onReply,
+  answerDelivery,
+  onRecoverAnswer,
 }: {
   card: Attention;
   request: BotRequest;
@@ -239,14 +295,29 @@ export function BotConversationAttention({
   workTitle?: string;
   onOpenObservation?: (eventId: string) => void;
   messageText?: string;
-  onReply: (suggestedChoice?: string) => void;
+  choicesDisabled?: boolean;
+  onReply: (answer?: string) => void;
+  answerDelivery?: QuestionAnswerDelivery;
+  onRecoverAnswer?: (rejected: boolean) => void;
 }) {
   const { busy, error, resolve } = useAttentionResolution(card, request, refresh);
   const diagnostic = card.payload && 'diagnostics' in card.payload ? card.payload : null;
   const pendingDiagnostics = card.resolution?.diagnostic_pending_keys ?? (card.state === 'superseded' ? [] : null);
   const acknowledgement = isAcknowledgement(card.kind);
   const openQuestion = isOpenQuestion(card);
+  const inlineAnswer = card.kind === 'question' && card.choices.length > 0;
+  const draftKey = `trade-compass.bot-question-answer:${card.id}`;
   const choices = card.kind === 'question' ? card.choices.filter(choice => !card.question.includes(choice) && !messageText?.includes(choice)) : [];
+
+  useEffect(() => {
+    if (card.kind === 'question' && card.state === 'resolved') {
+      try {
+        localStorage.removeItem(draftKey);
+      } catch {
+        // Resolving a question does not depend on draft storage.
+      }
+    }
+  }, [card.kind, card.state, draftKey]);
 
   return (
     <div
@@ -264,7 +335,7 @@ export function BotConversationAttention({
           {choices.map((choice, index) => (
             <li key={index}>
               {openQuestion ? (
-                <button type="button" className="bot-choice-chip" onClick={() => onReply(choice)}>
+                <button type="button" className="bot-choice-chip" disabled={choicesDisabled} onClick={() => onReply(choice)}>
                   {choice}
                 </button>
               ) : (
@@ -273,6 +344,21 @@ export function BotConversationAttention({
             </li>
           ))}
         </ul>
+      ) : null}
+      {openQuestion && inlineAnswer ? (
+        <InlineQuestionAnswer storageKey={draftKey} disabled={choicesDisabled} onReply={onReply} />
+      ) : null}
+      {answerDelivery ? (
+        <div className="bot-inline-answer-feedback">
+          {answerDelivery.error ? <p role="alert" className="bot-inline-alert">{answerDelivery.error}</p> : (
+            <p role="status">{answerDelivery.busy ? '正在发送回答…' : '回答发送状态待确认。'}</p>
+          )}
+          {!answerDelivery.busy && onRecoverAnswer ? (
+            <button type="button" className="bot-btn-link" onClick={() => onRecoverAnswer(!!answerDelivery.rejected)}>
+              {answerDelivery.rejected ? '关闭提示' : '重试回答'}
+            </button>
+          ) : null}
+        </div>
       ) : null}
       {card.kind === 'cascade_limit' && workTitle ? <p className="bot-attention-work-ref">关联工作：{workTitle}</p> : null}
       {card.uncertainty ? <p className="bot-attention-uncertainty">{card.uncertainty}</p> : null}
@@ -316,7 +402,7 @@ export function BotConversationAttention({
 
       {card.kind === 'cascade_limit' && card.work_id ? <BotFollowupReplay workId={card.work_id} request={request} /> : null}
       {error ? <p role="alert" className="bot-inline-alert">{error}</p> : null}
-      <div className="bot-conversation-footer">
+      {(!openQuestion || !inlineAnswer) ? <div className="bot-conversation-footer">
         {openQuestion ? (
           <button type="button" className="bot-reply-pill" onClick={() => onReply()}>
             <ReplyGlyph />
@@ -332,7 +418,7 @@ export function BotConversationAttention({
             {card.kind === 'question' && card.state === 'resolved' ? '已回复' : attentionLabel(card)}
           </span>
         )}
-      </div>
+      </div> : null}
     </div>
   );
 }

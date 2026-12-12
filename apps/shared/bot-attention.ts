@@ -275,7 +275,7 @@ export function questionReply(card: Attention): QuestionReply {
 
 export function latestQuestion(entries: { card?: Attention }[], attentions: Attention[]) {
   const latest = entries[entries.length - 1]?.card;
-  if (latest && isOpenQuestion(latest) && attentions.filter(isOpenQuestion).length === 1) return latest;
+  if (latest && !latest.choices.length && isOpenQuestion(latest) && attentions.filter(isOpenQuestion).length === 1) return latest;
 }
 
 export function attentionLabel(card: Attention): string {
