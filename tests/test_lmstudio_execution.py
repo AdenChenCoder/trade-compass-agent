@@ -554,15 +554,20 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
     stopped = threading.Event()
 
     job = JobDefinition(id="probe", name="probe", description="", schedule="", workflow_id="postmarket_archive",
-                        agent_session="probe", trading_day_only=False, timeout_seconds=.25)
+                        agent_session="probe", trading_day_only=False, timeout_seconds=2)
 
     async def run():
         event_loop = asyncio.get_running_loop()
         started = asyncio.Event()
+        acknowledged = threading.Event()
 
         def resolve(*_args, **_kwargs):
             event_loop.call_soon_threadsafe(started.set)
             try:
+                # Require a round trip to the loop while the resolver is still running.
+                assert acknowledged.wait(1)
+                remaining = _remaining_request_time()
+                assert remaining is not None and 0 < remaining <= job.timeout_seconds
                 while True:
                     _remaining_request_time()
                     time.sleep(.005)
@@ -571,6 +576,7 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
 
         async def poll():
             await started.wait()
+            acknowledged.set()
             return not stopped.is_set()
 
         reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
