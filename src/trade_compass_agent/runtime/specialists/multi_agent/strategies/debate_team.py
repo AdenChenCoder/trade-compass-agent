@@ -407,7 +407,7 @@ def _run_research_stage(
     )
     worker_limit = 1 if local_provider else max(1, min(len(agents), 4))
     with ThreadPoolExecutor(max_workers=worker_limit) as pool:
-        futures = [pool.submit(copy_context().run, _run, agent) for agent in agents]
+        futures = {pool.submit(copy_context().run, _run, agent): agent for agent in agents}
         for future in as_completed(futures):
             try:
                 label, output = future.result()
