@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { MemoryEntry } from "@/lib/types";
@@ -35,6 +35,10 @@ export function MemoryReviewPanel({ reviews }: { reviews: Review[] }) {
   const firstAddedReview = useRef<HTMLElement>(null);
   const [showAll, setShowAll] = useState(false);
   const visibleHistory = showAll ? history : history.slice(0, initialHistoryCount);
+
+  useLayoutEffect(() => {
+    if (showAll) firstAddedReview.current?.focus();
+  }, [showAll]);
 
   return (
     <details className="memory-review" onToggle={({ currentTarget, target }) => {
@@ -81,10 +85,7 @@ export function MemoryReviewPanel({ reviews }: { reviews: Review[] }) {
             ))}
           </ol>
           {!showAll && history.length > initialHistoryCount && (
-            <Button variant="ghost" size="sm" className="memory-review-more" onClick={() => {
-              setShowAll(true);
-              requestAnimationFrame(() => firstAddedReview.current?.focus());
-            }}>
+            <Button variant="ghost" size="sm" className="memory-review-more" onClick={() => setShowAll(true)}>
               显示其余 {history.length - initialHistoryCount} 条
             </Button>
           )}
