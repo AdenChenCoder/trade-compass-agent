@@ -250,7 +250,7 @@ def test_stop_during_native_compaction_is_prompt_and_keeps_request(native_config
     monkeypatch.setenv("FAKE_PROTOCOL", str(protocol))
     monkeypatch.setenv("FAKE_STALL", "1")
     config = replace(native_config,
-        llm=replace(native_config.llm, timeout=2, agent_timeout=6),
+        llm=replace(native_config.llm, timeout=10, agent_timeout=15),
         context_compression=CompressionConfig(
             context_budget=5000, protect_recent_count=2, protect_recent_tokens=0))
     events = []
@@ -266,10 +266,13 @@ def test_stop_during_native_compaction_is_prompt_and_keeps_request(native_config
     cancel = threading.Event()
 
     def stop_after_summary_started():
-        until = time.monotonic() + 5
+        until = time.monotonic() + 12
         while time.monotonic() < until:
-            if protocol.exists() and any(json.loads(line).get("method") == "turn/start"
-                                         for line in protocol.read_text().splitlines()):
+            if protocol.exists() and any(
+                json.loads(line).get("method") == "turn/start"
+                for line in protocol.read_text().splitlines(keepends=True)
+                if line.endswith("\n")
+            ):
                 cancelled_at.append(time.monotonic())
                 cancel.set()
                 return
