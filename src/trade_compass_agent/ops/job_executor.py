@@ -268,14 +268,6 @@ class JobExecutor:
                 )
             else:
                 self.run_store.complete_run(run, message=message, artifact=artifact, **completion)
-            if job.agent_session and not output.get("degraded"):
-                self.reflection.store_pending(
-                    job.id,
-                    run.id,
-                    predictions={"workflow": output},
-                    summary=run.message,
-                    run_date=ctx.date,
-                )
         except asyncio.TimeoutError:
             cancel_event.set()
             try:
@@ -299,6 +291,22 @@ class JobExecutor:
             self.run_store.fail_step(step_rec, error=str(exc))
             self.run_store.fail_run(run, error=str(exc), message=f"Workflow 执行失败: {exc}", on_finished=weekly_delivery)
             self.hooks.fire(HookContext(job=job, run=run, phase="on_failure", ctx=ctx, error=str(exc)))
+        else:
+            # The durable workflow outcome already belongs to the user. An
+            # auxiliary archive failure must not rewrite it or replay the job.
+            if job.agent_session and not output.get("degraded"):
+                from trade_compass_agent.runtime.exceptions import TurnInterruptedError
+
+                try:
+                    self.reflection.store_pending(
+                        job.id, run.id, predictions={"workflow": output},
+                        summary=run.message, run_date=ctx.date,
+                    )
+                except TurnInterruptedError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Reflection archive failed run=%s cause=%s", run.id, type(exc).__name__)
+
 
 def _workflow_job_inputs(job: JobDefinition, run: RunRecord, ctx: StepContext) -> dict[str, Any]:
     inputs = {

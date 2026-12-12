@@ -152,7 +152,9 @@ class TestJobReflection:
 
         assert reflection.pending_count("premarket") == 1
 
-        resolved = reflection.resolve_pending("premarket")
+        assert reflection.resolve_pending("premarket") == []
+        assert reflection.pending_count("premarket") == 1
+        resolved = reflection.resolve_pending("premarket", lambda _: ({"actual": 1}, "行情已复核"))
         assert len(resolved) == 1
         assert resolved[0].run_id == "run-1"
         assert reflection.pending_count("premarket") == 0
@@ -172,7 +174,7 @@ class TestJobReflection:
     def test_get_context(self, tmp_path: Path):
         reflection = JobReflection(tmp_path)
         reflection.store_pending("eod_review", "r1", predictions={"win_rate": 0.6}, summary="复盘完成")
-        reflection.resolve_pending("eod_review")
+        reflection.resolve_pending("eod_review", lambda _: ({"win_rate": 0.6}, "复盘完成"))
 
         ctx = reflection.get_context("eod_review")
         assert ctx
@@ -205,3 +207,19 @@ class TestJobReflection:
         assert len(resolved) == 1
         assert resolved[0].run_id == "r1"
         assert reflection.pending_count("premarket") == 1
+
+
+def test_incomplete_reflections_are_preserved_across_restart(tmp_path):
+    store = JobReflection(tmp_path)
+    for run, workflow in [("partial", {"verification": {"status": "incomplete"}}),
+                          ("degraded", {"degraded": True}), ("ordinary", {"verification": {"status": "not_reviewed"}})]:
+        store.store_pending("close", run, predictions={"workflow": workflow})
+    calls = []
+
+    def resolve(record):
+        calls.append(record.run_id)
+        return {"actual_price": 152}, "价格已核对"
+
+    JobReflection(tmp_path).resolve_pending("close", resolve)
+    assert calls == ["ordinary"]
+    assert JobReflection(tmp_path).pending_count("close") == 2
