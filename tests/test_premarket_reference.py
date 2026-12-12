@@ -29,9 +29,20 @@ def test_only_current_premarket_uses_previous_session(now, expected):
     assert premarket_reference_date(DAY, now=now) == expected
 
 
-def test_previous_session_observes_holiday_and_weekend():
-    assert premarket_reference_date(date(2026, 10, 9), now=datetime(2026, 10, 9, 9)) == date(2026, 9, 30)
-    assert premarket_reference_date(date(2026, 10, 25), now=datetime(2026, 10, 25, 9)) is None
+@pytest.mark.parametrize("day, previous", [
+    (date(2026, 2, 23), None),
+    (date(2026, 2, 24), date(2026, 2, 13)),
+    (date(2026, 4, 7), date(2026, 4, 3)),
+    (date(2026, 5, 6), date(2026, 4, 30)),
+    (date(2026, 9, 25), None),
+    (date(2026, 9, 28), date(2026, 9, 24)),
+    (date(2026, 10, 8), date(2026, 9, 30)),
+    (date(2026, 10, 9), date(2026, 10, 8)),
+    (date(2026, 10, 10), None),
+    (date(2026, 10, 25), None),
+])
+def test_previous_session_observes_published_exchange_holidays(day, previous):
+    assert premarket_reference_date(day, now=datetime(day.year, day.month, day.day, 9)) == previous
 
 
 @pytest.mark.parametrize("bar", [

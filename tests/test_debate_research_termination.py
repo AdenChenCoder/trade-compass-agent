@@ -21,7 +21,7 @@ def research(monkeypatch, worker):
     plan = MultiAgentPlanAsset(id="test", version=1, strategy="debate_team", description="",
         stages={"research": PlanStageAsset(id="research", agents=tuple(agents))}, agents=agents)
     events = []
-    state = SimpleNamespace(team=SimpleNamespace(id="test"), on_event=events.append)
+    state = SimpleNamespace(team=SimpleNamespace(id="test"), task="分析600519", on_event=events.append)
     monkeypatch.setattr(debate_team, "_run_agent", worker)
     return lambda: debate_team._run_research_stage(state, plan_asset=plan, symbol="600519", context="",
         client=object(), registry=object(), variables={}), events
