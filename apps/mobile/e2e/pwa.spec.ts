@@ -290,3 +290,111 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
 test('untrusted test certificate is rejected without the test-only trust override', async ({ page }) => {
   await expect(page.goto('https://localhost:19746/phone/')).rejects.toThrow(/ERR_CERT/);
 });
+
+test('desktop opens the primary Bot and keeps approval in the conversation', async ({ page }, testInfo) => {
+  await page.goto('/bots');
+  await expect(page.getByRole('heading', { name: '罗盘幕僚', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /项待你决定/ })).toHaveCount(0);
+  const draft = page.getByRole('textbox', { name: '给 Bot 发消息' });
+  await draft.fill('未发送的桌面草稿');
+  await page.getByRole('button', { name: 'Bot 工作与设置', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: 'Bot 工作与设置' })).toBeVisible();
+  await page.getByRole('dialog', { name: 'Bot 工作与设置' }).getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(draft).toHaveValue('未发送的桌面草稿');
+
+  const response = await page.request.post('/test/bot-attention?kind=responsibility');
+  expect(response.ok()).toBe(true);
+  await page.getByRole('button', { name: /1 项待你决定/ }).click();
+  const { attention_id: id } = await response.json();
+  const card = page.locator(`#bot-attention-${id}`);
+  await expect(card).toBeFocused();
+  await page.screenshot({ path: testInfo.outputPath('desktop-bot-attention.png'), animations: 'disabled' });
+  await card.getByRole('button', { name: '同意', exact: true }).click();
+  await expect(card.getByText('已处理')).toBeVisible();
+  await page.getByRole('button', { name: 'Bot 工作与设置', exact: true }).click();
+  const workspace = page.getByRole('dialog', { name: 'Bot 工作与设置' });
+  await expect(workspace.getByRole('tab')).toHaveText(['工作', '成果', '设置']);
+  await workspace.getByRole('button', { name: '查看观察记录', exact: true }).click();
+  await expect(workspace.getByText('这段时间还没有观察记录。')).toBeVisible();
+  await workspace.getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(card.getByText('已处理')).toBeVisible();
+  await expect(draft).toHaveValue('未发送的桌面草稿');
+});
+
+test('desktop edits a rejected Bot message before sending again', async ({ page }) => {
+  const roster = await (await page.request.get('/api/bots')).json();
+  const route = `/api/bots/${roster.primary_bot_id}`;
+  const postBodies: Record<string, unknown>[] = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === `${route}/messages`) {
+      postBodies.push(request.postDataJSON());
+    }
+  });
+  await page.goto('/bots?task_job=morning_plan&task_run=missing-run&task_step=screening');
+  const composer = page.getByRole('textbox', { name: '给 Bot 发消息' });
+  const form = page.locator('form.bot-composer');
+  const text = '请复核这条消息的任务来源。';
+  await composer.fill(text);
+  await form.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(form.getByRole('alert')).toContainText('找不到关联的日常任务运行');
+  expect(postBodies).toHaveLength(1);
+  await page.reload();
+  await form.getByRole('button', { name: '编辑原消息', exact: true }).click();
+  await expect(composer).toBeEditable();
+  await expect(composer).toHaveValue(text);
+  await form.getByRole('button', { name: '取消关联任务', exact: true }).click();
+  await expect(form.getByRole('link', { name: '查看关联任务' })).toHaveCount(0);
+  expect(postBodies).toHaveLength(1);
+  await form.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(composer).toHaveValue('');
+  expect(postBodies).toHaveLength(2);
+  expect(postBodies[1]).not.toHaveProperty('task_context');
+  expect(postBodies[1].request_id).not.toBe(postBodies[0].request_id);
+  const view = await (await page.request.get(route)).json();
+  expect(view.messages.filter((message: { content: string; role: string }) => message.role === 'user' && message.content === text)).toHaveLength(1);
+});
+
+test('desktop confirms the original Bot message after the response is lost', async ({ page }) => {
+  const roster = await (await page.request.get('/api/bots')).json();
+  const route = `/api/bots/${roster.primary_bot_id}`;
+  const submitted: string[] = [];
+  await page.addInitScript(() => {
+    const send = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await send(input, init);
+      if (response.ok && typeof input === 'string' && input.includes('?message_request_id=')
+          && sessionStorage.getItem('test.hide-desktop-receipt')) {
+        return Response.json({ ...await response.json(), message_receipt: null });
+      }
+      if (response.status === 202 && typeof input === 'string' && /\/api\/bots\/[^/]+\/messages$/.test(input)
+          && sessionStorage.getItem('test.drop-desktop-receipt')) {
+        sessionStorage.removeItem('test.drop-desktop-receipt');
+        throw new TypeError('The response was lost');
+      }
+      return response;
+    };
+  });
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === `${route}/messages`) submitted.push(request.postData()!);
+  });
+  await page.goto('/bots');
+  const form = page.locator('form.bot-composer');
+  const composer = form.getByRole('textbox', { name: '给 Bot 发消息' });
+  const text = '桌面看见这条回执后应自行确认。';
+  await composer.fill(text);
+  await page.evaluate(() => {
+    sessionStorage.setItem('test.hide-desktop-receipt', '1');
+    sessionStorage.setItem('test.drop-desktop-receipt', '1');
+  });
+  await form.getByRole('button', { name: '发送', exact: true }).click();
+  await expect(form.getByRole('button', { name: '重试原消息', exact: true })).toBeVisible();
+  expect(submitted).toHaveLength(1);
+  await page.reload();
+  await expect(composer).toHaveValue(text);
+  await expect(form.getByRole('button', { name: '重试原消息', exact: true })).toBeVisible();
+  await page.evaluate(() => sessionStorage.removeItem('test.hide-desktop-receipt'));
+  await expect(composer).toHaveValue('');
+  expect(submitted).toHaveLength(1);
+  const view = await (await page.request.get(route)).json();
+  expect(view.messages.filter((message: { content: string; role: string }) => message.role === 'user' && message.content === text)).toHaveLength(1);
+});
