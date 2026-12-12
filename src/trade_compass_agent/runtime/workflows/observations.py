@@ -102,7 +102,7 @@ def research_output_observation(producer, output, *, run_id, step_id, execution_
 
 
 def research_output_facts(data, receipt_id):
-    from trade_compass_agent.runtime.report_contract import Fact, observation_time
+    from trade_compass_agent.runtime.bot_report_contract import Fact, observation_time
 
     if (
         not isinstance(data, dict)

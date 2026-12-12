@@ -1,4 +1,5 @@
 import { inlineSkillMessage, readSkillMessage } from "../../shared/skill-message";
+import type { BotNotificationTarget } from '../../shared/bot-attention';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Capacitor } from '@capacitor/core';
 import { Markdown } from './Markdown';
@@ -16,6 +17,8 @@ import { AppearanceSettings } from './AppearanceSettings';
 import { ReadState } from './ReadState';
 import { TurnFeedback } from './TurnFeedback';
 import { useConversationScroll } from './useConversationScroll';
+import { Bots } from './Bots';
+import { forgetBotDrafts } from './bot-draft-attachments';
 
 interface Session { session_id: string; title?: string; preview?: string; updated_at: string }
 interface SessionList { sessions: Session[]; next_cursor?: string | null }
@@ -23,18 +26,31 @@ interface Message { role: string; content: string; timestamp?: string; sections?
 interface Page { session_id: string; title?: string; messages: Message[]; has_active_turn: boolean; page: { start_index: number; next_before: number | null }; cache_version?: 1 }
 interface Receipt { request_id: string; session_id: string; status: string }
 interface Pending { request_id: string; session_id: string; message: string; after_index?: number; accepted?: boolean }
+const notificationNavigationLifetime = 5 * 60 * 1000;
+const expiredNotification = { message: '通知定位已超过有效期。可在「我的 Bot」中查看原消息。', retryable: false };
 const errorText = (error: unknown) => error instanceof Error ? error.message : '暂时无法连接电脑';
 function cached<T>(key: string, fallback: T): T { try { return JSON.parse(localStorage.getItem(key) || 'null') ?? fallback; } catch { return fallback; } }
 function save(key: string, value: unknown) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* Online use remains available if storage is full. */ } }
 
 export function App() {
+  const native = Capacitor.isNativePlatform();
+  const defaultTab = 'sessions';
   const [connection, setConnection] = useState<ConnectionInfo>({ connected: false });
   const [ready, setReady] = useState(false);
   // null means authorization has not been checked, not that pairing is required.
   const [approved, setApproved] = useState<boolean | null>(null);
-  const [tab, setTab] = useState<'sessions' | 'notices' | 'connection'>(() =>
-    new URLSearchParams(location.search).get('view') === 'notices' ? 'notices' : 'sessions');
+  const [tab, setTab] = useState<'sessions' | 'notices' | 'connection' | 'bots'>(() => {
+    const params = new URLSearchParams(location.search);
+    if (params.has('bot')) return 'bots';
+    if (params.get('view') === 'notices') return 'notices';
+    return defaultTab;
+  });
   const [notificationClick, setNotificationClick] = useState<string | null>(null);
+  const [botClick, setBotClick] = useState<{ id: string; deliveryId: string; expiresAt: number } | null>(null);
+  const [botTarget, setBotTarget] = useState<BotNotificationTarget | null>(null);
+  const [botNavigationError, setBotNavigationError] = useState<{ message: string; retryable: boolean } | null>(null);
+  const botNavigationBlocked = botNavigationError?.retryable === false;
+  const [botNavigationAttempt, setBotNavigationAttempt] = useState(0);
   const lastNotificationClick = useRef<string | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [collectionsReady, setCollectionsReady] = useState({ sessions: false, notices: false });
@@ -48,7 +64,6 @@ export function App() {
   const pageRef = useRef(page);
   pageRef.current = page;
   const [notices, setNotices] = useState<Notice[]>([]);
-  const native = Capacitor.isNativePlatform();
   const [name, setName] = useState('我的手机');
   const [invitation, setInvitation] = useState(() => {
     if (Capacitor.isNativePlatform()) return '';
@@ -132,11 +147,49 @@ export function App() {
     }
   }, [requestKey, draftKey, clearSentDraft]);
 
-  useEffect(() => listenForNotificationNavigation(id => {
+  useEffect(() => listenForNotificationNavigation(({ id, deliveryId, created_at }) => {
     if (lastNotificationClick.current === id) return;
     lastNotificationClick.current = id;
+    if (deliveryId) {
+      // A stored click keeps its worker timestamp across a cold launch.
+      setBotClick({ id, deliveryId, expiresAt: (created_at ?? Date.now()) + notificationNavigationLifetime });
+      setBotTarget(null);
+      setBotNavigationError(null);
+      setTab('bots');
+      return;
+    }
     setTab('notices'); setNotificationClick(id);
   }), []);
+  useEffect(() => {
+    if (!approved || !online || tab !== 'bots' || !botClick || botTarget || botNavigationBlocked) return;
+    if (Date.now() >= botClick.expiresAt) {
+      setBotNavigationError(expiredNotification);
+      return;
+    }
+    let active = true;
+    setBotNavigationError(null);
+    void api<NonNullable<typeof botTarget>>(`bots/notification/${botClick.deliveryId}`).then(value => {
+      if (!active) return;
+      if (Date.now() >= botClick.expiresAt) setBotNavigationError(expiredNotification);
+      else setBotTarget(value);
+    }).catch(error => {
+      if (!active) return;
+      if (Date.now() >= botClick.expiresAt) {
+        setBotNavigationError(expiredNotification);
+        return;
+      }
+      const retryable = !(error instanceof RequestError && error.status < 500 && ![408, 429].includes(error.status));
+      setBotNavigationError({ message: errorText(error), retryable });
+    });
+    return () => { active = false; };
+  }, [approved, online, tab, botClick, botTarget, botNavigationAttempt, botNavigationBlocked]);
+  function finishBotNavigation() {
+    if (botClick) void acknowledgeNotificationNavigation(botClick.id);
+    setBotClick(null);
+    setBotTarget(null);
+    setBotNavigationError(null);
+  }
+
   useEffect(() => {
     if (notificationClick && tab === 'notices') {
       if (scrollArea.current) scrollArea.current.scrollTop = 0;
@@ -284,7 +337,7 @@ export function App() {
           refreshRequest.current.pending = false; setRefreshing(false); setRefreshResult('刷新失败，请重试');
         }
         if (active) { setOnline(false); if (err instanceof RequestError && err.status === 401) setAuthorizationLost(true); setError(err instanceof RequestError && err.status === 401
-          ? '连接已失效，请重新扫码。电脑里的会话会保留。' : errorText(err)); }
+          ? '连接已失效，请重新扫码。电脑里的对话会保留。' : errorText(err)); }
       } finally {
         syncing = false;
         if (active) {
@@ -335,7 +388,7 @@ export function App() {
   async function scan() {
     try {
       const { CapacitorBarcodeScanner, CapacitorBarcodeScannerAndroidScanningLibrary } = await import('@capacitor/barcode-scanner');
-      const result = await CapacitorBarcodeScanner.scanBarcode({ hint: 0, scanInstructions: '扫描电脑“设置 → 连接手机”的二维码',
+      const result = await CapacitorBarcodeScanner.scanBarcode({ hint: 0, scanInstructions: '扫描电脑“设置 → 手机连接”的二维码',
         android: { scanningLibrary: CapacitorBarcodeScannerAndroidScanningLibrary.ZXING } });
       await pair(result.ScanResult);
     } catch (err) { setError(errorText(err)); }
@@ -374,7 +427,7 @@ export function App() {
       const created = await api<Session>('sessions', 'POST');
       if (recoveredDraft) {
         try { localStorage.setItem(`${root}draft.${created.session_id}`, JSON.stringify(recoveredDraft)); }
-        catch { throw new Error('新会话已创建，但草稿未能转移。请先复制当前内容。'); }
+        catch { throw new Error('新对话已创建，但草稿未能转移。请先复制当前内容。'); }
       }
       const empty: Page = { session_id: created.session_id, messages: [], has_active_turn: false,
         page: { start_index: 0, next_before: null }, cache_version: 1 };
@@ -414,8 +467,14 @@ export function App() {
     catch (err) { setError(errorText(err)); return; }
     finally { setForgetting(false); }
     for (const key of Object.keys(localStorage)) if (key.startsWith(root)) localStorage.removeItem(key);
+    let cleanupError = '';
+    if (connection.computer_id) {
+      try { await forgetBotDrafts(connection.computer_id); }
+      catch { cleanupError = '连接已移除，手机上的 Bot 草稿暂时无法清除。'; }
+    }
     refreshRequest.current.pending = false; setRefreshing(false); setRefreshResult(''); setCreateError('');
-    setConnection({ connected: false }); setApproved(null); setSelected(null); setPage(null); setAuthorizationLost(false); setError(''); setTab('sessions');
+    setConnection({ connected: false }); setApproved(null); setSelected(null); setPage(null); setAuthorizationLost(false); setError(cleanupError); setTab(defaultTab);
+    setForgetting(false);
   }
 
   const connectionView = !connection.connected || tab === 'connection' || (!approved && sessions.length === 0);
@@ -432,7 +491,7 @@ export function App() {
       && message.role === 'user' && message.content.trim() === submission.message);
   const awaitingReceipt = !!pending && receipt !== 'running';
   const composerValue = awaitingReceipt && pending?.after_index !== undefined && !pending.accepted && draft.trim() === pending.message ? '' : draft;
-  const title = connectionView ? (showNavigation ? '设置' : '连接电脑') : tab === 'notices' ? '任务消息' : inConversation ? page?.title || '新对话' : '会话';
+  const title = connectionView ? (showNavigation ? '设置' : '连接电脑') : tab === 'bots' ? '我的 Bot' : tab === 'notices' ? '任务消息' : inConversation ? page?.title || '新对话' : '会话';
   const connectionLabel = authorizationLost ? '连接已失效' : online ? approved ? '已连接' : '等待验证' : '等待连接';
   const restoringConnection = !peerMode && connection.connected && approved === null && !authorizationLost;
   // Keep the neutral launch screen until identity and authorization are known.
@@ -490,7 +549,7 @@ export function App() {
           {connection.connected ? <>
             {authorizationLost ? <button className="primary" disabled={forgetting} onClick={() => forgetDialog.current?.showModal()}>清除失效连接</button> : <PairingCode onVerified={() => {
               setApproved(true); setOnline(true); setError('');
-              setTab(value => value === 'connection' ? 'sessions' : value);
+              setTab(value => value === 'connection' ? defaultTab : value);
               setConnection(value => ({ ...value }));
             }} />}
             <p className="pairing-device">正在连接 · {deviceName}</p>
@@ -514,7 +573,15 @@ export function App() {
           <p className="connection-footnote"><Icon name="lock" />仅你授权的手机可以访问电脑里的内容</p>
           <AppearanceSettings />
         </>}
-      </section> : tab === 'notices' ? <TaskMessages key={connection.computer_id} notices={notices} notificationClick={notificationClick} readState={collectionsReady.notices ? undefined : error ? 'unavailable' : 'loading'} /> : selected ? <section className="conversation" aria-label="会话内容">
+      </section> : null}
+      {connectionView ? null : tab === 'bots' ? <>
+        {botNavigationError ? <div className="notice error" role="alert">{botNavigationError.message}
+          {botNavigationError.retryable ? <button className="text-button" disabled={!online} onClick={() => {
+            setBotNavigationAttempt(value => value + 1);
+          }}>重试定位</button> : null}<button className="text-button" onClick={finishBotNavigation}>关闭</button></div> : null}
+        {approved ? <Bots key={connection.computer_id} computerId={connection.computer_id ?? ''} target={botTarget} onTargetOpened={finishBotNavigation} />
+          : <ReadState subject="Bot 对话" state={error ? 'unavailable' : 'loading'} />}
+      </> : tab === 'notices' ? <TaskMessages key={connection.computer_id} notices={notices} notificationClick={notificationClick} readState={collectionsReady.notices ? undefined : error ? 'unavailable' : 'loading'} /> : selected ? <section className="conversation" aria-label="会话内容">
         <div className="transcript">
           {page?.page.next_before != null ? <button className="secondary older" disabled={older} onClick={() => void loadOlder()}>{older ? '正在加载…' : '查看更早消息'}</button> : null}
           {page && page.messages.length === 0 && !pending && !showSubmission && !page.has_active_turn ? <div className="empty conversation-welcome"><span className="brand-mark" aria-hidden="true" /><h3>今天想研究什么？</h3><p>分析个股、了解市场，或梳理投资思路。</p>
@@ -564,10 +631,10 @@ export function App() {
       </div>
     </dialog>
     {showNavigation ? <nav className="bottom-nav" aria-label="主导航"><div className="nav-track" data-active={tab}>
-      {([['sessions', '会话'], ['notices', '任务消息'], ['connection', '设置']] as const).map(([value, label]) => <button key={value}
+      {([['sessions', '会话'], ['bots', 'Bot'], ['notices', '任务消息'], ['connection', '设置']] as const).map(([value, label]) => <button key={value}
         className={`nav-item ${tab === value ? 'active' : ''}`}
         aria-current={tab === value ? 'page' : undefined} disabled={busy || older} onClick={() => setTab(value)}>
-        <span className="nav-icon"><Icon name={value === 'sessions' ? 'chat' : value === 'notices' ? 'bell' : 'settings'} /></span><span>{label}</span>
+        <span className="nav-icon"><Icon name={value === 'sessions' ? 'chat' : value === 'bots' ? 'bot' : value === 'notices' ? 'bell' : 'settings'} /></span><span>{label}</span>
       </button>)}
     </div></nav> : null}
     {!showNavigation ? <footer>TRADE COMPASS · 交易罗盘</footer> : null}

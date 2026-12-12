@@ -19,6 +19,7 @@ const NativeCompass = registerPlugin<{
   forget(): Promise<void>;
 }>('Compass');
 export const Compass = Capacitor.isNativePlatform() ? NativeCompass : peerMode ? PeerCompass : BrowserCompass;
+export const browserBotAttachments = Compass === BrowserCompass;
 
 export class RequestError extends Error {
   constructor(public status: number, message: string) { super(message); }

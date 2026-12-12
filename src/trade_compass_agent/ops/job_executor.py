@@ -8,6 +8,7 @@ the run.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import json
 import logging
 import threading
@@ -62,7 +63,7 @@ class JobExecutor:
                 self.run_store.skip_run(run, reason=reason)
                 return run
 
-        if trigger not in {"api", "cli"} and job.trading_day_only and not _is_trading_day():
+        if trigger not in {"api", "cli"} and job.trading_day_only and not (_is_trading_day(as_of) if as_of else _is_trading_day()):
             self.run_store.skip_run(run, reason="非交易日")
             return run
 
@@ -72,9 +73,20 @@ class JobExecutor:
                 return run
             return await self._execute_owned(job, run, trigger, reflection_context, as_of)
 
+    async def execute_admitted(self, job: JobDefinition, run: RunRecord, *, as_of: date | None):
+        return await self._execute_owned(job, run, run.trigger, None, as_of)
+
     async def _execute_owned(self, job, run, trigger, reflection_context, as_of) -> RunRecord:
         deadline = time.monotonic() + job.timeout_seconds if job.timeout_seconds is not None else None
 
+        weekly_delivery = None
+        if trigger == "scheduler" and job.id == "weekly" and job.workflow_id == "weekend_review":
+            from trade_compass_agent.bots.weekly_review import enqueue, market_now
+
+            at = market_now()
+            as_of = as_of or at.date()
+            if as_of == at.date() and "web_log" in job.delivery.channels:
+                weekly_delivery = partial(enqueue, run_id=run.id, cutoff=at)
         # Resolve stale pending reflections, then inject past lessons
         if job.agent_session:
             from trade_compass_agent.memory.memory_store import MemoryStore
@@ -111,7 +123,7 @@ class JobExecutor:
                 await asyncio.to_thread(bounded_reflections)
             except (LLMExecutionCancelled, TimeoutError):
                 stopped.set()
-                self.run_store.timeout_run(run)
+                self.run_store.timeout_run(run, **({"on_finished": weekly_delivery} if weekly_delivery else {}))
                 return run
             except asyncio.CancelledError:
                 stopped.set()
@@ -146,7 +158,20 @@ class JobExecutor:
             self.hooks.fire(HookContext(job=job, run=run, phase="post_job", ctx=ctx))
             return run
 
-        await self._execute_workflow_job(job, run, ctx, trigger, deadline)
+        if job.workflow_id:
+            from trade_compass_agent.bots.workflow import bindings_for_job
+            try:
+                ctx.workflow_assignments = {key: {**value, 'parent_run_id': run.id}
+                                            for key, value in bindings_for_job(self.config.data_dir, job.id).items()}
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {exc}'
+                self.run_store.fail_run(run, error=error, message='任务流程准备失败，尚未执行研究。',
+                                        on_finished=weekly_delivery)
+                self.hooks.fire(HookContext(job=job, run=run, phase='on_failure', ctx=ctx, error=error))
+                self.hooks.fire(HookContext(job=job, run=run, phase='post_job', ctx=ctx))
+                return run
+
+        await self._execute_workflow_job(job, run, ctx, trigger, deadline, **({"weekly_delivery": weekly_delivery} if weekly_delivery else {}))
         self.hooks.fire(HookContext(job=job, run=run, phase="post_job", ctx=ctx))
         return run
 
@@ -157,6 +182,7 @@ class JobExecutor:
         ctx: StepContext,
         trigger: str,
         deadline: float | None,
+        *, weekly_delivery=None,
     ) -> None:
         from trade_compass_agent.runtime.workflows.engine import run_workflow_asset_by_id
         from trade_compass_agent.llm.providers import llm_request_deadline
@@ -172,6 +198,7 @@ class JobExecutor:
                     job.workflow_id, workflow_inputs, config=self.config,
                     data_dir=self.config.data_dir, trigger=f"{trigger}:{job.id}",
                     run_id=run.id, cancel_event=cancel_event,
+                    **({"_bot_assignments": ctx.workflow_assignments} if ctx.workflow_assignments else {}),
                 )
 
         def bounded_workflow():
@@ -218,6 +245,18 @@ class JobExecutor:
             message = workflow_run_message(job.workflow_id, output, analysis)
             ctx.upstream["workflow"] = StepOutput(message=message, data=data)
             artifact = _first_artifact_path(self.config.data_dir, run.id)
+            completion = {}
+            if weekly_delivery and (output.get("degraded") or not job.delivery.silent_on_success):
+                completion["on_finished"] = weekly_delivery
+            if (trigger == "scheduler" and job.id == "premarket" and job.workflow_id == "premarket_briefing"
+                    and "web_log" in job.delivery.channels and (output.get("degraded") or not job.delivery.silent_on_success)):
+                from trade_compass_agent.bots.premarket import enqueue
+
+                payload = output.get("data")
+                calendar = payload.get("corporate_calendar") if isinstance(payload, dict) else None
+                if isinstance(calendar, dict) and calendar.get("state") in {"observed", "not_needed", "sample"}:
+                    completion["on_finished"] = partial(enqueue, run_id=run.id, calendar=calendar,
+                                                        complete=not output.get("degraded"))
             if output.get("degraded"):
                 degradation_error = str(output.get("error") or message or "workflow degraded")
                 self.run_store.degrade_run(
@@ -225,9 +264,10 @@ class JobExecutor:
                     error=degradation_error,
                     message=message,
                     artifact=artifact,
+                    **completion,
                 )
             else:
-                self.run_store.complete_run(run, message=message, artifact=artifact)
+                self.run_store.complete_run(run, message=message, artifact=artifact, **completion)
             if job.agent_session and not output.get("degraded"):
                 self.reflection.store_pending(
                     job.id,
@@ -243,7 +283,7 @@ class JobExecutor:
             except Exception:
                 pass
             self.run_store.fail_step(step_rec, error=f"Workflow {job.workflow_id} timed out")
-            self.run_store.timeout_run(run)
+            self.run_store.timeout_run(run, **({"on_finished": weekly_delivery} if weekly_delivery else {}))
             self.hooks.fire(HookContext(job=job, run=run, phase="on_failure", ctx=ctx, error="timeout"))
         except asyncio.CancelledError:
             cancel_event.set()
@@ -257,7 +297,7 @@ class JobExecutor:
             raise
         except Exception as exc:
             self.run_store.fail_step(step_rec, error=str(exc))
-            self.run_store.fail_run(run, error=str(exc), message=f"Workflow 执行失败: {exc}")
+            self.run_store.fail_run(run, error=str(exc), message=f"Workflow 执行失败: {exc}", on_finished=weekly_delivery)
             self.hooks.fire(HookContext(job=job, run=run, phase="on_failure", ctx=ctx, error=str(exc)))
 
 def _workflow_job_inputs(job: JobDefinition, run: RunRecord, ctx: StepContext) -> dict[str, Any]:
@@ -290,6 +330,6 @@ def _first_artifact_path(data_dir, run_id: str) -> str | None:
     return None
 
 
-def _is_trading_day() -> bool:
+def _is_trading_day(day: date | None = None) -> bool:
     from trade_compass_agent.ops.trading_calendar import is_trading_day
-    return is_trading_day()
+    return is_trading_day(day)

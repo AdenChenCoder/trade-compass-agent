@@ -152,13 +152,16 @@ class SkillStore:
         return skill.path if skill else None
 
     @staticmethod
-    def _version(path):
+    def _version(path, *, body=None):
         # The basis covers reference resources too, not just the main body.
         digest = hashlib.sha256()
-        for file in sorted(path.parent.rglob("*")):
-            if file.is_file() and not any(p.startswith(".") for p in file.relative_to(path.parent).parts):
+        files = set(path.parent.rglob("*"))
+        if body is not None:
+            files.add(path)
+        for file in sorted(files):
+            if (file == path and body is not None or file.is_file()) and not any(p.startswith(".") for p in file.relative_to(path.parent).parts):
                 digest.update(str(file.relative_to(path.parent)).encode())
-                digest.update(file.read_bytes())
+                digest.update(body.encode() if file == path and body is not None else file.read_bytes())
         return digest.hexdigest()[:20]
 
     @_locked
@@ -268,7 +271,8 @@ class SkillStore:
                 relative = file.relative_to(source_path.parent)
                 writes[str(Path(".versions") / name / version / relative)] = file.read_bytes()
 
-    def _publish(self, name, content, quality, *, old_path=None, actor="agent", reason="", evidence=(), resources=None, removed_resources=()):
+    def _publish(self, name, content, quality, *, old_path=None, actor="agent", reason="", evidence=(), resources=None,
+                 removed_resources=(), approval=None):
         writes = {}
         self._save_version(name, old_path, writes)
         source = self._catalog().get(name)
@@ -294,10 +298,102 @@ class SkillStore:
         if old_path and source and source.source != "memory_vault":
             usage.setdefault("builtin_base_version", self._version(old_path))
         usage.setdefault("revisions", []).append({"actor": actor, "reason": reason, "evidence": list(evidence),
-            "previous_version": self._version(old_path) if old_path else None, "at": now})
+            "previous_version": self._version(old_path) if old_path else None, "at": now,
+            **({"approval": approval} if approval is not None else {})})
         writes[".usage.json"] = json.dumps(self._usage, ensure_ascii=False, indent=2)
         self._commit_files(writes, remove=[f"{name}/{p}" for p in removed_resources])
         return {**self._quality_result(quality), "changed": True, "version": self.version(name), "path": str(self._dir / name / "SKILL.md")}
+
+    def _approval_target(self, name, *, replacing):
+        if not _NAME_PATTERN.fullmatch(name) or len(name) > _MAX_NAME_LENGTH:
+            raise ValueError("Skill 名称无效")
+        path = self._dir / name / "SKILL.md"
+        current = self._path(name)
+        if path.parent.is_symlink() or any(item.is_symlink() for item in path.parent.rglob("*")):
+            raise ValueError("Skill 位置无法安全核对")
+        if current is not None and current != path:
+            raise ValueError("该名称已用于内置 Skill，请使用其他名称")
+        if replacing and current is None:
+            raise ValueError("没有找到要更新的私有 Skill")
+        if not replacing and (current is not None or path.parent.exists() or self._get_usage(name).state == "archived"):
+            raise ValueError(f"已有同名私有 Skill「{name}」，请指明要更新它或使用新名称")
+        return path
+
+    @_locked
+    def preview_approval(self, name, content, *, replacing):
+        """Prepare the exact bytes and version shown on a human approval card."""
+        path = self._approval_target(name, replacing=replacing)
+        before = path.read_text(encoding="utf-8") if replacing else ""
+        if replacing:
+            old_meta, _, error = parse_skill_frontmatter(before)
+            new_meta, _, _ = parse_skill_frontmatter(content)
+            if error:
+                raise ValueError("当前 Skill 的内容无法核对")
+            content = update_skill_frontmatter(content, {**old_meta, "description": new_meta["description"]})
+        else:
+            content = normalize_skill_content(content, name=name, origin="user")
+        quality = self._validate(name, content)
+        if quality.static_status == "fail":
+            raise ValueError("草稿未通过 Skill 内容校验，请核对步骤、适用条件和引用")
+        after = update_skill_frontmatter(content, {"quality": quality.quality, "evidence_count": quality.evidence_count})
+        if after == before:
+            raise ValueError("草稿与当前版本一致")
+        return {"name": name, "base_version": self._version(path) if replacing else None,
+                "next_version": self._version(path, body=after), "before": before, "after": after}
+
+    @_locked
+    def publish_approval(self, proposal, *, approval_id, evidence, enabled):
+        """Recover the previous commit by its approval ID, or publish once."""
+        name = proposal["name"]
+        receipt = {"id": approval_id, "version": proposal["next_version"]}
+        revisions = self._usage.get(name, {}).get("revisions", [])
+        if any(revision.get("approval") == receipt for revision in revisions):
+            return receipt["version"]
+        if not enabled:
+            raise ValueError("这位 Bot 当前无法保存私有 Skill")
+        version = proposal["base_version"]
+        path = self._approval_target(name, replacing=version is not None)
+        if version is not None and (self._version(path) != version or path.read_text(encoding="utf-8") != proposal["before"]):
+            raise ValueError("Skill 已有新版本，请重新审阅")
+        body = proposal["after"]
+        quality = self._validate(name, body)
+        canonical = update_skill_frontmatter(body, {"quality": quality.quality, "evidence_count": quality.evidence_count})
+        if (quality.static_status == "fail" or canonical != body
+                or self._version(path, body=body) != receipt["version"]):
+            raise ValueError("当前草稿或版本已变化，请重新审阅")
+        if version is None:
+            self._usage[name] = {"created_by": "user", "curator_managed": False,
+                                 "created_at": datetime.now(timezone.utc).isoformat(), "pinned": False}
+        self._publish(name, body, quality, old_path=path if version is not None else None, actor="user",
+                      reason="bot_skill_approval", evidence=evidence, approval=receipt)
+        return receipt["version"]
+
+    def _approved_version(self, name, skill):
+        if skill is None or skill.source != "memory_vault" or skill.path != self._dir / name / "SKILL.md":
+            return None
+        if skill.path.parent.is_symlink() or any(file.is_symlink() for file in skill.path.parent.rglob("*")):
+            return None
+        approvals = [row["approval"]["version"] for row in self._usage.get(name, {}).get("revisions", [])
+                     if "approval" in row]
+        if approvals and self._version(skill.path) == approvals[-1]:
+            return approvals[-1]
+        return None
+
+    @_locked
+    def approved_catalog(self):
+        catalog = self._catalog()
+        return [{"name": name, "description": skill.description, "version": version}
+                for name, skill in catalog.items() if (version := self._approved_version(name, skill))]
+
+    @_locked
+    def read_approved(self, name):
+        skill = self._catalog().get(name)
+        version = self._approved_version(name, skill)
+        if version is None:
+            return None
+        content = skill.path.read_text(encoding="utf-8")
+        self.record_use(name)
+        return {"name": name, "version": version, "content": content}
 
     @_locked
     def create(self, name, content, *, created_by="agent", reason="create", evidence=()):

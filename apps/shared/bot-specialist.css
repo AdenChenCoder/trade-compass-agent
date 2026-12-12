@@ -1,0 +1,300 @@
+.bot-specialist-field {
+  position: relative;
+  min-width: 0;
+}
+
+.bot-specialist-field textarea {
+  display: block;
+}
+
+.bot-specialist-popover {
+  position: absolute;
+  z-index: 12;
+  inset-inline-start: 0;
+  bottom: calc(100% + 10px);
+  width: min(100%, 17.5rem);
+}
+
+.bot-specialist-menu {
+  display: flex;
+  flex-direction: column;
+  max-height: min(15rem, var(--bot-specialist-room, 40dvh));
+  padding: 4px;
+  border: 1px solid oklch(var(--border));
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: 0 10px 28px oklch(var(--foreground) / .10), 0 2px 8px oklch(var(--foreground) / .06);
+  background: oklch(var(--popover, var(--card)));
+  color: oklch(var(--foreground));
+}
+
+.bot-specialist-options {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.bot-specialist-options [role="option"] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 38px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-size: .82rem;
+  text-align: start;
+  cursor: pointer;
+}
+
+.bot-specialist-options [aria-selected="true"],
+.bot-specialist-options [role="option"]:hover {
+  background: oklch(var(--accent));
+  color: oklch(var(--accent-foreground));
+}
+
+.bot-specialist-avatar {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  color: oklch(var(--primary));
+  background: oklch(var(--primary) / .12);
+  font-size: .72rem;
+  font-weight: 660;
+}
+
+.bot-specialist-option-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.bot-specialist-option-copy > * {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.bot-specialist-option-copy strong {
+  font-weight: 620;
+}
+
+.bot-specialist-option-copy small,
+.bot-specialist-current {
+  color: oklch(var(--muted-foreground));
+  font-size: .7rem;
+}
+
+.bot-specialist-current {
+  flex-shrink: 0;
+  margin-inline-start: auto;
+}
+
+.bot-specialist-type {
+  flex-shrink: 0;
+  margin-inline-start: auto;
+  padding: 2px 5px;
+  border: 1px solid oklch(var(--border));
+  border-radius: 4px;
+  color: oklch(var(--muted-foreground));
+  font-size: .68rem;
+  line-height: 1.2;
+}
+
+.bot-specialist-current + .bot-specialist-type {
+  margin-inline-start: 0;
+}
+
+.bot-specialist-description {
+  position: absolute;
+  inset-inline-start: calc(100% + 8px);
+  top: var(--bot-specialist-details-offset, 0px);
+  box-sizing: border-box;
+  width: 16rem;
+  max-height: min(15rem, var(--bot-specialist-room, 40dvh));
+  padding: 11px 12px;
+  border: 1px solid oklch(var(--border));
+  border-radius: 10px;
+  background: oklch(var(--popover, var(--card)));
+  box-shadow: 0 8px 22px oklch(var(--foreground) / .10);
+  color: oklch(var(--foreground));
+}
+
+.bot-specialist-description > strong {
+  display: block;
+  font-size: .83rem;
+  overflow-wrap: anywhere;
+}
+
+.bot-specialist-description p {
+  max-height: max(2.5rem, calc(min(15rem, var(--bot-specialist-room, 40dvh)) - 44px));
+  margin: 6px 0 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: oklch(var(--muted-foreground));
+  font-size: .78rem;
+  line-height: 1.6;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.bot-specialist-description::before {
+  content: "";
+  position: absolute;
+  inset: 0 100% 0 auto;
+  width: 8px;
+}
+
+.bot-specialist-popover[data-details-side="above"] .bot-specialist-description {
+  inset-inline-start: 0;
+  top: auto;
+  bottom: calc(100% + 6px);
+  width: 100%;
+  max-height: min(10rem, var(--bot-specialist-details-room, 23dvh));
+}
+
+.bot-specialist-popover[data-details-side="above"] .bot-specialist-description p {
+  max-height: max(2.5rem, calc(min(10rem, var(--bot-specialist-details-room, 23dvh)) - 44px));
+}
+
+.bot-specialist-popover[data-details-side="above"] .bot-specialist-description::before {
+  inset: 100% 0 auto;
+  width: auto;
+  height: 6px;
+}
+
+.bot-specialist-menu > p {
+  margin: 0;
+  padding: 6px 9px 9px;
+  color: oklch(var(--muted-foreground));
+  font-size: .82rem;
+}
+
+.bot-specialist-tools {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.bot-specialist-trigger {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: oklch(var(--muted-foreground));
+  font-family: inherit;
+  font-size: 1.04rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.bot-specialist-trigger:hover,
+.bot-specialist-trigger[aria-expanded="true"] {
+  background: oklch(var(--muted));
+  color: oklch(var(--foreground));
+}
+
+.bot-specialist-trigger:focus-visible,
+.bot-specialist-label button:focus-visible {
+  outline: 2px solid oklch(var(--ring));
+  outline-offset: 2px;
+}
+
+.bot-specialist-label {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  margin-bottom: .3rem;
+  padding: 2px 7px;
+  gap: 3px;
+  border-radius: 6px;
+  color: oklch(var(--primary));
+  background: oklch(var(--primary) / .10);
+  font-size: .77rem;
+  font-weight: 610;
+  line-height: 1.35;
+}
+
+.bot-specialist-label-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.bot-specialist-label button {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  font-size: 1rem;
+  cursor: pointer;
+}
+
+.bot-specialist-label button:hover {
+  background: oklch(var(--primary) / .14);
+}
+
+@media (pointer: coarse) {
+  .bot-specialist-popover {
+    width: min(100%, 20rem);
+  }
+
+  .bot-specialist-trigger,
+  .bot-specialist-options [role="option"] {
+    min-height: 44px;
+  }
+
+  .bot-specialist-trigger {
+    min-width: 44px;
+  }
+
+  .bot-specialist-label button {
+    width: 36px;
+    height: 32px;
+  }
+}
+
+.bot-mention-editor {
+  position: relative;
+}
+
+.bot-mention-editor textarea {
+  position: relative;
+}
+
+.bot-mention-highlights {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+  color: transparent;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+.bot-mention-highlights mark {
+  color: transparent;
+  background: oklch(var(--primary) / .17);
+  border-radius: 3px;
+  box-shadow: inset 0 -1px oklch(var(--primary) / .55);
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}

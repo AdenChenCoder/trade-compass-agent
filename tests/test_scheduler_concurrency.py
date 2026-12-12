@@ -32,7 +32,7 @@ def test_slow_autonomous_run_preserves_other_due_jobs_watch_checks_and_restart(t
     watch = Mock()
     monkeypatch.setattr(scheduler.watch_plan_monitor, 'tick', watch)
     monkeypatch.setattr(scheduler, '_reap_stale_runs', lambda: None)
-    async def slow(job, trigger):
+    async def slow(job, trigger, as_of=None):
         assert job.id == 'autonomous_trading'
         started.set()
         assert release.wait(5)

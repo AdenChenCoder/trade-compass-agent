@@ -342,11 +342,14 @@ class AgentLoop:
     initial_portfolio: dict | None = None
     verify_report_grounding: bool = False
     capture_task_report_completion: bool = False
+    report_task: str | None = None
+    initial_tool_messages: list[ChatMessage] = field(default_factory=list)
     initial_evidence: list[tuple[str, str]] = field(default_factory=list)
     initial_findings: list[dict] = field(default_factory=list)
     report_run_id: str = ""
     report_appendix: str = ""
     review_period: ReviewPeriod | None = None
+    bot_context: object | None = None
     _tools: ToolRegistry = field(init=False)
     _event_seq: int = field(init=False, default=0)
     _nudge: ReviewNudgeTracker = field(init=False)
@@ -358,16 +361,18 @@ class AgentLoop:
 
     def __post_init__(self) -> None:
         mcp = get_mcp_registry()
-        self._skill_store = SkillStore(self.config.memory_dir / "skills")
+        memory_root = self.bot_context.private_memory_root if self.bot_context else self.config.memory_dir
+        private_data = self.bot_context.private_data_root if self.bot_context else self.config.data_dir
+        self._skill_store = SkillStore(memory_root / "skills")
         from trade_compass_agent.memory.write_gate import SemanticWriteGate
         self._write_gate = SemanticWriteGate(skill_store=self._skill_store)
         self._memory_store = MemoryStore(
-            self.config.memory_dir,
+            memory_root,
             write_gate=self._write_gate,
             min_inject_confidence=self.config.memory.governance.min_inject_confidence,
         )
-        self._obs_store = ObservationStore(self.config.data_dir / "observations.db")
-        self._session_summaries = SessionSummaryStore(self.config.data_dir / "sessions.db")
+        self._obs_store = ObservationStore(private_data / "observations.db")
+        self._session_summaries = SessionSummaryStore(private_data / "sessions.db")
 
         def _consolidation_llm(system_prompt: str, user_content: str) -> str:
             from trade_compass_agent.llm.providers import llm_maintenance_mode
@@ -396,6 +401,7 @@ class AgentLoop:
             observation_store=self._obs_store,
             memory_actor=self.memory_actor,
             skill_actor=self.skill_actor,
+            bot_context=self.bot_context,
         )
         self._event_seq = 0
         self._event_lock = threading.Lock()
@@ -426,7 +432,7 @@ class AgentLoop:
 
     def _maybe_background_review(self, messages: list, *, source_session_id="", source_turn_id="") -> None:
         """Check nudge thresholds and spawn background review if needed."""
-        if self.memory_actor == "background_review":
+        if self.bot_context or self.memory_actor == "background_review":
             return
         if not self.config.allow_external_llm_memory:
             return
@@ -540,6 +546,11 @@ class AgentLoop:
         from trade_compass_agent.llm.native_session import native_session_guard
         from trade_compass_agent.llm.providers import _request_cancelled, llm_request_deadline
 
+        if session_id:
+            from trade_compass_agent.bots.ownership import bot_sessions
+            bot_id = bot_sessions(self.config.data_dir).get(session_id)
+            if bot_id and (self.bot_context is None or self.bot_context.claim["bot"]["id"] != bot_id or self.bot_context.claim["session_id"] != session_id):
+                raise AgentTurnError("请从对应 Bot 的对话入口继续，保留它的工作范围和历史。", status_code=409)
         resolved_session = self.session_store.get_or_create(session_id)
         health = TurnHealth(self.config.data_dir, turn_id=turn_id or uuid4().hex,
                             session_id=resolved_session.session_id, provider=self.config.llm.provider,
@@ -585,7 +596,10 @@ class AgentLoop:
         client = create_chat_client(self.config)
         self._nudge.reset_turn_flags()
         skills_cfg = load_agent_skills_config()
-        skills = discover_skills(memory_dir=self.config.memory_dir, skills_config=skills_cfg)
+        if self.bot_context:
+            from trade_compass_agent.runtime.skills import AgentSkillsConfig
+            skills_cfg = AgentSkillsConfig(enabled_skills=frozenset({"bot-notes-research"}) if self.bot_context.claim["purpose"] == "work" else frozenset())
+        skills = discover_skills(memory_dir=self.bot_context.private_memory_root if self.bot_context else self.config.memory_dir, skills_config=skills_cfg)
         from trade_compass_agent.portfolio.trading_policy import AutonomousTradingStore
         from trade_compass_agent.runtime.bootstrap import build_trading_policy
 
@@ -596,11 +610,16 @@ class AgentLoop:
                                                              interactive=self.memory_actor == "agent"))
         session = self.session_store.get_or_create(session_id)
         _recover_pending_order_receipts(self.config, self.session_store, session)
-        frozen_system, tool_schemas = self.session_store.frozen_prompt_prefix(
-            session.session_id,
-            system=build_stable_system_prompt(),
-            tools=self._tools.schemas,
-        )
+        if self.bot_context:
+            frozen_system = self.bot_context.coordination_system(self.config)
+            tool_schemas = self._tools.schemas
+            trading_policy = "本 Bot 仅有研究权限，不具备交易授权。"
+        else:
+            frozen_system, tool_schemas = self.session_store.frozen_prompt_prefix(
+                session.session_id,
+                system=build_stable_system_prompt(),
+                tools=self._tools.schemas,
+            )
         context = ContextBuilder(
             memory_dir=self.config.memory_dir,
             skills=skills,
@@ -611,6 +630,7 @@ class AgentLoop:
             compression_config=self.config.context_compression,
             trading_policy=trading_policy,
             frozen_system=frozen_system,
+            scoped_memory_dir=self.bot_context.private_memory_root if self.bot_context else None,
         )
         context_start = len(session.messages)
         report_run_id = self.report_run_id or uuid4().hex
@@ -670,6 +690,8 @@ class AgentLoop:
         messages = context.build_messages(
             history, model_request, session_state=context.current_session_state(),
         )
+
+        messages.extend(self.initial_tool_messages)
 
         # Phase 0: token budget check — Phase 1 trim (in ContextBuilder) + Phase 2 summarize
         window = getattr(client, "context_window", None)
@@ -973,6 +995,8 @@ class AgentLoop:
         def native_tool_result(tc, result):
             activity_id, started = native_tool_started.pop(tc.id)
             emit_tool_end(tc, started, result, activity_id)
+            if self.bot_context and self.bot_context.claim.get("close_review") and tc.name not in {"bot_decide", "bot_close_observations"}:
+                self.bot_context.close_receipts.append((tc.name, result))
             tool_calls_log.append((tc.name, result))
             messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
             self.session_store.append(session, SessionMessageRecord(
@@ -1041,6 +1065,15 @@ class AgentLoop:
                         self.session_store.set_title(session, suggest_session_title(message, self.config))
                     else:
                         self.session_store.maybe_set_title_from_first_message(session, message)
+            if self.bot_context:
+                from trade_compass_agent.llm.providers import ToolCall
+
+                for name in self.bot_context.named_skills():
+                    native_tool(ToolCall(
+                        id=f"private-skill-{uuid4().hex}", name="bot_read_skill",
+                        arguments=json.dumps({"name": name}),
+                    ))
+                    _check_cancelled()
             if native:
                 stream_partial_answer = not buffer_report and not show_turn_activity
                 if health is not None:
@@ -1051,9 +1084,16 @@ class AgentLoop:
                     on_delta=native_delta, is_cancelled=is_cancelled,
                     on_tool_interrupted=native_tool_result,
                     conversation=native_conversation,
+                    **({"max_calls": self.bot_context.claim["bot"]["spec"]["budget"]["tool_calls"],
+                        "timeout": self.config.llm.timeout} if self.bot_context else {}),
                 )
                 final_text = completion.content or ""
                 incomplete_reason = completion.incomplete_reason or incomplete_reason
+                if self.bot_context and self.bot_context.claim["purpose"] == "work" and (
+                    (self.bot_context.action and not incomplete_reason) or getattr(self.bot_context, "pending_experiment", None)
+                ):
+                    from trade_compass_agent.bots.context import BotCheckpoint
+                    raise BotCheckpoint(tool_calls_log, self.bot_context.action)
             for _round in range(0 if native else max_rounds):
                 _check_cancelled()
                 api_rounds_used += 1
@@ -1171,6 +1211,8 @@ class AgentLoop:
                     )
                     for tc in effective_tool_calls:
                         result = results_by_id[tc.id]
+                        if self.bot_context and self.bot_context.claim.get("close_review") and tc.name not in {"bot_decide", "bot_close_observations"}:
+                            self.bot_context.close_receipts.append((tc.name, result))
                         tool_calls_log.append((tc.name, result))
                         tool_msg = ChatMessage(
                             role="tool",
@@ -1191,6 +1233,14 @@ class AgentLoop:
                         )
                         record_tool_effects(tc.name, tc.arguments, result)
                         emit_legacy_section(tc.name, result)
+                    if self.bot_context and self.bot_context.conversation_input:
+                        self.bot_context.save_conversation_evidence(tool_calls_log)
+                    if self.bot_context and self.bot_context.claim["purpose"] == "work":
+                        from trade_compass_agent.bots.context import BotCheckpoint
+                        raise BotCheckpoint(tool_calls_log, self.bot_context.action)
+                    if self.bot_context and self.bot_context.action and self.bot_context.action.text:
+                        final_text = self.bot_context.action.text
+                        break
                     continue
 
                 if (is_last_round or answer_only) and effective_tool_calls:
@@ -1355,15 +1405,28 @@ class AgentLoop:
                                   f"{period_finding.message} 本次保留已核对的账本结果。")
             if health is not None:
                 health.enter("publication")
-            publication = publish_task_report(
-                task=message if report_task is None else report_task,
-                draft=final_text, tool_results=[*self.initial_evidence, *tool_calls_log],
-                run_scope=f"{session.session_id}:{turn_id or uuid4().hex}",
-                run_id=report_run_id, current_tool_results=tool_calls_log,
-                check_active=publication_active, reference_date=self.report_date,
-                reference_timezone=self.config.scheduler.timezone,
-                capture_completion=self.capture_task_report_completion,
-            )
+            bot_work = self.bot_context is not None and self.bot_context.claim["purpose"] == "work"
+            if bot_work:
+                from trade_compass_agent.runtime.bot_report_publication import portfolio_account_labels, publish_report
+
+                evidence = [*self.initial_evidence, *tool_calls_log]
+                publication = publish_report(
+                    task=self.report_task or message, draft=final_text, tool_results=evidence,
+                    run_scope=f"{session.session_id}:{turn_id or uuid4().hex}",
+                    run_id=report_run_id, current_tool_results=tool_calls_log,
+                    call=read_only_report_call, check_active=publication_active,
+                    portfolio_account_names=portfolio_account_labels(self.config.data_dir, evidence),
+                )
+            else:
+                publication = publish_task_report(
+                    task=message if report_task is None else report_task,
+                    draft=final_text, tool_results=[*self.initial_evidence, *tool_calls_log],
+                    run_scope=f"{session.session_id}:{turn_id or uuid4().hex}",
+                    run_id=report_run_id, current_tool_results=tool_calls_log,
+                    check_active=publication_active, reference_date=self.report_date,
+                    reference_timezone=self.config.scheduler.timezone,
+                    capture_completion=self.capture_task_report_completion,
+                )
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
             final_text = publication.text + self.report_appendix + _build_provenance_footer(
@@ -1425,8 +1488,12 @@ class AgentLoop:
                 quality.warnings.append(incomplete_reason)
                 final_text += "\n\n" + incomplete_reason
             # Preserve exactly the text delivered, including real availability notices.
-            from trade_compass_agent.runtime.report_publication import persist_publication
-            publication.artifact["reader_body"] += final_text[len(publication.text):]
+            if bot_work:
+                from trade_compass_agent.runtime.bot_report_publication import persist_publication
+            else:
+                from trade_compass_agent.runtime.report_publication import persist_publication
+            if not bot_work:
+                publication.artifact["reader_body"] += final_text[len(publication.text):]
             publication.text = final_text
             publication.artifact["published_text"] = final_text
             verification.update(persist_publication(
@@ -1555,6 +1622,11 @@ class AgentLoop:
             )
             return response
         except Exception as exc:
+            if self.bot_context:
+                from trade_compass_agent.bots.context import BotCheckpoint
+                from trade_compass_agent.runtime.exceptions import ModelRateLimited
+                if isinstance(exc, (BotCheckpoint, ModelRateLimited)):
+                    raise
             error_summary = str(exc) if isinstance(exc, AttachmentInputError) else f"分析过程中出现错误：{type(exc).__name__}"
             self.session_store.append(
                 session,

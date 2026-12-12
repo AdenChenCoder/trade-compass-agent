@@ -1,0 +1,455 @@
+{
+  "description": "Captured real model assertions/audit; opaque Bot/source/experiment IDs normalized. Synthetic sample data only.",
+  "run_scope": "precision-run",
+  "tool_results": [
+    [
+      "bot_tool_info",
+      "{\"type\": \"function\", \"function\": {\"name\": \"get_bars\", \"description\": \"Fetch OHLCV bars for exactly one symbol. For multiple symbols use batch_get_bars; never put a comma-separated list in symbol. count is the fetched total; bars contains at most the latest 30, with returned_count and bars_truncated declaring that window. volume uses _meta.volume_unit; unknown must not be relabeled as shares or lots. is_sample data cannot establish real market facts.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"symbol\": {\"type\": \"string\", \"description\": \"Exactly one instrument code, e.g. 600519. No lists.\"}, \"timeframe\": {\"type\": \"string\", \"enum\": [\"15m\", \"1d\", \"1m\", \"30m\", \"5m\", \"60m\"]}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"symbol\"]}}}"
+    ],
+    [
+      "bot_run_experiment",
+      "{\"baseline\":{\"count\":38,\"mean_return\":0.005905390550315716,\"median_return\":0.009748640284156451,\"p10\":-0.0036517507296934593,\"p90\":0.00987229636070044,\"positive_fraction\":0.7105263157894737},\"claim_id\":\"precision-claim\",\"coverage\":{\"bar_count\":46,\"first_bar\":\"2026-09-17\",\"last_bar\":\"2026-11-01\"},\"dataset_sha256\":\"f8b4e07463e83b13588a512849ec21af48fd6abe477a03d94f5d0afad93f9ead\",\"engine_version\":\"note-event-next-open-v1\",\"event_dates\":[],\"events\":{\"count\":0,\"mean_return\":null,\"median_return\":null,\"positive_fraction\":null},\"experiment_id\":\"precision-experiment\",\"intent_id\":\"precision-intent\",\"is_sample\":true,\"limitations\":[\"单标的探索性事件统计，样本窗口可能重叠，不能推断因果或横截面有效性。\",\"使用下一交易日开盘至持有窗口结束收盘的理论毛收益，未扣费用，也未模拟可成交性、停牌及涨跌停。\",\"未做参数选择校正、样本外检验和历史股票池还原。\",\"复权数据不证明历史时点可见，需独立核实。\"],\"metadata\":{\"adjusted\":true,\"adjustment\":\"adjusted\",\"data_as_of\":\"2026-11-01T15:00:00+08:00\",\"freshness\":\"sample\",\"is_cached\":false,\"is_sample\":true,\"origin_fetched_at\":null,\"retrieved_at\":\"2026-11-14T22:02:43+00:00\",\"source\":\"sample\",\"sources\":[],\"timeframe\":\"1d\",\"timestamp\":\"2026-11-14T22:02:43+00:00\",\"timezone\":\"Asia/Shanghai\",\"volume_unit\":\"unknown\"},\"method\":\"event_statistics\",\"parameters\":{\"claim_id\":\"precision-claim\",\"condition\":\"close_above_prior_high\",\"end_date\":\"2026-11-01\",\"horizon\":2,\"limit\":60,\"method\":\"event_statistics\",\"ratio\":1.0,\"source_id\":\"precision-note\",\"start_date\":\"2020-01-01\",\"symbol\":\"600000\",\"window\":5},\"source_id\":\"precision-note\",\"status\":\"no_events\"}"
+    ],
+    [
+      "bot_read_source",
+      "{\"bot_id\":\"precision-bot\",\"collection\":\"notes\",\"content\":\"价格突破后通常上涨。仅研究600000。定义为收盘价超过前5个交易日（排除当日）最高价的1.0倍。仅做价格突破，不添加成交量条件。历史区间2020-01-01至2026-11-01，最多60根日线。信号在收盘形成，以下一交易日开盘至其后第2个交易日收盘计算毛收益，暂不扣费用。使用相同区间、相同持有期的所有合格日期作为基准。若数据是示例行情，只验证流程并说明不能支持投资观点。请用受控事件统计实际验证并保存研究成果。\",\"created_at\":\"2026-11-14T18:46:28.254197+00:00\",\"extraction\":null,\"id\":\"precision-note\",\"logical_id\":\"想法.md\",\"media_type\":\"text/plain\",\"name\":\"想法.md\",\"path\":\"bots/precision-bot/sources/precision-note.txt\",\"sha256\":\"86c1e6268e7a4402b5cacadbd5b299fba74fd88e263adc743f846f240524785b\"}"
+    ]
+  ],
+  "document": {
+    "schema_version": 1,
+    "items": [
+      {
+        "id": "fact-method",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "fc0c0985c62ecf3e9daa1e6e"
+      },
+      {
+        "id": "fact-sample",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "38a9be9380705e0bca210e4a"
+      },
+      {
+        "id": "fact-bars",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "11a0333345b4164b15422084"
+      },
+      {
+        "id": "fact-events",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "33671e50caf65bd10498c018"
+      },
+      {
+        "id": "fact-baseline-count",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "e473407f67bf8145094641a9"
+      },
+      {
+        "id": "fact-baseline-mean",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "3c233014ac5f854fa7654413"
+      },
+      {
+        "id": "fact-baseline-median",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "048177cef63211fb78944c4f"
+      },
+      {
+        "id": "fact-baseline-p10",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "e40cf64a2e2afe019c3b09dd"
+      },
+      {
+        "id": "fact-baseline-p90",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "049ee4827d9618993f0cbf5a"
+      },
+      {
+        "id": "fact-baseline-positive",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "0873c445b44a2e5bdc5ea1b5"
+      },
+      {
+        "id": "fact-limit-0",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "820cd7a6459f3a46c40ac2a7"
+      },
+      {
+        "id": "fact-limit-1",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "3984a08dc5f3024628ae2ed6"
+      },
+      {
+        "id": "fact-limit-2",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "5c7857d3615850e9346d0fd6"
+      },
+      {
+        "id": "fact-limit-3",
+        "section": "assessment",
+        "type": "fact",
+        "ref": "7fdc75e2629faf808209d9f3"
+      },
+      {
+        "id": "fact-user-note",
+        "section": "overview",
+        "type": "fact",
+        "ref": "14218b50f222e4da8691cd0f"
+      },
+      {
+        "id": "inference-01",
+        "section": "assessment",
+        "type": "inference",
+        "text": "已按笔记给定的全部定义实际执行受控事件统计：标的600000，触发条件为收盘价超过前5个交易日（排除当日）最高价的1.0倍，仅价格突破、不添加成交量条件，持有期为下一交易日开盘至其后第2个交易日收盘的毛收益，暂不扣费用，基准为相同区间、相同持有期的所有合格日期。实际验证覆盖2026-09-17至2026-11-01共46根日线，突破事件数为0，因此无法计算事件收益，也无法与基准进行对比。数据元数据明确标记为示例行情（is_sample=true），且实际覆盖区间远小于笔记请求的2020-01-01至2026-11-01。按笔记自身约定，示例行情下只验证流程并说明不能支持投资观点。基准统计（38个合格日，平均毛收益约0.59%、中位约0.97%、上涨比例约71.1%）仅反映该示例区间内的无条件背景毛收益，不能替代事件对比，更不能上升为对'突破后通常上涨'的支持。综上，流程已验证可执行并完整保存，但观点本身既未获支持也未获反驳，结论为证据不足。",
+        "refs": [
+          "fc0c0985c62ecf3e9daa1e6e",
+          "38a9be9380705e0bca210e4a",
+          "11a0333345b4164b15422084",
+          "33671e50caf65bd10498c018",
+          "e473407f67bf8145094641a9",
+          "3c233014ac5f854fa7654413",
+          "048177cef63211fb78944c4f",
+          "0873c445b44a2e5bdc5ea1b5",
+          "820cd7a6459f3a46c40ac2a7",
+          "3984a08dc5f3024628ae2ed6",
+          "5c7857d3615850e9346d0fd6",
+          "7fdc75e2629faf808209d9f3",
+          "14218b50f222e4da8691cd0f"
+        ]
+      },
+      {
+        "id": "gap-01",
+        "section": "gaps",
+        "type": "gap",
+        "text": "实际覆盖区间仅2026-09-17至2026-11-01（46根日线），未覆盖笔记请求的2020-01-01起的完整区间；且突破事件数为0，无法进行事件收益与基准的对比。"
+      }
+    ]
+  },
+  "audit_items": [
+    {
+      "id": "inference-01",
+      "text": "已按笔记给定的全部定义实际执行受控事件统计：标的600000，触发条件为收盘价超过前5个交易日（排除当日）最高价的1.0倍，仅价格突破、不添加成交量条件，持有期为下一交易日开盘至其后第2个交易日收盘的毛收益，暂不扣费用，基准为相同区间、相同持有期的所有合格日期。实际验证覆盖2026-09-17至2026-11-01共46根日线，突破事件数为0，因此无法计算事件收益，也无法与基准进行对比。数据元数据明确标记为示例行情（is_sample=true），且实际覆盖区间远小于笔记请求的2020-01-01至2026-11-01。按笔记自身约定，示例行情下只验证流程并说明不能支持投资观点。基准统计（38个合格日，平均毛收益约0.59%、中位约0.97%、上涨比例约71.1%）仅反映该示例区间内的无条件背景毛收益，不能替代事件对比，更不能上升为对'突破后通常上涨'的支持。综上，流程已验证可执行并完整保存，但观点本身既未获支持也未获反驳，结论为证据不足。"
+    },
+    {
+      "id": "gap-01",
+      "text": "实际覆盖区间仅2026-09-17至2026-11-01（46根日线），未覆盖笔记请求的2020-01-01起的完整区间；且突破事件数为0，无法进行事件收益与基准的对比。"
+    }
+  ],
+  "extraction": {
+    "rows": [
+      {
+        "id": "inference-01",
+        "numbers": [
+          {
+            "statement": "标的600000",
+            "value": "600000",
+            "unit": "",
+            "role": "time_identity",
+            "relation": "eq"
+          },
+          {
+            "statement": "触发条件为收盘价超过前5个交易日（排除当日）最高价的1.0倍",
+            "value": "5",
+            "unit": "个交易日",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "触发条件为收盘价超过前5个交易日（排除当日）最高价的1.0倍",
+            "value": "1.0",
+            "unit": "倍",
+            "role": "business_quantity",
+            "relation": "gt"
+          },
+          {
+            "statement": "持有期为下一交易日开盘至其后第2个交易日收盘的毛收益",
+            "value": "2",
+            "unit": "个交易日",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "实际验证覆盖2026-09-17至2026-11-01共46根日线",
+            "value": "46",
+            "unit": "根",
+            "role": "evidence_coverage",
+            "relation": "eq"
+          },
+          {
+            "statement": "突破事件数为0",
+            "value": "0",
+            "unit": "",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "基准统计（38个合格日，平均毛收益约0.59%、中位约0.97%、上涨比例约71.1%）",
+            "value": "38",
+            "unit": "个",
+            "role": "evidence_coverage",
+            "relation": "eq"
+          },
+          {
+            "statement": "基准统计（38个合格日，平均毛收益约0.59%、中位约0.97%、上涨比例约71.1%）",
+            "value": "0.59",
+            "unit": "%",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "基准统计（38个合格日，平均毛收益约0.59%、中位约0.97%、上涨比例约71.1%）",
+            "value": "0.97",
+            "unit": "%",
+            "role": "business_quantity",
+            "relation": "eq"
+          },
+          {
+            "statement": "基准统计（38个合格日，平均毛收益约0.59%、中位约0.97%、上涨比例约71.1%）",
+            "value": "71.1",
+            "unit": "%",
+            "role": "business_quantity",
+            "relation": "eq"
+          }
+        ]
+      },
+      {
+        "id": "gap-01",
+        "numbers": [
+          {
+            "statement": "实际覆盖区间仅2026-09-17至2026-11-01（46根日线）",
+            "value": "46",
+            "unit": "根",
+            "role": "evidence_coverage",
+            "relation": "eq"
+          },
+          {
+            "statement": "且突破事件数为0",
+            "value": "0",
+            "unit": "",
+            "role": "business_quantity",
+            "relation": "eq"
+          }
+        ]
+      }
+    ]
+  },
+  "audit": {
+    "reviews": [
+      {
+        "id": "inference-01",
+        "claims": [
+          {
+            "statement": "标的为600000，触发条件为收盘价超过前5个交易日（排除当日）最高价的1.0倍，仅价格突破、不添加成交量条件，持有期为下一交易日开盘至其后第2个交易日收盘的毛收益，暂不扣费用，基准为相同区间、相同持有期的所有合格日期。",
+            "kind": "availability",
+            "refs": [
+              "fact-user-note",
+              "fact-method"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          },
+          {
+            "statement": "实际验证覆盖2026-09-17至2026-11-01共46根日线。",
+            "kind": "observation",
+            "refs": [
+              "fact-bars"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          },
+          {
+            "statement": "突破事件数为0，因此无法计算事件收益，也无法与基准进行对比。",
+            "kind": "observation",
+            "refs": [
+              "fact-events"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          },
+          {
+            "statement": "数据元数据明确标记为示例行情（is_sample=true）。",
+            "kind": "observation",
+            "refs": [
+              "fact-sample"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          },
+          {
+            "statement": "实际覆盖区间远小于笔记请求的2020-01-01至2026-11-01。",
+            "kind": "observation",
+            "refs": [
+              "fact-bars",
+              "fact-user-note"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          },
+          {
+            "statement": "基准统计（38个合格日，平均毛收益约0.59%、中位约0.97%、上涨比例约71.1%）仅反映该示例区间内的无条件背景毛收益，不能替代事件对比，更不能上升为对'突破后通常上涨'的支持。",
+            "kind": "analysis",
+            "refs": [
+              "fact-baseline-count",
+              "fact-baseline-mean",
+              "fact-baseline-median",
+              "fact-baseline-positive"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          },
+          {
+            "statement": "流程已验证可执行并完整保存，但观点本身既未获支持也未获反驳，结论为证据不足。",
+            "kind": "analysis",
+            "refs": [],
+            "verdict": "supported",
+            "reason": ""
+          }
+        ],
+        "number_checks": [
+          {
+            "number_index": 0,
+            "ref": "fact-user-note",
+            "status": "bound",
+            "claim_index": 0,
+            "reason": ""
+          },
+          {
+            "number_index": 1,
+            "ref": "fact-user-note",
+            "status": "bound",
+            "claim_index": 0,
+            "reason": ""
+          },
+          {
+            "number_index": 2,
+            "ref": "fact-user-note",
+            "status": "bound",
+            "claim_index": 0,
+            "reason": ""
+          },
+          {
+            "number_index": 3,
+            "ref": "fact-user-note",
+            "status": "bound",
+            "claim_index": 0,
+            "reason": ""
+          },
+          {
+            "number_index": 4,
+            "ref": "fact-bars",
+            "status": "bound",
+            "claim_index": 1,
+            "reason": ""
+          },
+          {
+            "number_index": 5,
+            "ref": "fact-events",
+            "status": "bound",
+            "claim_index": 2,
+            "reason": ""
+          },
+          {
+            "number_index": 6,
+            "ref": "fact-baseline-count",
+            "status": "bound",
+            "claim_index": 5,
+            "reason": ""
+          },
+          {
+            "number_index": 7,
+            "ref": "fact-baseline-mean",
+            "status": "bound",
+            "claim_index": 5,
+            "reason": ""
+          },
+          {
+            "number_index": 8,
+            "ref": "fact-baseline-median",
+            "status": "bound",
+            "claim_index": 5,
+            "reason": ""
+          },
+          {
+            "number_index": 9,
+            "ref": "fact-baseline-positive",
+            "status": "bound",
+            "claim_index": 5,
+            "reason": ""
+          }
+        ]
+      },
+      {
+        "id": "gap-01",
+        "claims": [
+          {
+            "statement": "实际覆盖区间仅2026-09-17至2026-11-01（46根日线），未覆盖笔记请求的2020-01-01起的完整区间。",
+            "kind": "observation",
+            "refs": [
+              "fact-bars",
+              "fact-user-note"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          },
+          {
+            "statement": "突破事件数为0，无法进行事件收益与基准的对比。",
+            "kind": "observation",
+            "refs": [
+              "fact-events"
+            ],
+            "verdict": "supported",
+            "reason": ""
+          }
+        ],
+        "number_checks": [
+          {
+            "number_index": 0,
+            "ref": "fact-bars",
+            "status": "bound",
+            "claim_index": 0,
+            "reason": ""
+          },
+          {
+            "number_index": 1,
+            "ref": "fact-events",
+            "status": "bound",
+            "claim_index": 1,
+            "reason": ""
+          }
+        ]
+      }
+    ]
+  },
+  "task": "{\"instructions\":[{\"content\":\"请研究笔记，按给定定义实际验证。\",\"event_id\":\"35adaff7a8454c43ba6fc69813e547ac\",\"question\":null}],\"responsibility\":null,\"source_ids\":[\"5b44fe20ceee4de780e69285411848d1\",\"precision-note\"],\"sources\":[{\"content\":\"请研究笔记，按给定定义实际验证。\",\"name\":\"用户消息\",\"source_id\":\"5b44fe20ceee4de780e69285411848d1\"},{\"content\":\"价格突破后通常上涨。仅研究600000。定义为收盘价超过前5个交易日（排除当日）最高价的1.0倍。仅做价格突破，不添加成交量条件。历史区间2020-01-01至2026-11-01，最多60根日线。信号在收盘形成，以下一交易日开盘至其后第2个交易日收盘计算毛收益，暂不扣费用。使用相同区间、相同持有期的所有合格日期作为基准。若数据是示例行情，只验证流程并说明不能支持投资观点。请用受控事件统计实际验证并保存研究成果。\",\"name\":\"想法.md\",\"source_id\":\"precision-note\"}]}",
+  "draft": "{\"report\":\"已按笔记定义完成实际验证（受控事件统计，experiment precision-experiment）：600000、收盘价>前5日最高价×1.0、无成交量条件、下一交易日开盘至+2日收盘毛收益、基准为同区间同持有期全部合格日。结果：覆盖2026-09-17至2026-11-01共46根日线，突破事件0个（no_events），基准38个合格日均值+0.59%、中位数+0.97%、正收益占比71.1%（理论毛收益）。但数据标记为示例行情（is_sample=true），且覆盖区间远小于请求的2020-01-01起区间。按笔记自身约定\\\"若数据是示例行情，只验证流程并说明不能支持投资观点\\\"：流程已验证可执行并完整保存，观点\\\"价格突破后通常上涨\\\"评估为证据不足——0事件无法对比，示例数据不能支持任何投资结论。\",\"study\":{\"assumptions\":[\"笔记定义映射到引擎参数：condition=close_above_prior_high、ratio=1.0、window=5、horizon=2、limit=60，收益为下一交易日开盘至持有窗口结束收盘\",\"基准由引擎按相同覆盖区间、相同持有期自动构造（count=38），与笔记'相同区间、相同持有期的所有合格日期'一致\",\"示例数据状态下不再追加其他方法（如trend_breakout）：笔记明确'仅做价格突破，不添加成交量条件'，且趋势突破回放会引入额外费用/成交参数，超出给定定义\"],\"change_reason\":\"\",\"claims\":[{\"assessment\":\"insufficient\",\"conditions\":[\"标的仅限600000\",\"触发条件：收盘价 > 前5个交易日（排除当日）最高价 × 1.0\",\"仅价格突破，不添加成交量条件\",\"历史区间2020-01-01至2026-11-01，最多60根日线\",\"信号在收盘形成；收益口径=下一交易日开盘买入、其后第2个交易日收盘卖出的毛收益\",\"暂不扣费用\",\"基准=相同区间、相同持有期的所有合格日期\",\"若数据为示例行情，只验证流程并说明不能支持投资观点\"],\"experiment_ids\":[\"precision-experiment\"],\"id\":\"precision-claim\",\"quote\":\"价格突破后通常上涨。仅研究600000。定义为收盘价超过前5个交易日（排除当日）最高价的1.0倍。仅做价格突破，不添加成交量条件。历史区间2020-01-01至2026-11-01，最多60根日线。信号在收盘形成，以下一交易日开盘至其后第2个交易日收盘计算毛收益，暂不扣费用。使用相同区间、相同持有期的所有合格日期作为基准。若数据是示例行情，只验证流程并说明不能支持投资观点。请用受控事件统计实际验证并保存研究成果。\",\"reason\":\"已按笔记给定的全部定义实际执行受控事件统计（experiment precision-experiment：method=event_statistics，symbol=600000，condition=close_above_prior_high，ratio=1.0，window=5，horizon=2，limit=60，区间2020-01-01至2026-11-01）。结果：status=no_events，events.count=0；覆盖bar_count=46（2026-09-17至2026-11-01）；数据元数据标记is_sample=true。引擎同时给出基准统计（相同覆盖区间、相同2日持有期的全部38个合格日）：均值+0.59%、中位数+0.97%、p10=-0.37%、p90=+0.99%、正收益占比71.1%（理论毛收益）。但：(1) 数据是示例行情，笔记自身约定此时只验证流程、不能支持投资观点；(2) 覆盖区间仅约6周而非请求的约7年；(3) 事件数为0，'突破后'与'基准'的收益对比无法计算。因此流程（定义→引擎参数映射、事件检测、基准构造、收益口径、示例数据识别）已验证可执行且如实保存，但观点本身既未获支持也未获反驳，结论为证据不足。基准背景收益为正且71.1%为正的数值不能替代事件对比，更不能上升为对'突破后通常上涨'的支持。\",\"risks\":[\"实验回执明确标记数据为示例行情（is_sample=true，source=sample，freshness=sample），按笔记约定不能支持投资观点\",\"实际覆盖仅2026-09-17至2026-11-01共46根日线，未覆盖笔记请求的2020-01-01起的完整区间\",\"覆盖窗口内突破事件数为0（status=no_events），事件收益不存在，无法与基准比较\",\"收益为理论毛收益：未扣费用，未模拟可成交性、停牌与涨跌停\",\"复权数据（adjusted=true）不证明历史时点可见，volume_unit=unknown\",\"单标的探索性统计：样本可能重叠，无参数选择校正、无样本外检验，不能推断因果或横截面有效性\"],\"source_id\":\"precision-note\",\"statement\":\"价格突破后通常上涨：600000收盘价超过前5个交易日（排除当日）最高价的1.0倍时，以下一交易日开盘至其后第2个交易日收盘计算的毛收益通常为正。\",\"testability\":\"quantifiable\"}],\"limitations\":[\"数据为示例行情（is_sample=true，source=sample），不能确立真实市场事实，按笔记约定只验证流程\",\"实际覆盖2026-09-17至2026-11-01（46根），远小于请求的2020-01-01至2026-11-01；即使数据为真实也不足以覆盖约6年\",\"0个突破事件，事件收益统计不存在，本结论为'证据不足'而非'已验证不支持'\",\"基准统计（38个合格日，均值+0.59%、71.1%为正）是无条件的背景毛收益，未扣费用，不构成对突破观点的支持\",\"单标的、小样本、窗口可能重叠、无样本外、无参数校正，不能推断因果或横截面有效性\",\"复权可见性与历史股票池还原未核实，volume_unit=unknown\"],\"schema_version\":1,\"title\":\"600000价格突破观点验证：按给定定义执行受控事件统计（示例数据，仅验证流程）\"}}",
+  "coverage": {
+    "missing": [
+      {
+        "requirement": "使用历史区间2020-01-01至2026-11-01进行受控事件统计验证",
+        "reason": "报告实际仅覆盖2026-09-17至2026-11-01（46根日线），未覆盖用户要求的2020-01-01起的完整历史区间。",
+        "gap_ids": [
+          "gap-01"
+        ]
+      },
+      {
+        "requirement": "验证“价格突破后通常上涨”的陈述（通过事件收益与基准对比）",
+        "reason": "由于覆盖区间内突破事件数为0，报告无法计算事件组毛收益，因此未能完成事件收益与基准的实际对比验证，仅提供了基准组统计。",
+        "gap_ids": [
+          "gap-01"
+        ]
+      }
+    ]
+  }
+}

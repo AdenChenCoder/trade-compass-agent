@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
+from trade_compass_agent.bots.models import WorkflowAssignment
 from trade_compass_agent.config import AppConfig, load_app_config, update_scheduler_config
 from trade_compass_agent.data import ChainProvider, DataQualityLayer
 from trade_compass_agent.data.providers import ProviderError
@@ -37,10 +38,12 @@ from . import schemas as s
 from . import serializers as ser
 from .agent_api import router as agent_router
 from .research_api import router as research_router
+from .bots_api import router as bots_router
 
 router = APIRouter(prefix="/api")
 router.include_router(agent_router)
 router.include_router(research_router)
+router.include_router(bots_router)
 logger = logging.getLogger(__name__)
 
 
@@ -1334,12 +1337,12 @@ def get_job_runs(
         if job_id is not None:
             runs = (
                 store.recent_runs(limit, job_id=job_id)
-                if job_id in visible_job_ids or job_id.startswith("custom:")
+                if job_id in visible_job_ids or job_id.startswith(("custom:", "research:"))
                 else []
             )
         else:
             runs = store.recent_runs_for_jobs(
-                visible_job_ids, limit=limit, include_custom_history=True,
+                visible_job_ids, limit=limit, include_custom_history=True, include_research_history=True,
             )
     return [ser.to_job_run_payload_v2(run) for run in runs]
 
@@ -1627,6 +1630,31 @@ def run_custom_job(job_id: str):
     return {"ok": True}
 
 
+@router.put("/jobs/{job_id}/assignments/{step_id}")
+def put_task_assignment(job_id: str, step_id: str, body: WorkflowAssignment):
+    from trade_compass_agent.bots.workflow import save_assignment
+    from trade_compass_agent.web.bots_api import call
+    config = load_app_config()
+    job = TickScheduler(config, reap_on_init=False).registry.get(job_id)
+    if job is None:
+        raise HTTPException(404, detail="找不到这项任务")
+    return call(save_assignment, config, job, step_id, body)
+
+
+@router.get("/jobs/{job_id}/workspace")
+def get_task_workspace(job_id: str, run_id: str | None = None):
+    from trade_compass_agent.ops.task_workspace import TaskWorkspaceError, task_workspace
+    config = load_app_config()
+    scheduler = TickScheduler(config, reap_on_init=False)
+    job = scheduler.registry.get(job_id)
+    if job is None:
+        raise HTTPException(404, detail="找不到这项任务")
+    try:
+        return task_workspace(config, job, run_id)
+    except TaskWorkspaceError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+
+
 @router.get("/jobs/{job_id}")
 def get_job_detail(job_id: str):
     config = load_app_config()
@@ -1778,7 +1806,48 @@ def notifications_payload(config: AppConfig, limit: int) -> list[s.NotificationP
         config.data_dir / "notifications.jsonl",
         max_records=config.notifications.max_records,
     )
-    return [ser.to_notification_payload(item) for item in store.recent(limit)]
+    result = []
+    for item in store.events(limit):
+        payload = s.NotificationPayload(
+            channel=str(item.get("channel", "web_log")), title=str(item.get("title", "")),
+            message=str(item.get("message", "")), severity=str(item.get("severity", "info")),
+            task_status=item.get("task_status") if isinstance(item.get("task_status"), str) else None,
+        )
+        event_id_raw = str(item.get("event_id", ""))
+        if payload.channel.startswith("bot:") and event_id_raw.startswith(("bot-update:", "bot-attention:", "bot-announcement:", "bot-suspension:")):
+            bot_id = payload.channel.removeprefix("bot:")
+            if len(bot_id) == 32 and all(ch in "0123456789abcdef" for ch in bot_id):
+                payload.bot_id = bot_id
+                from trade_compass_agent.bots.store import BotService
+                with BotService(config.data_dir, config.memory_dir).connect() as db:
+                    if event_id_raw.startswith("bot-attention:"):
+                        attention_id = event_id_raw.removeprefix("bot-attention:")
+                        payload.bot_attention_id = attention_id
+                        att_row = db.execute("SELECT work_id FROM bot_attentions WHERE id=? AND bot_id=?", (attention_id, bot_id)).fetchone()
+                        if att_row:
+                            payload.bot_work_id = att_row["work_id"]
+                    elif event_id_raw.startswith("bot-announcement:"):
+                        notice = db.execute(
+                            "SELECT event_id FROM bot_announcement_alerts WHERE review_id=? AND bot_id=? AND state='published'",
+                            (event_id_raw.removeprefix("bot-announcement:"), bot_id),
+                        ).fetchone()
+                        if notice:
+                            payload.bot_observation_event_id = notice["event_id"]
+                    elif event_id_raw.startswith("bot-suspension:"):
+                        notice = db.execute(
+                            "SELECT event_id FROM bot_suspension_alerts WHERE event_id=? AND bot_id=? AND state='published'",
+                            (event_id_raw.removeprefix("bot-suspension:"), bot_id),
+                        ).fetchone()
+                        if notice:
+                            payload.bot_observation_event_id = notice["event_id"]
+                            payload.bot_observation_kind = "suspension"
+                    else:
+                        row = db.execute("SELECT payload FROM bot_outbox WHERE id=? AND bot_id=?", (event_id_raw.removeprefix("bot-update:"), bot_id)).fetchone()
+                        if row:
+                            detail = json.loads(row["payload"])
+                            payload.bot_work_id, payload.bot_artifact_id = detail.get("work_id"), detail.get("artifact_id")
+        result.append(payload)
+    return result
 
 
 @router.get("/config/watchlists", response_model=s.WatchlistsResponse)

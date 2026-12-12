@@ -656,7 +656,7 @@ def tool_gold_etf_review_data(stack, *, symbol: str, start_date: str, end_date: 
 def report_facts(receipt: dict, receipt_id: str):
     """Bind published numerical facts to the exact dated source operands."""
     from hashlib import sha256
-    from trade_compass_agent.runtime.report_contract import Fact
+    from trade_compass_agent.runtime.bot_report_contract import Fact
 
     if receipt.get("symbol") != f"SH:{SYMBOL}":
         return

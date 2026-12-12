@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "motion/react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { BookOpen, Brain, Briefcase, ChevronRight, Clock, FileSearch, FlaskConical, Menu, MessageSquare, Settings, Sparkles, X } from "lucide-react";
+import { BookOpen, Bot, Brain, Briefcase, ChevronRight, Clock, FileSearch, FlaskConical, Menu, MessageSquare, Settings, Sparkles, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const navigation = [
   { label: "工作空间", items: [
     { path: "/agent", label: "Agent 对话", icon: MessageSquare },
+    { path: "/bots", label: "我的 Bot", icon: Bot },
     { path: "/portfolio", label: "模拟持仓", icon: Briefcase },
     { path: "/research", label: "策略研究", icon: FlaskConical },
   ] },
