@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -48,11 +48,17 @@ class TestExtractHelpers:
 
 
 class TestResolvePendingWithMarket:
-    def test_skips_same_day_pending(self, config: AppConfig):
+    def test_skips_same_day_pending(self, config: AppConfig, monkeypatch: pytest.MonkeyPatch):
+        # The scheduler has crossed midnight while a UTC runner is still on Monday.
+        instant = datetime(2026, 6, 8, 16, 30, tzinfo=timezone.utc)
+        config = replace(config, scheduler=replace(config.scheduler, timezone="Asia/Shanghai"))
+        clock = MagicMock()
+        clock.now.side_effect = instant.astimezone
+        monkeypatch.setattr("trade_compass_agent.ops.reflection_resolver.datetime", clock)
         pending = PendingReflection(
             job_id="close",
             run_id="r1",
-            run_date=date.today().isoformat(),
+            run_date="2026-06-09",
             predictions={"mark_to_market": {"positions": [{"symbol": "600183", "pnl_pct": 10.0}]}},
             summary="收盘检查",
         )
