@@ -744,14 +744,20 @@ class AgentLoop:
             def active():
                 _check_cancelled()
                 check_execution_active()
+            # Scheduling instructions are not evidence. Only this turn's trade
+            # tools can supply execution records, never the draft or a ledger read.
+            scheduled = self.memory_actor == "scheduler"
+            sources = evidence if scheduled else [("user_statement", json.dumps({"content": message})), *evidence]
+            operations = [(name, raw) for name, raw in evidence
+                          if name in {"place_paper_trade", "batch_paper_trades"}] if scheduled else []
             publication = publish_report(task="仅保留拟保存记忆的含义和必要依据，不扩展结论范围：\n" + content,
-                draft=content, tool_results=[("user_statement", json.dumps({"content": message})), *evidence], current_tool_results=[],
+                draft=content, tool_results=sources, current_tool_results=operations,
                 run_scope=f"{session.session_id}:memory:{uuid4().hex}", run_id=self.report_run_id,
                 call=read_only_report_call, check_active=active)
             publication.verification.update(persist_publication(self.config.data_dir, publication, check_active=active))
             return publication
 
-        memory_report = validate_memory if self.verify_report_grounding else None
+        memory_report = validate_memory if self.memory_actor == "scheduler" or self.verify_report_grounding else None
 
         persisted_receipts = set()
 
@@ -1183,6 +1189,12 @@ class AgentLoop:
                 except LLMExecutionCancelled:
                     _check_cancelled()  # User stop is distinct from parent workflow expiry.
                     raise
+                except TurnInterruptedError:
+                    raise
+                except Exception as exc:
+                    _check_cancelled()
+                    check_execution_active()
+                    logger.warning("Learning archive failed after publication (%s)", type(exc).__name__)
             self._nudge.on_user_turn()
             review_messages = messages + [ChatMessage(role="assistant", content=final_text)]
             try:
