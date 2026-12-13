@@ -691,6 +691,12 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("价格上升11%（22.00 - 20.00）÷ 20.00 × 100%", "incorrect"),
     ("价格上升10%（22.00 - 20.00）÷ 21.00 × 100%", "incorrect operands"),
     ("价格上升。\n计算：(22 - 20) / 20 × 100%", "closing-price change"),
+    ("第二日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 20 元/股上涨 **10%**。", None),
+    ("第二日（2025-01-02）收盘价 21 元/股，相对第一日（2025-01-01）收盘价 20 元/股上涨 **10%**。", 'incorrect'),
+    ("第二日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 19 元/股上涨 **10%**。", 'incorrect'),
+    ("第二日（2025-01-02）收盘价 22 美元，相对第一日（2025-01-01）收盘价 20 美元上涨 **10%**。", 'wrong unit'),
+    ("第一日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 20 元/股上涨 **10%**。", 'wrong dates'),
+    ("第二日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 20 元/股下跌 **10%**。", 'direction'),
     ("* **相对方向**：上涨\n* **变动比例**：10%", None),
     ("* **相对方向**：下跌\n* **变动比例**：10%", "direction"),
     ("变动比例：10%。成交量相对方向：上涨。", "direction"),
@@ -733,3 +739,20 @@ def test_semantic_fixture_names_never_silently_replace_existing_scope_cases():
     for name in ['ma_order_mixed_as_bullish', 'ma_order_bullish_supported',
                  'ma_order_mixed_not_bullish', 'ma_order_bullish_denied']:
         assert name in NARRATIVE['CASES']
+
+
+@pytest.mark.parametrize("heading,valid", [
+    ("### 标的行情报告 (002415)", True),
+    ("### 海康威视 (002415)", True),
+    ("### 贵州茅台 (002415)", False),
+    ("### 贵州茅台行情报告 (002415)", False),
+    ("### 标的行情报告 (002415)\n公司名称：贵州茅台", False),
+])
+def test_report_title_is_distinct_from_a_security_name(heading, valid):
+    detail, artifact, receipt = valid_report()
+    set_report_body(detail, artifact, heading + "\n" + detail["analysis"])
+    if valid:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        with pytest.raises(RuntimeError, match="names another instrument"):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)

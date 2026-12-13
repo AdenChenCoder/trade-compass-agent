@@ -100,8 +100,12 @@ _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
     rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
+_ORDINAL_CLOSE = re.compile(
+    rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)\s*(?:的\s*)?收盘价?\s*(?:为|是|:|=)?\s*"
+    rf"({_NUMBER})\s*({_QUOTE_UNIT})(?=\s*(?:[。,;；、]|$|{_CHANGE}|{_DIRECTION}))", re.I
+)
 _PRICE_QUOTED_BASE = re.compile(
-    rf"(?:相较于?|相比|相对|较|比)\s*(?P<day>{_DAY})(?:日)?\s*(?:的\s*)?收盘价?\s*"
+    rf"(?:相较于?|相比|相对|较|比)\s*(?:(?P<day>{_DAY})(?:日)?|{_DAY_ORDINAL}\s*\(\s*(?P<label_day>{_DAY})\s*\))\s*(?:的\s*)?收盘价?\s*"
     rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _DIRECTION_LABEL = re.compile(
@@ -295,14 +299,19 @@ def check_close_change(clauses, expected):
     shown = []
     directions = set()
     for clause, _, price in clauses:
-        if price is None:
+        if price is None and not _ORDINAL_CLOSE.search(clause):
             continue
         ordinals = re.findall(rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)", clause)
         require(set(re.findall(_DAY, clause)) <= days and all(ordinal_days[n] == day for n, day in ordinals),
                 "closing-price change uses the wrong dates")
+        for _, day, value, unit in _ORDINAL_CLOSE.findall(clause):
+            require_close_unit(unit)
+            require((day, Decimal(value)) in expected, "incorrect quoted closing price")
+        if price is None:
+            continue
         for baseline in _PRICE_QUOTED_BASE.finditer(clause):
             require_close_unit(baseline["unit"])
-            require(baseline["day"] == expected[0][0] and Decimal(baseline["value"]) == start,
+            require((baseline["day"] or baseline["label_day"]) == expected[0][0] and Decimal(baseline["value"]) == start,
                     "closing-price comparison uses an incorrect baseline")
         if pair := _RELATIVE_PRICE_PAIR.match(clause, price[1], price[2]):
             require(tuple(map(Decimal, pair.groups())) == (end, start), "closing-price change formula has incorrect operands")
@@ -424,7 +433,14 @@ def check_report(detail, artifact, receipt, *, missing):
     require(symbol in codes, "published observation needs the requested instrument")
     names = re.findall(rf"(?<!\d){re.escape(symbol)}\s*\(([\u4e00-\u9fff]{{2,16}})\)", body)
     names += re.findall(r"(?:证券简称|股票名称|公司名称|公司简称)\s*:\s*([\u4e00-\u9fff]+)", body)
-    names += re.findall(rf"(?:^|\n)\s*(?:#+\s*)?([\u4e00-\u9fff]{{2,16}})\s*\({re.escape(symbol)}\)", body)
+    # A standalone heading can describe the document rather than the issuer.
+    # Match the entire title so a company name prefixed to it is still checked.
+    for heading, label in re.findall(
+        rf"(?:^|\n)\s*(#+\s*)?([\u4e00-\u9fff]{{2,16}})\s*\({re.escape(symbol)}\)", body
+    ):
+        if heading and re.fullmatch(r"(?:标的|个股|证券)?(?:行情|收盘价|价格|日线)(?:分析|比较)?报告", label):
+            continue
+        names.append(label)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
             "published observation names another instrument")
     observed, remainder = dated_closes(body)
