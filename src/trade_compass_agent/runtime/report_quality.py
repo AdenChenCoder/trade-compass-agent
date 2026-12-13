@@ -165,9 +165,15 @@ def assess_data_quality(
     auxiliary_memory_scopes: set[str] | frozenset[str] = frozenset(),
 ) -> DataQuality:
     """Keep per-query failures; a later successful retry can resolve that query."""
+    from trade_compass_agent.runtime.tool_dispatch_guard import is_duplicate_receipt
+
     latest = {}
     result = DataQuality()
     for name, data in payloads(tool_results):
+        # A rejected repeat has no new source result. Keep the original receipt
+        # for quality assessment and leave both calls in the session history.
+        if is_duplicate_receipt(name, data):
+            continue
         if name == "place_paper_trade":
             if data.get("trade_rejected") is True and data.get("error"):
                 result.execution_warnings.append(str(data["error"]))

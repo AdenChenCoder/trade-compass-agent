@@ -74,7 +74,10 @@ class TurnHealth:
                 self._unproductive_tools += 1
         if isinstance(value, dict) and value.get("timed_out"):
             self.record("operation_timeout", operation=name)
-        return repeats
+        # A dispatch rejection implies an earlier success with the same arguments.
+        # Include that call in the loop budget even though its receipt differs.
+        from trade_compass_agent.runtime.tool_dispatch_guard import is_duplicate_receipt
+        return repeats + int(is_duplicate_receipt(name, value))
 
     def tool_loop_stalled(self) -> bool:
         """Assess unproductive calls only between operations, not during a slow call."""

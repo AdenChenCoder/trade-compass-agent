@@ -98,7 +98,23 @@ def test_agent_turn_deduplicates_parallel_searches_but_refreshes_next_turn(tmp_p
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **kw: None)
     agent = loop.AgentLoop.from_config(config)
     for turn in (1, 2):
-        agent.run_turn("查询同一资料", session_id="dispatch-test")
+        response = agent.run_turn("查询同一资料", session_id="dispatch-test")
         assert calls == ["same"] * turn
+        assert "网络搜索暂不可用" not in response.summary
     history = (config.data_dir / "agent_sessions" / "dispatch-test.jsonl").read_text()
     assert history.count("duplicate_tool_call") == 1
+
+
+def test_duplicate_receipt_does_not_replace_real_source_status():
+    from trade_compass_agent.runtime.report_quality import assess_data_quality
+
+    duplicate = json.dumps({"code": "duplicate_tool_call", "execution": "not_applied",
+                            "tool": "web_search", "error": "repeat"})
+    success = '{"results":[{"title":"fixture"}]}'
+    failure = '{"error":"timeout"}'
+    for first in (success, failure):
+        receipt = ("web_search", first)
+        original = assess_data_quality([receipt])
+        assert bool(original.warnings) == (first == failure)
+        for pair in ([receipt, ("web_search", duplicate)], [("web_search", duplicate), receipt]):
+            assert assess_data_quality(pair).warnings == original.warnings
