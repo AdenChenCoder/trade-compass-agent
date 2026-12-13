@@ -12,7 +12,12 @@ from trade_compass_agent.runtime.tools.registry import ToolRegistry
 
 
 @pytest.mark.parametrize("receipt", ["missing", "partial", "confirmed", "batch", "invalid", "rejected"])
-def test_scheduler_memory_uses_current_execution_only(tmp_path, monkeypatch, receipt):
+@pytest.mark.parametrize("text", [
+    "本轮已买入000001共100股，成交编号 FAKE987。",
+    "本轮买入000001共100股，成交价10元，成交编号 FAKE987。",
+    "FAKE987 | 000001 | 100 | 10",
+])
+def test_scheduler_memory_uses_current_execution_only(tmp_path, monkeypatch, receipt, text):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     calls = []
     original = ToolRegistry.execute
@@ -33,7 +38,7 @@ def test_scheduler_memory_uses_current_execution_only(tmp_path, monkeypatch, rec
             return json.dumps({"status": "rejected", "error": "余额不足"})
         return json.dumps(fill)
 
-    note = {"scope": "trade-log", "content": "本轮已买入000001共100股，成交编号 FAKE987。"}
+    note = {"scope": "trade-log", "content": text}
     replies = [ChatCompletion(content="", tool_calls=[ToolCall("memo", "write_memory", json.dumps(note))]),
                ChatCompletion(content="复盘结束。")]
     tool = "batch_paper_trades" if receipt == "batch" else "place_paper_trade"

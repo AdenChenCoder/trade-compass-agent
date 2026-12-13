@@ -270,22 +270,25 @@ def _execute_tool_calls(
                 arguments = json.loads(tc.arguments) if isinstance(tc.arguments, str) else dict(tc.arguments)
             except (ValueError, TypeError):
                 arguments = {}
-            if isinstance(arguments.get("content"), str) and arguments["content"].strip():
-                evidence = [*prior_tool_results, *((call.name, results[call.id]) for call in tool_calls if call.id in results)]
-                if getattr(memory_report, "_accepts_scope", False):
-                    publication = memory_report(
-                        arguments["content"], evidence, scope=str(arguments.get("scope", ""))
-                    )
-                else:
-                    publication = memory_report(arguments["content"], evidence)
-                memory_verification = publication.verification
-                if memory_verification["status"] != "complete":
-                    results[tc.id] = json.dumps({"error": "记忆尚未通过核验，未保存", "fact_check_failed": True,
-                        "scope": arguments.get("scope", ""), "verification": memory_verification,
-                        "issues": [row["message"] for row in memory_verification["findings"]]}, ensure_ascii=False)
-                    finish(tc, started, results[tc.id])
-                    continue
-                execution_arguments = json.dumps({**arguments, "content": publication.text}, ensure_ascii=False)
+            if not isinstance(arguments, dict) or not isinstance(arguments.get("content"), str) or not arguments["content"].strip():
+                results[tc.id] = json.dumps({"error": "笔记内容必须为非空文本，未保存"}, ensure_ascii=False)
+                finish(tc, started, results[tc.id])
+                continue
+            evidence = [*prior_tool_results, *((call.name, results[call.id]) for call in tool_calls if call.id in results)]
+            if getattr(memory_report, "_accepts_scope", False):
+                publication = memory_report(
+                    arguments["content"], evidence, scope=str(arguments.get("scope", ""))
+                )
+            else:
+                publication = memory_report(arguments["content"], evidence)
+            memory_verification = publication.verification
+            if memory_verification["status"] != "complete":
+                results[tc.id] = json.dumps({"error": "记忆尚未通过核验，未保存", "fact_check_failed": True,
+                    "scope": arguments.get("scope", ""), "verification": memory_verification,
+                    "issues": [row["message"] for row in memory_verification["findings"]]}, ensure_ascii=False)
+                finish(tc, started, results[tc.id])
+                continue
+            execution_arguments = json.dumps({**arguments, "content": publication.text}, ensure_ascii=False)
         elif tc.name == "write_memory":
             from trade_compass_agent.runtime.report_quality import report_issues
             try:
@@ -620,6 +623,16 @@ class AgentLoop:
                 system=build_stable_system_prompt(),
                 tools=self._tools.schemas,
             )
+        if self.memory_actor == "scheduler":
+            # Existing sessions may have frozen the older tool description.
+            tool_schemas = [
+                {**schema, "function": {**schema["function"], "description": (
+                    "定时任务笔记：计划、复盘和行情观察写入 market-notes。"
+                    "trade-log 仅归档本轮已确认的模拟成交，正文由程序根据回执生成，"
+                    "content 传入归档请求即可。无成交请勿请求归档。"
+                )}} if schema.get("function", {}).get("name") == "write_memory" else schema
+                for schema in tool_schemas
+            ]
         context = ContextBuilder(
             memory_dir=self.config.memory_dir,
             skills=skills,
@@ -904,7 +917,6 @@ class AgentLoop:
                 review_durable_content,
             )
             from trade_compass_agent.runtime.report_quality import report_issues, review_report_evidence
-            from trade_compass_agent.runtime.verifier import unverified_execution_claim
 
             def active():
                 _check_cancelled()
@@ -938,9 +950,9 @@ class AgentLoop:
                 )
                 return publication
 
-            # An execution note is a record of mutations made in this turn.
-            # Portfolio snapshots and prior turns cannot supply its identity.
-            execution_note = unverified_execution_claim(content, [])
+            # The destination, never an interpretation of prose, selects the
+            # receipt-only record. Never publish a rejected draft as a fill.
+            execution_note = normalized_scope == "trade-log"
             if execution_note:
                 from trade_compass_agent.runtime.report_execution import execution_evidence
 
@@ -949,9 +961,8 @@ class AgentLoop:
                     if name in {"place_paper_trade", "batch_paper_trades"}
                 ])
                 fills = [row["message"] for row in receipts.records if row["status"] == "executed"]
-                issues = [] if fills else ["包含未经本轮成交流水核实的成交声明"]
-                if fills:
-                    content = "\n".join(fills)
+                issues = [] if fills else ["本轮没有已确认的成交回执。计划和观察请写入 market-notes。"]
+                content = "\n".join(fills)
             else:
                 issues = list(report_issues(content, full_evidence, reference_date=self.report_date))
             review_failure = None

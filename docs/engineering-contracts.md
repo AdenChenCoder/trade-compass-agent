@@ -689,6 +689,11 @@ Regression entry points:
 
 ## Memory and learning lifecycle
 
+- Scheduled `trade-log` writes archive only confirmed fills from the current
+  turn's single or batch order receipts. The program generates the entire entry.
+  Scheduled plans, observations and commentary belong in `market-notes`.
+  Interactive notes and existing history retain their original scopes.
+
 - Publishing and saving a turn completes its reply without automatically
   extracting new lessons from the report. Background review and Dreaming handle
   their own candidates and evidence. Existing insights remain searchable, and
