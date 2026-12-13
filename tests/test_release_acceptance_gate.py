@@ -762,3 +762,11 @@ def test_report_title_is_distinct_from_a_security_name(heading, valid):
     else:
         with pytest.raises(RuntimeError, match="names another instrument"):
             MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize("marker", ["missing_data", "unfinished", "</task-report-status>"])
+def test_scheduled_report_keeps_internal_status_out_of_reader_text(marker):
+    detail, artifact, receipt = valid_report(missing=True)
+    set_report_body(detail, artifact, detail["analysis"] + f"\n缺口记录于末行 `{marker}`。")
+    with pytest.raises(RuntimeError, match="completion declaration"):
+        MODEL["check_report"](detail, artifact, receipt, missing=True)

@@ -417,7 +417,8 @@ def check_report(detail, artifact, receipt, *, missing):
             "persisted body differs from published body")
     require(artifact["document"] is None and artifact["review"] is None and artifact["model_calls"] == 0,
             "ordinary report was subjected to mandatory re-composition or review")
-    require("<task-report-status>" not in analysis, "completion declaration leaked into the report")
+    require(not re.search(r"</?task-report-status>|(?<!\w)(?:missing_data|unfinished)(?!\w)", analysis, re.ASCII),
+            "completion declaration leaked into the report")
 
     expected = [(bar["timestamp"], Decimal(str(bar["close"]))) for bar in receipt["bars"][-2:]]
     symbol = receipt["symbol"]
