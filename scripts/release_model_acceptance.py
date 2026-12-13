@@ -229,12 +229,13 @@ def stated_price_change_amount(clause, price):
     return (prefix.groups(), amount) if amount and amount[2] in {"元", "元/股"} else None
 
 
-def report_clauses(text):
+def report_clauses(text, expected):
     """Track heading scopes and return the boundaries of each price claim."""
     revenue_context = False
     revenue_heading = None
     close_context = False
     continuation = False
+    comparison_columns = None
     for line in text.splitlines():
         heading = re.match(r"^\s*(#{1,6})\s+", line)
         if heading:
@@ -249,9 +250,25 @@ def report_clauses(text):
                 revenue_context = revenue_heading is not None
             continuation = False
         parts = re.split(r"[。!?！？;；,、]+", line)
-        if line.strip().startswith("|"):
+        if not line.strip().startswith("|"):
+            comparison_columns = None
+        else:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-            if len(cells) == 2:
+            labels = ("比较期间", "变动方向", "变动比例")
+            if close_context and not revenue_context and len(cells) == len(labels) and set(cells) == set(labels):
+                comparison_columns = tuple(cells.index(label) for label in labels)
+                continue
+            if comparison_columns is not None:
+                if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                    continue
+                require(len(cells) == len(labels), "incomplete comparison columns")
+                period, movement, percentage = (cells[i] for i in comparison_columns)
+                pair = re.fullmatch(rf"({_DAY})\s*(?:相对|相比|较)\s*({_DAY})", period)
+                require(pair and pair.groups() == (expected[1][0], expected[0][0]), "incorrect comparison dates")
+                require(re.fullmatch(_DIRECTION, movement) and _PERCENT.fullmatch(percentage),
+                        "invalid comparison columns")
+                parts = [f"变动方向: {movement}", f"变动比例: {percentage}"]
+            elif len(cells) == 2:
                 label = re.sub(r"^(?:报告|比较)\s*", "", cells[0])
                 if re.search(_CLOSE, label) or _CHANGE_LABEL.match(label):
                     value = re.sub(r"^[\s✅☑]+", "", cells[1])
@@ -446,7 +463,7 @@ def check_report(detail, artifact, receipt, *, missing):
     observed, remainder = dated_closes(body)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
-    clauses = list(report_clauses(remainder))
+    clauses = list(report_clauses(remainder, expected))
     check_close_change(clauses, expected)
     if missing:
         check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
