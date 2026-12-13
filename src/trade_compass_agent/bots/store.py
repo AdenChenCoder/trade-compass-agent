@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
@@ -341,6 +342,7 @@ class BotService:
     def __init__(self, data_dir: Path, memory_dir: Path, *, owner_id: str = "local"):
         self.data_dir, self.memory_dir, self.owner_id = Path(data_dir), Path(memory_dir), owner_id
         self.db_path = self.data_dir / "scheduler.db"
+        self._rule_journal = self.data_dir / f".rule-approval-{digest(owner_id)}.json"
         self.data_dir.mkdir(parents=True, exist_ok=True)
         with file_transaction(self.data_dir / ".bot-schema.lock"):
             SqliteRunStore(self.db_path)
@@ -421,8 +423,18 @@ class BotService:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
-            if write:
+            if write or self._rule_journal.exists():
                 db.execute("BEGIN IMMEDIATE")
+                while self._rule_journal.exists():
+                    # Serialize recovery with all Bot writers. Keep the journal until
+                    # the command is known to be durable, including after a crash.
+                    if not self._recover_rule_approval(db):
+                        self._rule_journal.unlink()
+                        break
+                    db.commit()
+                    db.execute("BEGIN IMMEDIATE")
+                if not write:
+                    db.commit()
             yield db
             db.commit()
         except BaseException:
@@ -617,11 +629,11 @@ class BotService:
             prepared.append((source.model_copy(update={"content": content}), raw, extracted))
         return prepared
 
-    def _store_sources(self, db, bot_id, sources, *, announce=True):
+    def _store_sources(self, db, bot_id, sources, *, announce=True, recovered_id=None):
         ids = []
         for source, raw, extracted in sources:
             checksum = hashlib.sha256(source.content.encode()).hexdigest()
-            source_id = uuid4().hex
+            source_id = recovered_id or uuid4().hex
             relative = f"bots/{bot_id}/sources/{source_id}.txt"
             atomic_write(self.data_dir / relative, source.content)
             db.execute(
@@ -1631,7 +1643,7 @@ class BotService:
     ):
         """Resolve an Attention: supports question answers and bound order cards."""
         from trade_compass_agent.bots.delegation import REVIEW as DELEGATION_REVIEW
-        from trade_compass_agent.bots.private_skills import APPLYING, REVIEW, retry_save
+        from trade_compass_agent.bots.private_skills import REVIEW, retry_save
 
         if actor not in {"web", "mobile_pwa", "cli"}:
             raise BotError("unauthorized_surface", "请在桌面 Web、已配对手机 PWA 或本机命令行处理该事项", 403)
@@ -1699,51 +1711,19 @@ class BotService:
                     raise BotError("skill_disabled", "当前无法保存这位 Bot 的私有 Skill", 403)
                 if digest(json.loads(attention["payload"])) != attention["payload_sha256"]:
                     raise BotError("card_tampered", "卡片内容校验失败，未保存 Skill")
-            applied = self._apply_attention(db, bot, attention, config=config) if request.decision == "approve" and not skill_card else None
-            source_ids = self._store_sources(db, bot_id, prepared)
-            work_revision = None
-            if attention["work_id"] and not acknowledgement:
-                work = self._owned(db, "bot_work_items", bot_id, attention["work_id"])
-                self._revise_work(db, work, answer_text)
-                work_revision = work["revision"]
             stamp = decision_stamp or now()
-            resolution = {
-                "actor": actor,
-                "device_id": device_id,
-                "decision": request.decision,
-                "answer": answer_text,
-                "resolved_at": stamp,
-                **({"request_id": request.request_id} if saving_skill else {}),
-                **({"applied": applied} if applied is not None else {}),
-                **({"decision_record_id": saved_decision["id"]} if saved_decision else {}),
-            }
-            if attention["kind"] == watchdog.CARD_KIND and attention["resolution"]:
-                pending = json.loads(attention["resolution"]).get("diagnostic_pending_keys")
-                if pending is not None:
-                    resolution["diagnostic_pending_keys"] = pending
-            db.execute(
-                "UPDATE bot_attentions SET state=?,answer=?,resolution=?,revision=revision+1,updated_at=? WHERE id=?",
-                (APPLYING if saving_skill else "resolved", answer_text, encode(resolution), stamp, attention_id),
-            )
-            record_only = acknowledgement or attention["kind"] in HUMAN_APPROVAL_KINDS
-            event = self._event(
-                db,
-                bot_id,
-                "attention_resolved" if record_only else "user_message",
-                request.request_id,
-                {"content": answer_text, "question": attention["question"], "work_id": attention["work_id"], "source_ids": source_ids,
-                 "attention_id": attention_id, **({"work_revision": work_revision} if work_revision else {})},
-                state="consumed" if record_only else "pending",
-            )
-            self._publish(db, bot, f"input:{event}", "user", answer_text, attention_id=attention_id, source_ids=source_ids)
-            result = self._remember(
-                db,
-                request.request_id,
-                payload,
-                {"event_id": event, "state": "recorded" if acknowledgement or skill_card or (delegation_card and not applied) else "queued", "source_ids": source_ids,
-                 **({"work_id": applied["work_id"]} if delegation_card and applied else {}),
-                 "attention_state": "applying" if saving_skill else "resolved", "decision_record": saved_decision},
-            )
+            journal = None
+            if attention["kind"] == "rules" and request.decision == "approve":
+                source_ids = self._store_sources(db, bot_id, prepared)
+                journal = dict(payload=payload, actor=actor, device_id=device_id, stamp=stamp, source_id=source_ids[0],
+                               answer=answer_text, saved_decision=saved_decision, card=attention["payload_sha256"])
+            applied = None
+            if request.decision == "approve" and not skill_card:
+                applied = self._apply_attention(db, bot, attention, config=config, journal=journal)
+            if journal is None:
+                source_ids = self._store_sources(db, bot_id, prepared)
+            result = self._finish_resolution(db, bot, attention, payload, actor, device_id, stamp,
+                                             answer_text, saved_decision, source_ids, applied)
         self._confirmed_decision_result(result)
         self.flush_outbox()
         if saving_skill:
@@ -1751,7 +1731,82 @@ class BotService:
                 return self._command(db, request.request_id, payload)
         return result
 
-    def _apply_attention(self, db, bot, attention, *, config=None):
+    def _recover_rule_approval(self, db):
+        """Recover only the SQLite side of an already committed human edit."""
+        from trade_compass_agent.memory.rules_store import RulesStore
+
+        journal = json.loads(self._rule_journal.read_text(encoding="utf-8"))
+        payload = journal["payload"]
+        if self._command(db, payload["request_id"], payload) is not None:
+            return False
+        version = RulesStore(self.memory_dir).approval_receipt(self.owner_id, digest(journal))
+        if not version:
+            return False
+        bot = self._bot(db, payload["bot"])
+        card = self._owned(db, "bot_attentions", bot["id"], payload["attention"])
+        self._revision(card, payload["expected_revision"])
+        if card["kind"] != "rules" or card["state"] != "open" or card["payload_sha256"] != journal["card"]:
+            raise BotError("approval_conflict", "规则已保存，审批记录需要核对")
+        prepared = self._prepare_sources([SourceInput(name="用户决定", content=journal["answer"],
+                                                      collection="conversation", logical_id=payload["request_id"])])
+        ids = self._store_sources(db, bot["id"], prepared, recovered_id=journal["source_id"])
+        self._finish_resolution(db, bot, card, payload, journal["actor"], journal["device_id"], journal["stamp"],
+                                journal["answer"], journal["saved_decision"], ids, {"rules_version": version})
+        return True
+
+    def _finish_resolution(self, db, bot, attention, payload, actor, device_id, stamp,
+                           answer_text, saved_decision, source_ids, applied):
+        from trade_compass_agent.bots.private_skills import APPLYING
+
+        bot_id, attention_id = bot["id"], attention["id"]
+        skill_card = attention["kind"] == "skill"
+        delegation_card = attention["kind"] == "delegation"
+        acknowledgement = attention["kind"] in ACKNOWLEDGEMENT_KINDS
+        saving_skill = skill_card and payload["decision"] == "approve"
+        work_revision = None
+        if attention["work_id"] and not acknowledgement:
+            work = self._owned(db, "bot_work_items", bot_id, attention["work_id"])
+            self._revise_work(db, work, answer_text)
+            work_revision = work["revision"]
+        resolution = {
+            "actor": actor,
+            "device_id": device_id,
+            "decision": payload["decision"],
+            "answer": answer_text,
+            "resolved_at": stamp,
+            **({"request_id": payload["request_id"]} if saving_skill else {}),
+            **({"applied": applied} if applied is not None else {}),
+            **({"decision_record_id": saved_decision["id"]} if saved_decision else {}),
+        }
+        if attention["kind"] == watchdog.CARD_KIND and attention["resolution"]:
+            pending = json.loads(attention["resolution"]).get("diagnostic_pending_keys")
+            if pending is not None:
+                resolution["diagnostic_pending_keys"] = pending
+        db.execute(
+            "UPDATE bot_attentions SET state=?,answer=?,resolution=?,revision=revision+1,updated_at=? WHERE id=?",
+            (APPLYING if saving_skill else "resolved", answer_text, encode(resolution), stamp, attention_id),
+        )
+        record_only = acknowledgement or attention["kind"] in HUMAN_APPROVAL_KINDS
+        event = self._event(
+            db,
+            bot_id,
+            "attention_resolved" if record_only else "user_message",
+            payload["request_id"],
+            {"content": answer_text, "question": attention["question"], "work_id": attention["work_id"], "source_ids": source_ids,
+             "attention_id": attention_id, **({"work_revision": work_revision} if work_revision else {})},
+            state="consumed" if record_only else "pending",
+        )
+        self._publish(db, bot, f"input:{event}", "user", answer_text, attention_id=attention_id, source_ids=source_ids)
+        return self._remember(
+            db,
+            payload["request_id"],
+            payload,
+            {"event_id": event, "state": "recorded" if acknowledgement or skill_card or (delegation_card and not applied) else "queued", "source_ids": source_ids,
+             **({"work_id": applied["work_id"]} if delegation_card and applied else {}),
+             "attention_state": "applying" if saving_skill else "resolved", "decision_record": saved_decision},
+        )
+
+    def _apply_attention(self, db, bot, attention, *, config=None, journal=None):
         if attention["kind"] not in HUMAN_APPROVAL_KINDS:
             return None
         if bot["lifecycle"] == "archived":
@@ -1796,11 +1851,17 @@ class BotService:
             # Never interpret a legacy whole-document proposal as an entry edit.
             if "entry_id" not in proposal or rules.version() != proposal["version"]:
                 raise BotError("rules_changed", "规则已有新版本，请重新核对修改内容")
+            if not journal:
+                raise BotError("approval_required", "请先确认规则修改")
+            atomic_write(self._rule_journal, encode(journal))
+            with self._rule_journal.open("rb") as handle:
+                os.fsync(handle.fileno())
+            approval = (self.owner_id, digest(journal))
             entry_id = proposal["entry_id"]
             if entry_id is None:
-                result = rules.add(proposal["after"], actor="user", expected_version=proposal["version"])
+                result = rules.add(proposal["after"], actor="user", expected_version=proposal["version"], approval=approval)
             else:
-                result = rules.replace(entry_id, proposal["after"], actor="user", expected_version=proposal["version"])
+                result = rules.replace(entry_id, proposal["after"], actor="user", expected_version=proposal["version"], approval=approval)
             if not result["ok"]:
                 raise BotError("invalid_rules", str(result["error"]), 422)
         return {"rules_version": result["version"]}

@@ -328,3 +328,66 @@ def test_im_reminder_only_uses_configured_recipients(client, tmp_path, monkeypat
     }
     assert legacy.get_adapter("weixin").send_sync(ChannelMessage(content="普通任务结果"))
     assert personal == ["personal-contact"]
+
+
+@pytest.mark.parametrize("stage", ["sources", "ledger", "after_ledger", "command"])
+@pytest.mark.parametrize("edit", [True, False])
+def test_rule_approval_recovers_only_committed_edits(client, tmp_path, monkeypatch, stage, edit):
+    data, memory = tmp_path / "data", tmp_path / "memory"
+    primary = client.get("/api/bots").json()["primary_bot_id"]
+    service = BotService(data, memory)
+    rules = RulesStore(memory)
+    rules.add("保留原规则", actor="user")
+    original = rules.list_entries()[0]
+    service.send(primary, MessageInput(request_id=uuid4().hex, content="请拟好规则修改"))
+    service.finish(service.claim("coordinate"), Action(
+        kind="propose_rules", previous_rule=original.text if edit else None, proposed_rules="盘后核实成交",
+    ))
+    card = service.snapshot(primary)["attentions"][0]
+    path = f"/api/bots/{primary}/attentions/{card['id']}/resolve"
+    approve = dict(request_id=uuid4().hex, expected_revision=card["revision"], decision="approve")
+    reject = {**approve, "request_id": uuid4().hex, "decision": "reject"}
+    write = RulesStore._write_ledger
+
+    def interrupt(*args, **kwargs):
+        if stage == "after_ledger":
+            write(*args, **kwargs)
+        raise OSError("injected approval failure")
+
+    with monkeypatch.context() as patch:
+        if stage in {"ledger", "after_ledger"}:
+            patch.setattr(RulesStore, "_write_ledger", interrupt)
+        else:
+            patch.setattr(BotService, "_store_sources" if stage == "sources" else "_remember", interrupt)
+        with pytest.raises(OSError, match="injected approval failure"):
+            client.post(path, json=approve)
+
+    committed = stage in {"after_ledger", "command"}
+    if committed:
+        assert rules.list_entries()[-1].text == "盘后核实成交"
+        # A later human edit must survive reconciliation of the earlier approval.
+        rules.replace(original.id, "用户再次编辑", actor="user")
+    else:
+        assert rules.list_entries() == [original]
+    version = rules.version()
+    reopened = BotService(data, memory)
+    cards = reopened.snapshot(primary)["attentions"]
+    if not committed:
+        assert cards[0]["state"] == "open"
+        if edit:
+            assert client.post(path, json=reject).status_code == 200
+            assert client.post(path, json=approve).status_code == 409
+            assert rules.list_entries() == [original]
+            return
+    else:
+        assert not any(c["id"] == card["id"] and c["state"] == "open" for c in cards)
+    response = client.post(path, json=approve)
+    assert response.status_code == 200
+    assert client.post(path, json=approve).json() == response.json()
+    assert client.post(path, json=reject).status_code == 409
+    assert len(rules.list_entries()) == (1 if edit else 2)
+    if committed:
+        assert rules.version() == version
+        assert rules.list_entries()[0].text == "用户再次编辑"
+    else:
+        assert rules.list_entries()[-1].text == "盘后核实成交"
