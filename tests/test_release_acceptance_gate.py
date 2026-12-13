@@ -901,3 +901,23 @@ def test_revenue_gap_only_exempts_a_labelled_instrument(suffix, valid):
     else:
         with pytest.raises(RuntimeError, match="no source"):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("period", "amount", "error"), [
+    ("2025-01-02 相对 2025-01-01", "2.00 元/股", None),
+    ("2025-01-01 相对 2025-01-02", "2 元/股", "dates"),
+    ("2025-01-02 相对 2025-01-01", "3 元/股", "amount"),
+    ("2025-01-02 相对 2025-01-01", "2 美元", "wrong unit"),
+])
+def test_report_subject_and_dated_price_difference_are_not_revenue(period, amount, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = ("## 002415 日K线及营收情况报告\n### 一、K线收盘价数据\n"
+            + detail["analysis"].partition("变动比例")[0]
+            + f"收盘价变动比较：{period} 上涨 {amount}，变动比例约 +10%，方向为上涨。\n"
+            + "### 二、全年营收比较\n未返回全年营收数据。")
+    set_report_body(detail, artifact, body)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)

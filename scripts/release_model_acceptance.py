@@ -282,7 +282,7 @@ def stated_price_change_amount(clause, price):
     return (prefix.groups(), amount) if amount and amount[2] in {"元", "元/股"} else None
 
 
-def report_clauses(text, expected):
+def report_clauses(text, expected, symbol):
     """Track heading scopes and return the boundaries of each price claim."""
     revenue_context = False
     revenue_heading = None
@@ -293,6 +293,9 @@ def report_clauses(text, expected):
         heading = re.match(r"^\s*(#{1,6})\s+", line)
         if heading:
             line = re.sub(r"^(?:[一二三四五六七八九十]+[、.]|\d+[、.)])\s*", "", line[heading.end():])
+            # Only a leading instrument in a heading identifies the subject.
+            # A number elsewhere (including one equal to the ticker) is still checked.
+            line = re.sub(rf"^{re.escape(symbol)}\s+(?=(?:日?K线|收盘价|行情))", "", line, flags=re.I)
             level = len(heading[1])
             if revenue_heading is not None and level <= revenue_heading:
                 revenue_heading = None
@@ -332,6 +335,17 @@ def report_clauses(text, expected):
             clause = _FORMULA_LABEL.sub("", clause)
             if not clause:
                 continue
+            difference = re.fullmatch(
+                rf"{_CLOSE}\s*(?:变动|变化)(?:比较|对比)?\s*:\s*({_DAY})\s*(?:相对|相比|较)\s*({_DAY})"
+                rf"\s*(上涨|下跌|上升|下降)\s*({_NUMBER})\s*({_QUOTE_UNIT})", clause, re.I)
+            if difference:
+                end_day, start_day, direction, amount, unit = difference.groups()
+                require((start_day, end_day) == tuple(day for day, _ in expected), "incorrect comparison dates")
+                require_close_unit(unit)
+                require(Decimal(amount) == abs(expected[1][1] - expected[0][1]), "incorrect price change amount")
+                # The amount was validated above. Carry the direction into the
+                # same consistency check as any other price assertion.
+                clause = "收盘价" + direction
             labelled = _CHANGE_LABEL.match(clause)
             explicit_close = re.search(_CLOSE, clause)
             if _REVENUE.search(clause):
@@ -533,7 +547,7 @@ def check_report(detail, artifact, receipt, *, missing):
     observed, remainder = dated_closes(body, expected, symbol)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
-    clauses = list(report_clauses(remainder, expected))
+    clauses = list(report_clauses(remainder, expected, symbol))
     check_close_change(clauses, expected)
     if missing:
         check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
