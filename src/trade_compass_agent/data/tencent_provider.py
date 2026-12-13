@@ -29,7 +29,8 @@ class TencentProvider:
     def get_instrument(self, symbol: str) -> Instrument:
         return Instrument(symbol=symbol, name=symbol, kind=infer_instrument_kind(symbol))
 
-    def get_bars(self, symbol: str, timeframe: str = "1d", limit: int = 120) -> list[Bar]:
+    def get_bars(self, symbol: str, timeframe: str = "1d", limit: int = 120, *,
+                 adjusted: bool = True) -> list[Bar]:
         if timeframe not in self.supported_timeframes:
             raise ProviderError(f"unsupported timeframe: {timeframe}")
         code = to_sina_code(symbol)
@@ -38,7 +39,7 @@ class TencentProvider:
         count = max(1, min(limit, 640 if daily else 320))
         if daily:
             url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
-            params = {"param": f"{code},day,,,{count},qfq"}
+            params = {"param": f"{code},day,,,{count},{'qfq' if adjusted else ''}"}
         else:
             url = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
             params = {"param": f"{code},{period},,{count}"}
@@ -70,7 +71,7 @@ class TencentProvider:
             if payload.get("code") != 0:
                 raise ProviderError(f"Tencent data error: {payload.get('code')}")
             data = (payload.get("data") or {}).get(code) or {}
-            key = "qfqday" if daily and data.get("qfqday") else period
+            key = "qfqday" if daily and adjusted and data.get("qfqday") else period
             rows = data.get(key) or []
             # An unadjusted 'day' series must not be labelled as forward-adjusted.
             adjusted = daily and key == "qfqday" and not is_index_symbol(symbol)

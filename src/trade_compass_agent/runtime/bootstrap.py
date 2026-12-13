@@ -174,6 +174,7 @@ def build_stable_system_prompt() -> str:
 
 def build_session_state(
     *,
+    scoped_memory_dir: Path | None = None,
     memory_dir: Path,
     skills: list[SkillInfo],
     skills_config: AgentSkillsConfig | None = None,
@@ -200,10 +201,10 @@ def build_session_state(
             parts.append(snapshot + MEMORY_AUTHORITY_FOOTER)
     else:
         from trade_compass_agent.memory.memory_store import MemoryStore
-        fallback = MemoryStore(memory_dir).format_for_system_prompt()
+        fallback = MemoryStore(scoped_memory_dir or memory_dir).format_for_system_prompt()
         if fallback:
             parts.append(fallback)
-    memory_snippets = bootstrap_memory_context(memory_dir)
+    memory_snippets = bootstrap_memory_context(scoped_memory_dir or memory_dir)
     if memory_snippets:
         parts.append(build_memory_context_block(memory_snippets))
     if trading_policy.strip():

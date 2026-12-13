@@ -105,7 +105,7 @@ class JobReflection:
         """Resolve all pending reflections for a job.
 
         The resolver may also return a checkpoint for the next attempt, or None to skip.
-        If no resolve_fn, reflections are auto-resolved with empty actuals.
+        Without a resolver, pending records remain available for a future attempt.
         """
         pending_path = self._job_dir(job_id) / "pending.jsonl"
         with ExitStack() as stack:
@@ -132,18 +132,20 @@ class JobReflection:
             filtered = {k: v for k, v in raw.items() if k in _pending_fields}
             pending = PendingReflection(**filtered)
 
-            if resolve_fn:
-                result = resolve_fn(pending)
-                if result is None:
-                    remaining.append(line)
-                    continue
-                if isinstance(result, DeferredReflection):
-                    remaining.append(json.dumps({**raw, "deferred": asdict(result)}, ensure_ascii=False))
-                    continue
-                actuals, lesson = result
-            else:
-                actuals, lesson = {}, f"Auto-resolved: {pending.summary}"
+            from trade_compass_agent.runtime.report_contract import incomplete
 
+            workflow = pending.predictions.get("workflow", {})
+            if resolve_fn is None or workflow.get("degraded") or incomplete(workflow.get("verification")):
+                remaining.append(line)
+                continue
+            result = resolve_fn(pending)
+            if result is None:
+                remaining.append(line)
+                continue
+            if isinstance(result, DeferredReflection):
+                remaining.append(json.dumps({**raw, "deferred": asdict(result)}, ensure_ascii=False))
+                continue
+            actuals, lesson = result
             feedback_actuals = actuals
             if mem_store is not None and config is not None:
                 gov = config.memory.governance

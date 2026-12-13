@@ -213,7 +213,9 @@ class ScheduledAgentSession:
                         store._commit_guard = guard_execution
                 turn_options = {"is_cancelled": cancelled}
                 dated_prompt = (f"本次任务日期：{self.run_date.isoformat()}（{self.config.scheduler.timezone}）。"
-                                "本任务的今天及本周均以此日期为基准，工具取回时间不改变归档日。\n\n" + prompt)
+                                "本任务的今天及本周均以此日期为基准，工具取回时间不改变归档日。"
+                                + (f"本次独立执行标识：{self.run_id}。历史运行的工具结果不能替代本次取数。"
+                                   if self.run_id else "") + "\n\n" + prompt)
                 replay = self.review_period is not None and self.review_period.replay_sources is not None
                 request = dated_prompt if replay else wrap_scheduler_prompt(dated_prompt)
                 response = agent.run_turn(request, session_id=self.session_id,

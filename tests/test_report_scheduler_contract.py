@@ -85,9 +85,10 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
     assert calls == ["get_bars"]
     assert publication_tasks == []
     assert any(SCHEDULER_OUTPUT_RULES in p and task in p for p in execution_prompts)
-    required_guidance = ("数字对应的对象、指标和单位", "按最终正文逐项核对",
-                         "逐项检查标题、正文和来源注释", "保留指定的对照对象",
-                         "达到次数上限后不再请求该工具", "改动查询参数也算再次调用",
+    required_guidance = ("每轮都必须在报告末尾单独声明本轮状态",
+                         "正文不得引用状态行、标签或字段名", "数据依据也只列这些日期和指标", "标题、正文、表格和来源说明均只写指定对象", "保留任务要求的对照对象",
+                         "数字对应的对象、指标和单位", "按最终正文逐项核对",
+                         "在相关数字旁用 [工具名] 标注来源", "达到次数上限后不再请求该工具", "改动查询参数也算再次调用",
                          "即使正文已经说明缺口，也必须将对应项目写入 missing_data")
     assert all(all(rule in p for rule in required_guidance) for p in execution_prompts if task in p)
 

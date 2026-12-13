@@ -74,8 +74,8 @@ test('mobile layouts preserve drafts and connection across themes, narrow screen
       await capture(`${theme}-sessions.png`);
       await phone.getByRole('button', { name: '任务消息', exact: true }).click();
       await expect(phone.getByRole('button', { name: '任务消息', exact: true })).toHaveAttribute('aria-current', 'page');
-      await expect(phone.getByText('结果不完整', { exact: true })).toBeVisible();
-      await expect(phone.getByRole('button', { name: '查看任务详情：收盘复盘未完成', exact: true })).toHaveAccessibleDescription('结果不完整');
+      await expect(phone.getByText('部分完成', { exact: true })).toBeVisible();
+      await expect(phone.getByRole('button', { name: '查看任务详情：收盘复盘未完成', exact: true })).toHaveAccessibleDescription('部分完成');
       await capture(`${theme}-notices.png`);
       await phone.getByRole('button', { name: '查看任务详情：盘前观察清单', exact: true }).click();
       await expect(phone.getByRole('dialog')).toContainText('保留尚未确认的判断');

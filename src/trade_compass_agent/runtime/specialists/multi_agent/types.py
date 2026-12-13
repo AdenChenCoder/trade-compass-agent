@@ -48,6 +48,17 @@ class MultiAgentRunResult:
     warnings: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class ResearchInputs:
+    """Explicit frozen inputs for controlled research comparisons, never live state."""
+
+    research_context: str
+    decision_context: str
+    policy_context: str
+    registry: Any
+    frozen_receipts: tuple[dict[str, Any], ...] = ()
+
+
 class CoordinationStrategy(Protocol):
     name: str
 

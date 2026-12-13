@@ -308,3 +308,28 @@ def test_agent_morning_plan_can_fetch_needed_data_with_read_only_tools(tmp_path,
     assert "l5_top_signals" in prompt
     assert "sector analysis" in prompt
     assert len(prompt) < 7000
+
+
+def test_completed_report_survives_reflection_io_failure(tmp_path, monkeypatch, caplog):
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    db = config.data_dir / "scheduler.db"
+    executor = JobExecutor(config, SqliteRunStore(db))
+    job = JobDefinition(id="probe", name="probe", description="", schedule="", agent_session="probe",
+                        workflow_id="morning_plan", trading_day_only=False)
+    attempts = []
+
+    def workflow(*args, **kwargs):
+        attempts.append(kwargs["run_id"])
+        return {"run_id": kwargs["run_id"], "data": {"analysis": "完整的盘前分析"}}
+
+    def fail(*args, **kwargs):
+        raise OSError("sensitive storage detail")
+
+    monkeypatch.setattr("trade_compass_agent.runtime.workflows.engine.run_workflow_asset_by_id", workflow)
+    monkeypatch.setattr(executor.reflection, "store_pending", fail)
+    run = asyncio.run(executor.execute(job, trigger="cli"))
+    saved = SqliteRunStore(db).get_run(run.id)
+    assert attempts == [run.id]
+    assert run.status == saved.status == "completed" and not saved.error
+    assert "完整的盘前分析" in saved.message
+    assert "OSError" in caplog.text and "sensitive storage detail" not in caplog.text

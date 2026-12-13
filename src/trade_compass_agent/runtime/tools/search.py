@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import math
 import os
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Any
+
+from trade_compass_agent.runtime.tools.search_cooldown import SearchCooldown, SearchRateLimited, cooldown_status
 
 from trade_compass_agent.data.network import (
     extend_no_proxy_for_eastmoney,
@@ -204,22 +207,26 @@ def tool_search_stock_news(stack: MarketStack, *, symbol: str, limit: int = 10) 
         resp.raise_for_status()
         text = resp.text.strip().strip("();")
         data = json.loads(text)
+        result = data.get("result") if isinstance(data, dict) and data.get("code", 0) in (0, "0") else None
+        articles_raw = result.get("cmsArticleWebOld") if isinstance(result, dict) else None
+        if isinstance(articles_raw, dict):
+            articles_raw = articles_raw.get("list")
+        if not isinstance(articles_raw, list) or any(not isinstance(item, dict) for item in articles_raw):
+            raise ValueError("新闻来源返回格式不完整")
     except Exception as exc:
         return json.dumps(
             {"symbol": symbol, "news": [], "error": short_error_message(exc)},
             ensure_ascii=False,
         )
 
-    articles_raw = data.get("result", {}).get("cmsArticleWebOld", [])
-    if isinstance(articles_raw, dict):
-        articles_raw = articles_raw.get("list", [])
-
     articles: list[dict] = []
     for item in articles_raw[:limit]:
+        published_at = str(item.get("date") or "").strip()
         articles.append({
             "title": str(item.get("title", "")).strip(),
             "summary": str(item.get("content", "")).strip()[:200],
-            "time": str(item.get("date", "")).strip(),
+            "time": published_at,
+            "published_at": published_at,
             "source": str(item.get("mediaName", "")).strip(),
             "url": str(item.get("url", "")).strip(),
         })
@@ -232,40 +239,28 @@ def tool_search_stock_news(stack: MarketStack, *, symbol: str, limit: int = 10) 
 
 def tool_search_announcements(stack: MarketStack, *, symbol: str, limit: int = 8) -> str:
     """Fetch recent company announcements via Eastmoney announcement API."""
-    import requests
+    from trade_compass_agent.data.announcements import announcement_page, document_url
 
     if not symbol.strip():
         return json.dumps({"error": "symbol required"}, ensure_ascii=False)
 
-    url = "https://np-anotice-stock.eastmoney.com/api/security/ann"
-    params = {
-        "sr": "-1",
-        "page_size": str(limit),
-        "page_index": "1",
-        "ann_type": "SHA,SZA",
-        "client_source": "web",
-        "f_node": "0",
-        "s_node": "0",
-        "stock_list": symbol.strip(),
-    }
-
     try:
-        rate_limit_domain(url)
-        resp = requests.get(url, params=params, headers=_EM_HEADERS, timeout=6)
-        resp.raise_for_status()
-        data = resp.json()
+        rows = announcement_page(symbol.strip(), size=limit, page=1)["list"]
     except Exception as exc:
         return json.dumps(
             {"symbol": symbol, "announcements": [], "error": short_error_message(exc)},
             ensure_ascii=False,
         )
 
-    items_raw = data.get("data", {}).get("list", [])
     items: list[dict] = []
-    for ann in items_raw[:limit]:
+    for ann in rows[:limit]:
+        if not isinstance(ann, dict):
+            continue
+        url = document_url(str(ann.get("art_code") or ""))
         items.append({
             "title": str(ann.get("title", "")).strip(),
             "time": str(ann.get("notice_date", "")).strip()[:16],
+            **({"url": url} if url else {}),
         })
 
     return json.dumps(
@@ -274,39 +269,47 @@ def tool_search_announcements(stack: MarketStack, *, symbol: str, limit: int = 8
     )
 
 
-def tool_web_search(*, query: str, limit: int = 5) -> str:
+def tool_web_search(*, query: str, limit: int = 5, data_dir: Path | None = None) -> str:
     """Free web search by default; paid providers require an explicit choice."""
     provider = os.getenv("WEB_SEARCH_PROVIDER", "auto").strip().lower()
     if provider == "deepseek":
         api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-        return _web_search_deepseek(query=query, limit=limit, api_key=api_key)
+        return _paid_web_search("deepseek", _web_search_deepseek, query, limit, api_key, data_dir)
     api_key = os.getenv("TAVILY_API_KEY", "").strip()
     if provider == "tavily" and api_key:
-        return _web_search_tavily(query=query, limit=limit, api_key=api_key)
+        return _paid_web_search("tavily", _web_search_tavily, query, limit, api_key, data_dir)
     if provider == "tavily":
         return json.dumps({"query": query, "error": "TAVILY_API_KEY not configured", "results": []}, ensure_ascii=False)
     if provider not in {"auto", "free", ""}:
         return json.dumps({"query": query, "error": f"Unknown WEB_SEARCH_PROVIDER: {provider}", "results": []}, ensure_ascii=False)
     import time
     deadline = time.monotonic() + 12
-    result = _web_search_ddg(query=query, limit=limit, deadline=deadline)
+    state = {"data_dir": data_dir} if data_dir is not None else {}
+    result = _web_search_ddg(query=query, limit=limit, deadline=deadline, **state)
     payload = json.loads(result)
     if payload.get("error"):
         try:
-            return _web_search_news(query=query, limit=limit, deadline=deadline)
+            news = json.loads(_web_search_news(query=query, limit=limit, deadline=deadline, **state))
+            if statuses := payload.get("source_failures"):
+                news["source_failures"] = statuses
+            return json.dumps(news, ensure_ascii=False)
+        except SearchRateLimited as exc:
+            payload.setdefault("source_failures", []).append(cooldown_status("google_news", exc.retry_at, request_skipped=exc.request_skipped))
         except Exception as exc:
             payload["error"] += "; news search: " + short_error_message(exc)
+            payload.setdefault("source_failures", []).append(_search_failure("google_news", exc))
         fallback = os.getenv("WEB_SEARCH_FALLBACK_PROVIDER", "").strip().lower()
         if not fallback:
             return json.dumps(payload, ensure_ascii=False)
         if fallback != "deepseek":
             payload["error"] += f"; Unknown WEB_SEARCH_FALLBACK_PROVIDER: {fallback}"
             return json.dumps(payload, ensure_ascii=False)
-        fallback_payload = json.loads(_web_search_deepseek(
-            query=query, limit=limit, api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+        fallback_payload = json.loads(_paid_web_search(
+            "deepseek", _web_search_deepseek, query, limit, os.getenv("DEEPSEEK_API_KEY", "").strip(), data_dir,
         ))
         fallback_payload["fallback_from"] = "free"
         fallback_payload["fallback_reason"] = payload["error"]
+        fallback_payload["source_failures"] = [*payload.get("source_failures", []), *fallback_payload.get("source_failures", [])]
         if fallback_payload.get("results") and not fallback_payload.get("error"):
             fallback_payload["data_status"] = "fallback"
             fallback_payload["warnings"] = [
@@ -316,7 +319,36 @@ def tool_web_search(*, query: str, limit: int = 5) -> str:
     return result
 
 
-def _web_search_news(*, query: str, limit: int, deadline: float) -> str:
+def _paid_web_search(provider, call, query, limit, api_key, data_dir):
+    import time
+    from types import SimpleNamespace
+
+    cooldown = SearchCooldown(data_dir, provider)
+    result = None
+
+    def send():
+        nonlocal result
+        result = json.loads(call(query=query, limit=limit, api_key=api_key))
+        retry_after = result.get("retry_after")
+        return SimpleNamespace(status_code=result.get("http_status"), headers={"Retry-After": retry_after})
+
+    try:
+        cooldown.request(send, deadline=time.monotonic() + 12)
+    except SearchRateLimited as exc:
+        payload = result or {"query": query, "provider": provider, "error": "搜索来源仍在冷却，未发起请求（HTTP 429）。"}
+        payload.update(results=[], data_status="unavailable", http_status=429,
+                       source_failures=[cooldown_status(provider, exc.retry_at, request_skipped=exc.request_skipped)])
+        return json.dumps(payload, ensure_ascii=False)
+    if result.get("error"):
+        status = result.get("http_status")
+        result["source_failures"] = [{
+            "provider": provider, "code": result.pop("error_code", "provider_error"),
+            **({"http_status": status} if type(status) is int else {}),
+        }]
+    return json.dumps(result, ensure_ascii=False)
+
+
+def _web_search_news(*, query: str, limit: int, deadline: float, data_dir: Path | None = None) -> str:
     """Free news-only fallback. Its narrower scope is explicit to every consumer."""
     import html
     import re
@@ -334,9 +366,12 @@ def _web_search_news(*, query: str, limit: int, deadline: float) -> str:
     proxy = _web_search_proxy()
 
     def fetch():
-        response = requests.get("https://news.google.com/rss/search", params=params,
-            timeout=(min(1.5, remaining), min(3, remaining)),
-            proxies={"http": proxy, "https": proxy} if proxy else None)
+        response = SearchCooldown(data_dir, "google_news").request(
+            lambda: requests.get("https://news.google.com/rss/search", params=params,
+                timeout=(min(1.5, remaining), min(3, remaining)),
+                proxies={"http": proxy, "https": proxy} if proxy else None),
+            deadline=deadline,
+        )
         response.raise_for_status()
         return response.content
 
@@ -413,6 +448,7 @@ def _web_search_deepseek(*, query: str, limit: int, api_key: str) -> str:
             "query": query,
             "provider": "deepseek",
             "error": f"DeepSeek search failed: {short_error_message(RuntimeError(safe_message))}",
+            "error_code": _search_failure("deepseek", exc)["code"],
             "data_status": "unavailable",
             "results": [],
         }
@@ -473,11 +509,15 @@ def _web_search_tavily(*, query: str, limit: int, api_key: str) -> str:
         if not results:
             raise ValueError("no usable search results")
     except Exception as exc:
+        response = getattr(exc, "response", None)
         return json.dumps(
             {
                 "error": f"Tavily search failed: {short_error_message(exc)}",
                 "query": query,
                 "provider": "tavily",
+                "error_code": _search_failure("tavily", exc)["code"],
+                **({"http_status": response.status_code, "retry_after": response.headers.get("Retry-After")}
+                   if response is not None else {}),
                 "results": [],
             },
             ensure_ascii=False,
@@ -509,7 +549,31 @@ def _web_search_proxy() -> str | None:
     return proxies.get("https") or proxies.get("all") or proxies.get("http")
 
 
-def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None) -> str:
+def _search_failure(source, error):
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    detail = str(error).lower()
+    code = ("timeout" if isinstance(error, TimeoutError) or "timed out" in detail
+            else "empty_results" if "no results" in detail or "no usable" in detail
+            else "http_error" if type(status) is int else "provider_error")
+    return {"provider": source, "code": code, **({"http_status": status} if type(status) is int else {})}
+
+
+def _observe_search_engines(ddgs, cooldown, deadline):
+    get_engines = ddgs._get_engines
+
+    def observed(*args, **kwargs):
+        engines = get_engines(*args, **kwargs)
+        for engine in engines:
+            request = engine.http_client.request
+            def checked(*a, request=request, **kw):
+                return cooldown.request(lambda: request(*a, **kw), deadline=deadline)
+            engine.http_client.request = checked
+        return engines
+
+    ddgs._get_engines = observed
+
+
+def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None, data_dir: Path | None = None) -> str:
     import time
 
     try:
@@ -519,6 +583,7 @@ def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None) ->
         return json.dumps({"error": "ddgs search dependency missing; reinstall trade-compass-agent", "query": query}, ensure_ascii=False)
 
     failures: list[str] = []
+    statuses = []
     deadline = min(deadline or float("inf"), time.monotonic() + 8)
     # Separate attempts preserve successful results even when another engine fails.
     for backend in ("brave", "duckduckgo", "yahoo", "google"):
@@ -526,13 +591,20 @@ def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None) ->
         if backend not in ENGINES.get("text", {}):
             failures.append(f"{backend}: backend unavailable")
             continue
+        cooldown = SearchCooldown(data_dir, backend)
+        if retry_at := cooldown.active_until():
+            statuses.append(cooldown_status(backend, retry_at, request_skipped=True))
+            failures.append(f"{backend}: request skipped during rate-limit cooldown")
+            continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            statuses.append({"provider": backend, "code": "timeout"})
             failures.append("search time budget exhausted")
             break
         try:
             def fetch(backend=backend):
                 with DDGS(timeout=min(2, remaining), proxy=_web_search_proxy()) as ddgs:
+                    _observe_search_engines(ddgs, cooldown, deadline)
                     region = "cn-zh" if any("\u4e00" <= ch <= "\u9fff" for ch in query) else "us-en"
                     return list(ddgs.text(query, max_results=limit, backend=backend, region=region))
 
@@ -549,10 +621,18 @@ def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None) ->
                        "fetched_at": datetime.now(timezone.utc).isoformat()}
             if failures:
                 payload["warnings"] = failures
+            if statuses:
+                payload["source_failures"] = statuses
             return json.dumps(payload, ensure_ascii=False)
         except Exception as exc:
+            retry_at = cooldown.active_until()
+            if retry_at:
+                statuses.append(cooldown_status(backend, retry_at, request_skipped=not cooldown.received_rate_limit))
+            else:
+                statuses.append(_search_failure(backend, exc))
             failures.append(f"{backend}: {short_error_message(exc)}")
-    return json.dumps({"error": "Web search unavailable: " + "; ".join(failures), "query": query, "results": []}, ensure_ascii=False)
+    return json.dumps({"error": "Web search unavailable: " + "; ".join(failures), "query": query, "results": [],
+                       "data_status": "unavailable", "source_failures": statuses}, ensure_ascii=False)
 
 
 def _fetch_cls_flash(limit: int) -> list[dict]:

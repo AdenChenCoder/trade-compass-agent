@@ -1,0 +1,35 @@
+id: research_tracking
+version: 2
+name: Research Tracking
+description: Verify a bounded research request against dated evidence.
+owner: research
+inputs:
+  required: [as_of, run_id, check]
+steps:
+  - id: research
+    type: tool
+    uses: tool:builtin.agent_research_check
+    timeout_seconds: 3600
+    with:
+      job_id: research_tracking
+      as_of: "{inputs.as_of}"
+      run_id: "{inputs.run_id}"
+      upstream:
+        check: "{inputs.check}"
+    primary_output: true
+output_schema: src/trade_compass_agent/workflows/schemas/workflow_output.schema.json
+persistence:
+  kind: jsonl
+  path_template: data/workflows/{workflow_id}/{date}.jsonl
+  retention_days: 3650
+risk_policy:
+  may_recommend_trade: false
+  produces_broker_order: false
+timeout_seconds: 3600
+retry_policy:
+  max_retries: 0
+  backoff_seconds: 0
+degradation_policy:
+  on_failure: fail
+  on_partial_data: emit_with_warnings
+evaluation_hooks: []

@@ -324,7 +324,10 @@ def test_intraday_scheduler_runs_real_workflow_agent_and_keeps_receipts(stack, m
 
     clock = [NOW]
     monkeypatch.setattr(portfolio_tools, "_market_now", lambda: clock[0])
-    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda: True)
+    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda day=None: True)
+    # Live rankings must not introduce unrelated candidates into this single-order fixture.
+    monkeypatch.setattr("trade_compass_agent.data.fund_flow.tool_get_fund_flow",
+                        lambda **kwargs: {"main_force_top": [{"symbol": "000001", "net_inflow_yi": -1.0}]})
     stack.provider.get_bars = lambda *a, **kw: [quote(timestamp=clock[0])]
     AutonomousTradingStore(stack.config.data_dir).set_enabled(True)
     clients = []

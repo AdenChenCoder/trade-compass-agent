@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import shutil
-import threading
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -12,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from trade_compass_agent.llm.providers import ChatMessage
+from trade_compass_agent.concurrency import file_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,8 @@ class SessionMessageRecord:
     @property
     def displayable(self) -> bool:
         return _displayable_message(self.role, self.name, self.context_only)
+    message_id: str | None = None
+    metadata: dict = field(default_factory=dict)
 
     def to_chat_message(self) -> ChatMessage:
         return ChatMessage(
@@ -97,19 +99,16 @@ class SessionStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self._ensure_dir()
-        self._session_locks: dict[str, threading.Lock] = {}
-        self._locks_lock = threading.Lock()
 
-    def _get_session_lock(self, session_id: str) -> threading.Lock:
-        with self._locks_lock:
-            if session_id not in self._session_locks:
-                self._session_locks[session_id] = threading.Lock()
-            return self._session_locks[session_id]
+    def _get_session_lock(self, session_id: str):
+        return file_transaction(self.path / ".locks" / f"{self._file(session_id).name}.lock")
 
     def _ensure_dir(self) -> None:
         self.path.mkdir(parents=True, exist_ok=True)
 
     def _file(self, session_id: str) -> Path:
+        if not session_id or Path(session_id).name != session_id or "\\" in session_id:
+            raise ValueError("Invalid session ID")
         return self.path / f"{session_id}.jsonl"
 
     def _context_file(self, session_id: str) -> Path:
@@ -149,6 +148,12 @@ class SessionStore:
             record["context_only"] = True
         if include_reasoning and message.reasoning_content:
             record["reasoning_content"] = message.reasoning_content
+        if message.message_id:
+            record["message_id"] = message.message_id
+        if message.metadata:
+            record["metadata"] = message.metadata
+        if message.verification:
+            record["verification"] = message.verification
         return record
 
     def _write_records(
@@ -178,6 +183,10 @@ class SessionStore:
         os.replace(temp_path, file_path)
 
     def load(self, session_id: str) -> AgentSession | None:
+        with self._get_session_lock(session_id):
+            return self._load(session_id)
+
+    def _load(self, session_id: str) -> AgentSession | None:
         file_path = self._file(session_id)
         if not file_path.exists():
             return None
@@ -219,6 +228,8 @@ class SessionStore:
                     turn_id=raw.get("turn_id") if isinstance(raw.get("turn_id"), str) else None,
                     activity=raw.get("activity") if isinstance(raw.get("activity"), dict) else None,
                     context_only=raw.get("context_only") is True,
+                    message_id=raw.get("message_id"),
+                    metadata=raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {},
                 )
             )
         return AgentSession(
@@ -293,6 +304,8 @@ class SessionStore:
                             turn_id=raw.get("turn_id") if isinstance(raw.get("turn_id"), str) else None,
                             activity=raw.get("activity") if isinstance(raw.get("activity"), dict) else None,
                             context_only=raw.get("context_only") is True,
+                            message_id=raw.get("message_id"),
+                            metadata=raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {},
                         )
                     )
                 total_messages += 1
@@ -346,6 +359,8 @@ class SessionStore:
                     activity=raw.get("activity") if isinstance(raw.get("activity"), dict) else None,
                     context_only=raw.get("context_only") is True,
                     reasoning_content=str(raw.get("reasoning_content") or ""),
+                    message_id=raw.get("message_id"),
+                    metadata=raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {},
                 )
             )
         return messages
@@ -410,6 +425,22 @@ class SessionStore:
                 # checkpoint makes the next turn safely rebuild from it.
                 logger.exception("Failed to append model context for %s", session.session_id)
                 context_file.unlink(missing_ok=True)
+
+    def append_once(self, session_id: str, message: SessionMessageRecord) -> bool:
+        """Publish a stable message once, including after a lost DB acknowledgement."""
+        if not message.message_id:
+            raise ValueError("append_once requires a stable message_id")
+        with self._get_session_lock(session_id):
+            session = self.get_or_create(session_id)
+            existing = next((m for m in session.messages if m.message_id == message.message_id), None)
+            if existing:
+                if (existing.role, existing.content, existing.metadata) != (message.role, message.content, message.metadata):
+                    raise ValueError("Message ID already belongs to different content")
+                return False
+            if message.timestamp is not None and message.timestamp.tzinfo is not None:
+                message.timestamp = message.timestamp.astimezone().replace(tzinfo=None)
+            self.append(session, message)
+            return True
 
     def replace_context(
         self,
@@ -568,13 +599,15 @@ class SessionStore:
         return True
 
     def list_recent(self, limit: int = 20, *, exclude_prefix: str | None = None,
-                    before: tuple[str, str] | None = None) -> list[SessionSummary]:
+                    before: tuple[str, str] | None = None, exclude_session_ids: set[str] | None = None) -> list[SessionSummary]:
         if limit < 1:
             return []
         self._ensure_dir()
         summaries: list[SessionSummary] = []
         for file_path in self.path.glob("*.jsonl"):
             session_id = file_path.stem
+            if exclude_session_ids and session_id in exclude_session_ids:
+                continue
             if exclude_prefix and session_id.startswith(exclude_prefix):
                 continue
             session = self.load(session_id)

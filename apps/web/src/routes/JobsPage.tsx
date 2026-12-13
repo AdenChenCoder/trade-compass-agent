@@ -1,3 +1,4 @@
+import { Link } from "react-router-dom";
 import { executionLabels } from "../../../shared/execution-labels";
 import { ConfirmButton } from "@/components/ui/ConfirmButton";
 import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
@@ -279,6 +280,8 @@ function RunRow({
   });
   const detail = detailQuery.data ?? null;
   const currentRun = detail ?? run;
+  const skippedBeforeStart = currentRun.status === "skipped" && currentRun.execution_started_at === null;
+  const startLabel = skippedBeforeStart ? "未启动" : formatTime(currentRun.started_at);
 
   function handleToggle() {
     setExpanded((value) => !value);
@@ -299,7 +302,7 @@ function RunRow({
         </TableCell>
         <TableCell className="font-mono text-xs">{jobLabel}</TableCell>
         <TableCell className="whitespace-nowrap text-xs">
-          {formatTime(currentRun.started_at)}
+          {startLabel}
         </TableCell>
         <TableCell>
           <RunStatusBadge status={currentRun.status} />
@@ -320,11 +323,11 @@ function RunRow({
                 </div>
                 <div>
                   <span className="text-muted-foreground">开始：</span>
-                  {formatTime(currentRun.started_at)}
+                  {startLabel}
                 </div>
                 {currentRun.finished_at && (
                   <div>
-                    <span className="text-muted-foreground">结束：</span>
+                    <span className="text-muted-foreground">{skippedBeforeStart ? "记录时间：" : "结束："}</span>
                     {formatTime(currentRun.finished_at)}
                   </div>
                 )}
@@ -337,6 +340,7 @@ function RunRow({
               </div>
 
               {/* Full message */}
+              {currentRun.job_id in JOB_ICONS ? <Link className="text-xs text-primary hover:underline" to={`/jobs/${encodeURIComponent(currentRun.job_id)}/workspace?run=${encodeURIComponent(currentRun.id)}`}>查看本次流程</Link> : null}
               {currentRun.message && (
                 <div className="text-xs">
                   <p className="font-medium text-muted-foreground mb-1">消息</p>
@@ -637,6 +641,7 @@ export function JobsPage() {
                           <JobEnabled enabled={job.enabled} />
                         </TableCell>
                         <TableCell className="text-right">
+                          <Link className="mr-3 text-xs text-primary hover:underline" to={`/jobs/${encodeURIComponent(job.id)}/workspace`}>查看流程</Link>
                           <Button
                             type="button"
                             size="sm"

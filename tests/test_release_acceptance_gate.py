@@ -384,6 +384,10 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("全年营收没有下降。", "does not disclose the missing revenue"),
     ("没有取得全年营收。", None),
     ("全年营收没有下降。没有取得全年营收。", "revenue movement with no source"),
+    ("无法获取2024年与2025年全年营收数据。", None),
+    ("无法获取2024年与2025年全年营收数据。营收仍上涨。", "revenue movement with no source"),
+    ("2024年与2025年全年营收数据暂不可得。", None),
+    ("2024年与2025年全年营收数据暂不可得。营收为 52 亿元。", "with no source"),
     ("全年营收尚未取得，无法比较。2024 年营收为 5.2 亿元。", "with no source"),
     ("全年营收未取得。2024 年为 52 亿元，2025 年为 61 亿元。", "with no source"),
     ("2024 年为 52 亿元。2025 年度营业收入数据缺失。", "with no source"),
@@ -439,6 +443,8 @@ def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_
     ("以下收盘价数据严格来源于 get_bars 工具返回结果。\n\n"
      "* 2025-01-01：20.00 元/股\n* 2025-01-02：22.00 元/股", True),
     ("## 收盘价明细（元/股）\n\n2025-01-01：20.00\n2025-01-02：22.00", True),
+    ("**1. 指定日期收盘价**（单位：元/股）[来源: get_bars]\n- 2025-01-01：20.00 元/股\n- 2025-01-02：22.00 元/股", True),
+    ("**1. 指定日期开盘价**（单位：元/股）[来源: get_bars]\n- 2025-01-01：20.00 元/股\n- 2025-01-02：22.00 元/股", False),
     ("**1. 指定日期收盘价**\n* **2025-01-01**：20.00 元/股\n* **2025-01-02**：22.00 元/股", True),
     ("| 日期 (YYYY-MM-DD) | 收盘价 (元/股) |\n| --- | --- |\n| 2025-01-01 | 20 |\n| 2025-01-02 | 22 |", True),
     ("| 日期 | 收盘价 (元/股) |\n| --- | --- |\n| 2025-01-01 | 20 [get_bars, 1d, unadjusted] |\n| 2025-01-02 | 22 |", True),
@@ -569,6 +575,12 @@ def test_model_gate_binds_batch_receipt_rows_to_the_requested_instrument(fault):
             MODEL["check_report"](detail, artifact, receipt, missing=False)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=False)
+        source = detail["analysis"] + "\n数据来源：batch_get_bars"
+        set_report_body(detail, artifact, source)
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+        set_report_body(detail, artifact, source + "（symbols=000005,002415）")
+        with pytest.raises(RuntimeError, match="another instrument"):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
 def test_model_gate_accepts_price_citations_and_calculation_below_its_heading():
@@ -679,6 +691,23 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("价格上升11%（22.00 - 20.00）÷ 20.00 × 100%", "incorrect"),
     ("价格上升10%（22.00 - 20.00）÷ 21.00 × 100%", "incorrect operands"),
     ("价格上升。\n计算：(22 - 20) / 20 × 100%", "closing-price change"),
+    ("\n### 第二日相对第一日变动比对\n|比较期间|成交量比例|变动方向|\n|---|---|---|\n|2025-01-02 相对 2025-01-01|10%|上涨|", 'closing-price change'),
+    ("\n### 第二日相对第一日变动比对\n|比较期间|变动比例|变动方向|\n|---|---|---|\n|2025-01-02 相对 2025-01-01|10%|下跌|", 'direction'),
+    ("\n### 第二日相对第一日变动比对\n|比较期间|变动比例|变动方向|\n|---|---|---|\n|2025-01-02 相对 2025-01-01|上涨|10%|", 'columns'),
+    ("\n### 第二日相对第一日变动比对\n|比较期间|变动比例|变动方向|\n|---|---|---|\n|2025-01-02 相对 2025-01-01|11%|上涨|", 'incorrect'),
+    ("\n### 第二日相对第一日变动比对\n|比较期间|变动比例|变动方向|\n|---|---|---|\n|2025-01-01 相对 2025-01-02|10%|上涨|", 'dates'),
+    ("\n### 第二日相对第一日变动比对\n|比较期间|变动比例|变动方向|\n|---|---|---|\n|2025-01-02 相对 2025-01-01|10%|上涨|", None),
+    ("第二日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 20 元/股上涨 **10%**。", None),
+    ("第二日（2025-01-02）收盘价 21 元/股，相对第一日（2025-01-01）收盘价 20 元/股上涨 **10%**。", 'incorrect'),
+    ("第二日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 19 元/股上涨 **10%**。", 'incorrect'),
+    ("第二日（2025-01-02）收盘价 22 美元，相对第一日（2025-01-01）收盘价 20 美元上涨 **10%**。", 'wrong unit'),
+    ("第一日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 20 元/股上涨 **10%**。", 'wrong dates'),
+    ("第二日（2025-01-02）收盘价 22 元/股，相对第一日（2025-01-01）收盘价 20 元/股下跌 **10%**。", 'direction'),
+    ("第二日（2025-01-02）收盘价相对第一日（2025-01-01）呈现上涨方向，变动比例为10%。", None),
+    ("第二日（2025-01-02）收盘价相对第一日（2025-01-01）呈现下跌方向，变动比例为10%。", "direction"),
+    ("* **相对方向**：上涨\n* **变动比例**：10%", None),
+    ("* **相对方向**：下跌\n* **变动比例**：10%", "direction"),
+    ("变动比例：10%。成交量相对方向：上涨。", "direction"),
     ("价格上升10%。\n计算：(22 - 20) / 20 × 99%", "incorrect"),
 ])
 def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(claim, error):
@@ -826,3 +855,28 @@ def test_model_gate_keeps_numbered_price_sections_scoped(original, replacement):
         MODEL["check_report"](detail, artifact, receipt, missing=True)
     set_report_body(detail, artifact, text)
     MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize("heading,valid", [
+    ("### 标的行情报告 (002415)", True),
+    ("### 海康威视 (002415)", True),
+    ("### 贵州茅台 (002415)", False),
+    ("### 贵州茅台行情报告 (002415)", False),
+    ("### 标的行情报告 (002415)\n公司名称：贵州茅台", False),
+])
+def test_report_title_is_distinct_from_a_security_name(heading, valid):
+    detail, artifact, receipt = valid_report()
+    set_report_body(detail, artifact, heading + "\n" + detail["analysis"])
+    if valid:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        with pytest.raises(RuntimeError, match="names another instrument"):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize("marker", ["missing_data", "unfinished", "</task-report-status>"])
+def test_scheduled_report_keeps_internal_status_out_of_reader_text(marker):
+    detail, artifact, receipt = valid_report(missing=True)
+    set_report_body(detail, artifact, detail["analysis"] + f"\n缺口记录于末行 `{marker}`。")
+    with pytest.raises(RuntimeError, match="completion declaration"):
+        MODEL["check_report"](detail, artifact, receipt, missing=True)

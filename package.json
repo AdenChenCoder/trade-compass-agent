@@ -1,4 +1,8 @@
 {
   "name": "trade-compass-agent-workspace",
-  "private": true
+  "private": true,
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "react": "19.3.1"
+  }
 }

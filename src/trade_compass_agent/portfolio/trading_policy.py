@@ -48,8 +48,8 @@ class AutonomousTradingStore:
         return enabled
 
 
-def require_single_account(data_dir: Path, account: AccountKind):
-    matches = [a for a in AccountStore(data_dir / "accounts.json").list() if a.kind == account]
+def require_single_account(data_dir: Path, account: AccountKind, *, initialize: bool = True):
+    matches = [a for a in AccountStore(data_dir / "accounts.json", initialize=initialize).list() if a.kind == account]
     if len(matches) != 1:
         raise ValueError(f"账户类型 {account.value} 对应 {len(matches)} 个账户，无法确定持仓归属")
     return matches[0]
@@ -61,6 +61,12 @@ def buying_power(portfolio: PaperPortfolio, data_dir: Path, account: AccountKind
     if not math.isfinite(capital) or capital < 0:
         raise ValueError(f"账户 {matched.name} 的总资金无效")
     return portfolio.cash_balance(account, capital)
+
+
+def account_capital_weight_pct(market_value: float, capital: float | None) -> float | None:
+    if capital is None or not math.isfinite(capital) or capital <= 0:
+        return None
+    return round(market_value / capital * 100, 2)
 
 
 def account_balances(portfolio: PaperPortfolio, data_dir: Path) -> list[dict]:

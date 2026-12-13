@@ -186,6 +186,11 @@ def get_gateway_adapters() -> dict[str, ChannelAdapter]:
 async def agent_message_handler(message: IncomingMessage) -> str:
     """Handle an inbound platform message using AgentLoop.run_turn."""
     import asyncio as _asyncio
+    from trade_compass_agent.channels.inbound import reject_im_card_approval_or_none
+
+    rejected = await _asyncio.to_thread(reject_im_card_approval_or_none, message)
+    if rejected is not None:
+        return rejected
 
     session_id = _channel_session_id(message)
 

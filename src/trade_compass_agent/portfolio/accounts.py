@@ -50,10 +50,10 @@ _DEFAULT_ACCOUNTS: list[dict] = [
 class AccountStore:
     """CRUD for portfolio accounts. Storage: data/accounts.json"""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, initialize: bool = True) -> None:
         self._path = path
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        if not self._path.exists():
+        if initialize and not self._path.exists():
+            self._path.parent.mkdir(parents=True, exist_ok=True)
             self._seed_defaults()
 
     def _seed_defaults(self) -> None:
