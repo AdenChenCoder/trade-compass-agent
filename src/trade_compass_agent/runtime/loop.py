@@ -547,6 +547,7 @@ class AgentLoop:
         fresh_context: bool = False,
     ) -> TurnResponse:
         from trade_compass_agent.llm.native_session import native_session_guard
+        from trade_compass_agent.runtime.tool_dispatch_guard import tool_dispatch_scope
         from trade_compass_agent.llm.providers import _request_cancelled, llm_request_deadline
 
         if session_id:
@@ -566,7 +567,7 @@ class AgentLoop:
 
         with native_session_guard(self.config.data_dir, resolved_session.session_id), health.observe(), \
                 llm_request_deadline(None, is_cancelled=cancelled), \
-                llm_usage_context(session_id=resolved_session.session_id):
+                tool_dispatch_scope(), llm_usage_context(session_id=resolved_session.session_id):
             self._nudge.bind_session(self.config.data_dir, resolved_session.session_id)
             return self._run_turn(
                 message,
