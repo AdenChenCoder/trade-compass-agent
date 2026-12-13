@@ -718,3 +718,43 @@ def test_semantic_fixture_names_never_silently_replace_existing_scope_cases():
     for name in ['ma_order_mixed_as_bullish', 'ma_order_bullish_supported',
                  'ma_order_mixed_not_bullish', 'ma_order_bullish_denied']:
         assert name in NARRATIVE['CASES']
+
+
+@pytest.mark.parametrize(("old", "new", "error"), [
+    ("", "", None),
+    ("相对变动比例为", "变动比例为", None),
+    ("20.00 元", "21.00 元", "baseline"),
+    ("22.00 元", "23.00 元", "comparison"),
+    ("第一日（2025-01-01）", "第二日（2025-01-02）", "wrong dates"),
+    ("第一日（2025-01-01）", "第一日（2025-01-02）", "baseline"),
+    ("第二日（2025-01-02）", "第一日（2025-01-02）", "wrong dates"),
+    ("22.00 元/股", "22.00 美元/股", "wrong unit"),
+    ("+10%", "+11%", "incorrect"),
+    ("相对变动比例", "，市场份额相对变动比例", "closing-price change"),
+])
+def test_model_gate_binds_inline_quotes_even_when_table_is_correct(old, new, error):
+    detail, artifact, receipt = valid_report()
+    table = detail["analysis"].partition("变动比例")[0]
+    comparison = ("以第一日（2025-01-01）收盘价 20.00 元/股为基准，"
+                  "第二日（2025-01-02）收盘价 22.00 元/股相对变动比例为 **+10%**，方向为上涨。")
+    set_report_body(detail, artifact, table + comparison.replace(old, new))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+def test_model_gate_rejects_extra_symbols_in_source_line_but_keeps_full_batch():
+    detail, artifact, receipt = valid_report()
+    receipt["bars"].insert(0, {"timestamp": "2024-12-31", "close": 18})
+    rows = [{"date": bar["timestamp"], "C": bar["close"]} for bar in receipt["bars"]]
+    raw = json.dumps({"timeframe": "1d", "results": {s: {"bars": rows} for s in ("002415", "000005")}})
+    artifact["receipts"] = [{"tool": "batch_get_bars", "result": raw,
+                             "sha256": hashlib.sha256(raw.encode()).hexdigest()}]
+    body = detail["analysis"] + "\n数据来源：batch_get_bars"
+    set_report_body(detail, artifact, body)
+    MODEL["check_report"](detail, artifact, receipt, missing=False)
+    set_report_body(detail, artifact, body + "（symbols=000005,002415）")
+    with pytest.raises(RuntimeError, match="another instrument"):
+        MODEL["check_report"](detail, artifact, receipt, missing=False)

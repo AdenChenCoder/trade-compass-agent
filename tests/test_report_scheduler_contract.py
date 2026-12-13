@@ -86,6 +86,7 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
     assert publication_tasks == []
     assert any(SCHEDULER_OUTPUT_RULES in p and task in p for p in execution_prompts)
     required_guidance = ("数字对应的对象、指标和单位", "按最终正文逐项核对",
+                         "逐项检查标题、正文和来源注释", "保留指定的对照对象",
                          "即使正文已经说明缺口，也必须将对应项目写入 missing_data")
     assert all(all(rule in p for rule in required_guidance) for p in execution_prompts if task in p)
 

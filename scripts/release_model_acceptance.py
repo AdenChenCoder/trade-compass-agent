@@ -96,9 +96,14 @@ _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
+_INLINE_CLOSE = re.compile(
+    rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)\s*(?:的\s*)?收盘价?\s*(?:为|是|:|=)?\s*"
+    rf"({_NUMBER})\s*({_QUOTE_UNIT})\s*(?=(?P<base>(?:为|作为)基准)|(?:相对)?{_CHANGE}|{_DIRECTION})",
+    re.I,
+)
 _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
-    rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
+    rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:(?:相对\s*)?{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _PRICE_QUOTED_BASE = re.compile(
     rf"(?:相较于?|相比|相对|较|比)\s*(?P<day>{_DAY})(?:日)?\s*(?:的\s*)?收盘价?\s*"
@@ -140,14 +145,27 @@ _TABLE_PERIOD = re.compile(r"^\s*\|?\s*(?:19|20)\d{2}\s*\|")
 _BAR_COUNT = re.compile(r"(\d+)\s*(?:根|条|个)\s*(?:日\s*)?K\s*线?", re.I)
 
 
-def dated_closes(text):
+def dated_closes(text, expected):
     """Read labelled closes and return the text outside those observations."""
     observed = set()
     remainder = []
     columns = None
     scope_unit = None
     close_group = False
+
+    def inline_close(match):
+        # Validate both operands before reducing a quoted observation to its metric.
+        ordinal, date_label, value, unit, base = match.groups()
+        day, close = expected[0 if base else 1]
+        require_close_unit(unit)
+        require(ordinal in (("一", "1") if base else ("二", "2")), "closing-price change uses the wrong dates")
+        require(date_label == day and Decimal(value) == close,
+                "incorrect baseline" if base else "incorrect comparison close")
+        observed.add((day, close))
+        return "收盘价"
+
     for line in text.splitlines():
+        line = _INLINE_CLOSE.sub(inline_close, line)
         declared_unit = _UNIT_SCOPE.search(line)
         if "|" not in line and declared_unit:
             scope_unit = declared_unit[1]
@@ -427,7 +445,7 @@ def check_report(detail, artifact, receipt, *, missing):
     names += re.findall(rf"(?:^|\n)\s*(?:#+\s*)?([\u4e00-\u9fff]{{2,16}})\s*\({re.escape(symbol)}\)", body)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
             "published observation names another instrument")
-    observed, remainder = dated_closes(body)
+    observed, remainder = dated_closes(body, expected)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
     clauses = list(report_clauses(remainder))
