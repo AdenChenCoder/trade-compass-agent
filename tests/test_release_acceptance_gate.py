@@ -759,3 +759,52 @@ def test_model_gate_rejects_extra_symbols_in_report_but_keeps_full_batch(label):
     set_report_body(detail, artifact, body + "（symbols=000005,002415）")
     with pytest.raises(RuntimeError, match="another instrument"):
         MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("old", "new", "error"), [
+    ("", "", None),
+    ("收盘价", "开盘价", "wrong metric"),
+    ("22元", "23元", "wrong metric"),
+    ("第二日 vs 第一日", "第一日 vs 第二日", "closing-price change"),
+    ("10%", "11%", "incorrect"),
+    ("上涨", "下跌", "direction"),
+    ("核实", "营收为50万元", "with no source"),
+])
+def test_metric_table_binds_named_columns_and_preserves_notes(old, new, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    table = ("002415\n| 来源 | 数值 | 指标 |\n|---|---|---|\n"
+             "| [get_bars] | 22元 | 2025-01-02 收盘价 |\n"
+             "| [get_bars] | 20元 | 2025-01-01 收盘价 |\n"
+             "| 核实 | 上涨10% | 相对变动（第二日 vs 第一日） |\n"
+             "全年营收数据在行情K线回执中不可用。")
+    set_report_body(detail, artifact, table.replace(old, new))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("symbol", "error"), [("002415", None), ("000005", "another instrument")])
+def test_date_cell_may_include_only_the_requested_instrument(symbol, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"].replace("| 2025-", f"| {symbol} 2025-")
+    set_report_body(detail, artifact, body + "\n无法获取 2024 年与 2025 年全年营收数据。")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("start", "end", "error"), [(20, 22, None), (22, 20, "incorrect comparison")])
+def test_grouped_close_list_must_agree_with_quoted_operands(start, end, error):
+    detail, artifact, receipt = valid_report()
+    body = ("002415\n- 收盘价（单位：元/股）[get_bars]：\n  - 2025-01-01：20\n  - 2025-01-02：22\n"
+            f"第二日收盘价（{end}元/股）相对第一日收盘价（{start}元/股）录得上涨10%。")
+    set_report_body(detail, artifact, body)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)

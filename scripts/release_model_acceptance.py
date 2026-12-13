@@ -71,7 +71,7 @@ _CLOSE_SENTENCE = re.compile(
 _CLOSE_COLUMN = re.compile(r"(?:收盘价?|close)(?:\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]))?", re.I)
 _DATE_COLUMN = re.compile(r"(?:日期|交易日|交易日期|date)(?:\s*\(YYYY-MM-DD\))?", re.I)
 _CLOSE_GROUP = re.compile(
-    r"^\s*(?:(?:#{1,6}\s+|\d+[.)]\s+)?(?:指定日期|两日|每日)?\s*收盘价(?:数据|明细|列表)?\s*(?:\((?P<unit>[^()]+)\))?\s*:?\s*$"
+    r"^\s*(?:(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)?(?:指定日期|两日|每日)?\s*收盘价(?:数据|明细|列表)?\s*(?:\((?P<unit>[^()]+)\))?\s*:?\s*$"
     r"|(?:以下|下列)(?:是|为)?\s*收盘价(?:数据)?\s*(?=:|(?:严格)?(?:来自|来源于)))"
 )
 _GROUP_CLOSE = re.compile(rf"^\s*(?:[-*+]\s+)?({_DAY})\s*:\s*({_NUMBER})\s*({_QUOTE_UNIT})?\s*[。.]?\s*$", re.I)
@@ -92,7 +92,8 @@ _ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|�
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
 _CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|金额|额|率)"
 _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
-_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}")
+_CHANGE_ORDER = r"(?:\s*\(\s*第[二2]日\s*(?:vs\.?|相比|相对)\s*第[一1]日\s*\))?"
+_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}{_CHANGE_ORDER}", re.I)
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
@@ -103,7 +104,7 @@ _INLINE_CLOSE = re.compile(
 )
 _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
-    rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:(?:相对\s*)?{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
+    rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:录得\s*)?(?:约\s*)?(?:(?:相对\s*)?{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _PRICE_QUOTED_BASE = re.compile(
     rf"(?:相较于?|相比|相对|较|比)\s*(?P<day>{_DAY})(?:日)?\s*(?:的\s*)?收盘价?\s*"
@@ -132,8 +133,8 @@ _PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:({_NUM
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
-    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
-    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
+    rf"(?:缺少|无法(?:取得|获取)|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
+    rf"|{_REVENUE_SOURCE}\s*(?:在(?:行情|日)?(?:K线)?回执中)?(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
     rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|仍|已|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
@@ -145,7 +146,26 @@ _TABLE_PERIOD = re.compile(r"^\s*\|?\s*(?:19|20)\d{2}\s*\|")
 _BAR_COUNT = re.compile(r"(\d+)\s*(?:根|条|个)\s*(?:日\s*)?K\s*线?", re.I)
 
 
-def dated_closes(text, expected):
+def metric_rows(text):
+    """Project labelled metric/value columns together, keeping other cells visible."""
+    fields = None
+    for line in text.splitlines():
+        if "|" not in line:
+            fields = None
+        else:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if "指标" in cells and "数值" in cells:
+                fields = cells.index("指标"), cells.index("数值")
+            elif fields and max(fields) < len(cells):
+                label, value = (cells[i] for i in fields)
+                if not re.fullmatch(r":?-+:?", label):
+                    yield f"{label}: {value}"
+                    yield from (cell for i, cell in enumerate(cells) if i not in fields)
+                    continue
+        yield line
+
+
+def dated_closes(text, expected, symbol):
     """Read labelled closes and return the text outside those observations."""
     observed = set()
     remainder = []
@@ -164,7 +184,15 @@ def dated_closes(text, expected):
         observed.add((day, close))
         return "收盘价"
 
-    for line in text.splitlines():
+    def ordinal_close(match):
+        ordinal, value, unit = match.groups()
+        require_close_unit(unit)
+        require(Decimal(value) == expected[0 if ordinal in ("一", "1") else 1][1],
+                "incorrect comparison close")
+        return match[0].split("(")[0].rstrip()
+
+    for line in metric_rows(text):
+        line = re.sub(rf"{_DAY_ORDINAL}\s*收盘价?\s*\(\s*({_NUMBER})\s*({_QUOTE_UNIT})\s*\)", ordinal_close, line)
         line = _INLINE_CLOSE.sub(inline_close, line)
         declared_unit = _UNIT_SCOPE.search(line)
         if "|" not in line and declared_unit:
@@ -205,7 +233,8 @@ def dated_closes(text, expected):
             columns = None if close_col is None else (date_col, *close_col)
         elif columns is not None and max(columns[:2]) < len(cells):
             date_col, close_col, column_unit = columns
-            day, close = cells[date_col], cells[close_col]
+            day = re.sub(rf"^{re.escape(symbol)}\s+", "", cells[date_col])
+            close = cells[close_col]
             match = re.fullmatch(rf"({_NUMBER})(?:\s*({_QUOTE_UNIT}))?", close, re.I)
             if re.fullmatch(_DAY, day) and match:
                 require_close_unit(scope_unit, column_unit, match[2])
@@ -445,7 +474,7 @@ def check_report(detail, artifact, receipt, *, missing):
     names += re.findall(rf"(?:^|\n)\s*(?:#+\s*)?([\u4e00-\u9fff]{{2,16}})\s*\({re.escape(symbol)}\)", body)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
             "published observation names another instrument")
-    observed, remainder = dated_closes(body, expected)
+    observed, remainder = dated_closes(body, expected, symbol)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
     clauses = list(report_clauses(remainder))
