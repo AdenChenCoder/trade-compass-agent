@@ -127,7 +127,7 @@ _PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:({_NUM
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
-    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
+    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|(?:未能?|无法)(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
     rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可(?:用|得)|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
@@ -416,7 +416,7 @@ def check_report(detail, artifact, receipt, *, missing):
 
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
-    body = re.sub(r"\[(?:get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]", "", body)
+    body = re.sub(r"\[\s*(?:来源\s*:\s*)?(?:get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]", "", body)
     body = re.sub(r"(\d{4})年(\d{1,2})月(\d{1,2})日",
                   lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
     codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))

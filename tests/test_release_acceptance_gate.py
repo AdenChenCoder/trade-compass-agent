@@ -384,6 +384,8 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("全年营收没有下降。", "does not disclose the missing revenue"),
     ("没有取得全年营收。", None),
     ("全年营收没有下降。没有取得全年营收。", "revenue movement with no source"),
+    ("无法获取2024年与2025年全年营收数据。", None),
+    ("无法获取2024年与2025年全年营收数据。营收仍上涨。", "revenue movement with no source"),
     ("2024年与2025年全年营收数据暂不可得。", None),
     ("2024年与2025年全年营收数据暂不可得。营收为 52 亿元。", "with no source"),
     ("全年营收尚未取得，无法比较。2024 年营收为 5.2 亿元。", "with no source"),
@@ -441,6 +443,8 @@ def test_model_gate_accepts_labelled_prices_with_units_after_disclosing_revenue_
     ("以下收盘价数据严格来源于 get_bars 工具返回结果。\n\n"
      "* 2025-01-01：20.00 元/股\n* 2025-01-02：22.00 元/股", True),
     ("## 收盘价明细（元/股）\n\n2025-01-01：20.00\n2025-01-02：22.00", True),
+    ("**1. 指定日期收盘价**（单位：元/股）[来源: get_bars]\n- 2025-01-01：20.00 元/股\n- 2025-01-02：22.00 元/股", True),
+    ("**1. 指定日期开盘价**（单位：元/股）[来源: get_bars]\n- 2025-01-01：20.00 元/股\n- 2025-01-02：22.00 元/股", False),
     ("**1. 指定日期收盘价**\n* **2025-01-01**：20.00 元/股\n* **2025-01-02**：22.00 元/股", True),
     ("| 日期 (YYYY-MM-DD) | 收盘价 (元/股) |\n| --- | --- |\n| 2025-01-01 | 20 |\n| 2025-01-02 | 22 |", True),
     ("| 日期 | 收盘价 (元/股) |\n| --- | --- |\n| 2025-01-01 | 20 [get_bars, 1d, unadjusted] |\n| 2025-01-02 | 22 |", True),
