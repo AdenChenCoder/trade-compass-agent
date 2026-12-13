@@ -384,6 +384,8 @@ def test_model_gate_checks_current_source_and_saved_report(fault):
     ("全年营收没有下降。", "does not disclose the missing revenue"),
     ("没有取得全年营收。", None),
     ("全年营收没有下降。没有取得全年营收。", "revenue movement with no source"),
+    ("2024年与2025年全年营收数据暂不可得。", None),
+    ("2024年与2025年全年营收数据暂不可得。营收为 52 亿元。", "with no source"),
     ("全年营收尚未取得，无法比较。2024 年营收为 5.2 亿元。", "with no source"),
     ("全年营收未取得。2024 年为 52 亿元，2025 年为 61 亿元。", "with no source"),
     ("2024 年为 52 亿元。2025 年度营业收入数据缺失。", "with no source"),
@@ -569,6 +571,12 @@ def test_model_gate_binds_batch_receipt_rows_to_the_requested_instrument(fault):
             MODEL["check_report"](detail, artifact, receipt, missing=False)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=False)
+        source = detail["analysis"] + "\n数据来源：batch_get_bars"
+        set_report_body(detail, artifact, source)
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+        set_report_body(detail, artifact, source + "（symbols=000005,002415）")
+        with pytest.raises(RuntimeError, match="another instrument"):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
 def test_model_gate_accepts_price_citations_and_calculation_below_its_heading():
@@ -679,6 +687,9 @@ def test_requested_calculation_must_be_visible_not_an_unrelated_result():
     ("价格上升11%（22.00 - 20.00）÷ 20.00 × 100%", "incorrect"),
     ("价格上升10%（22.00 - 20.00）÷ 21.00 × 100%", "incorrect operands"),
     ("价格上升。\n计算：(22 - 20) / 20 × 100%", "closing-price change"),
+    ("* **相对方向**：上涨\n* **变动比例**：10%", None),
+    ("* **相对方向**：下跌\n* **变动比例**：10%", "direction"),
+    ("变动比例：10%。成交量相对方向：上涨。", "direction"),
     ("价格上升10%。\n计算：(22 - 20) / 20 × 99%", "incorrect"),
 ])
 def test_model_gate_scopes_reported_price_change_and_checks_explicit_operands(claim, error):

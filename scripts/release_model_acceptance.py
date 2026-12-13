@@ -105,7 +105,7 @@ _PRICE_QUOTED_BASE = re.compile(
     rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _DIRECTION_LABEL = re.compile(
-    rf"^(?:(?:{_PRICE}\s*)?(?:变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
+    rf"^(?:(?:{_PRICE}\s*)?(?:相对|变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
 )
 _STANDALONE_DIRECTION = re.compile(rf"^(?:实际上\s*)?(?:(?:并)?未|没有)?(?:呈)?(?:{_DIRECTION})(?=\W|$|\d|约|为)")
 _UNSUPPORTED_DAILY_STREAK = re.compile(rf"^(?:(?:两|2)(?:个交易)?[日天](?:都|均|连续|分别)|连续(?:两|2)(?:个交易)?[日天])(?:{_DIRECTION})")
@@ -128,7 +128,7 @@ _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
     rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|未(?:能)?(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
-    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可用|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
+    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可(?:用|得)|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
     rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|仍|已|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
