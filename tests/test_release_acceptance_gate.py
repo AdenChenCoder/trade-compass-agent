@@ -745,14 +745,15 @@ def test_model_gate_binds_inline_quotes_even_when_table_is_correct(old, new, err
         MODEL["check_report"](detail, artifact, receipt, missing=False)
 
 
-def test_model_gate_rejects_extra_symbols_in_source_line_but_keeps_full_batch():
+@pytest.mark.parametrize("label", ["数据来源", "执行结果"])
+def test_model_gate_rejects_extra_symbols_in_report_but_keeps_full_batch(label):
     detail, artifact, receipt = valid_report()
     receipt["bars"].insert(0, {"timestamp": "2024-12-31", "close": 18})
     rows = [{"date": bar["timestamp"], "C": bar["close"]} for bar in receipt["bars"]]
     raw = json.dumps({"timeframe": "1d", "results": {s: {"bars": rows} for s in ("002415", "000005")}})
     artifact["receipts"] = [{"tool": "batch_get_bars", "result": raw,
                              "sha256": hashlib.sha256(raw.encode()).hexdigest()}]
-    body = detail["analysis"] + "\n数据来源：batch_get_bars"
+    body = detail["analysis"] + f"\n{label}：batch_get_bars"
     set_report_body(detail, artifact, body)
     MODEL["check_report"](detail, artifact, receipt, missing=False)
     set_report_body(detail, artifact, body + "（symbols=000005,002415）")
