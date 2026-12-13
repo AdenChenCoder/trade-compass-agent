@@ -239,3 +239,55 @@ def test_merge_paths_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     merged = merge_mcp_server_specs()
     assert merged["a"]["command"] == "two"
     assert "b" in merged
+
+
+@pytest.mark.parametrize("sdk_major", [1, 2])
+def test_http_registry_preserves_parameters_and_outcomes(monkeypatch, sdk_major):
+    """Exercise the whole registry without requiring the optional SDK in CI."""
+    import sys
+    from types import SimpleNamespace
+
+    schema = {"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]}
+    if sdk_major == 1:
+        schema_key, error_key, content_key = "inputSchema", "isError", "structuredContent"
+    else:
+        schema_key, error_key, content_key = "input_schema", "is_error", "structured_content"
+    tool = SimpleNamespace(name="echo", description="Echo", **{schema_key: schema})
+    read, write = object(), object()
+    calls = []
+
+    async def call_tool(name, arguments):
+        calls.append((name, arguments))
+        failed = arguments["value"] == "bad"
+        return SimpleNamespace(
+            content=[SimpleNamespace(text="same text")],
+            **{error_key: failed, content_key: {"value": arguments["value"]}},
+        )
+
+    @asynccontextmanager
+    async def session(reader, writer):
+        assert reader is read and writer is write
+        yield SimpleNamespace(
+            initialize=AsyncMock(), list_tools=AsyncMock(return_value=SimpleNamespace(tools=[tool])),
+            call_tool=call_tool,
+        )
+
+    @asynccontextmanager
+    async def transport(url, *, http_client):
+        assert url == "https://example.invalid/mcp"
+        yield (read, write, lambda: "session") if sdk_major == 1 else (read, write)
+
+    monkeypatch.setitem(sys.modules, "mcp", SimpleNamespace(ClientSession=session))
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", SimpleNamespace(streamable_http_client=transport))
+    monkeypatch.setitem(sys.modules, "mcp.shared._httpx_utils", SimpleNamespace(create_mcp_http_client=MagicMock()))
+    monkeypatch.setattr("trade_compass_agent.runtime.mcp.client.merge_mcp_server_specs",
+                        lambda: {"demo": {"url": "https://example.invalid/mcp", "transport": "http"}})
+    registry = McpClientRegistry()
+    assert registry.probe()[0].status == "connected"
+    assert registry.tool_schemas[0]["function"]["parameters"] == schema
+    for value, status in [("bad", "error"), ("good", "ok")]:
+        result = json.loads(registry.execute("mcp_demo_echo", {"value": value}))
+        assert result["status"] == status
+        assert result["text"] == "same text"
+        assert result["structured_content"] == {"value": value}
+    assert calls == [("echo", {"value": "bad"}), ("echo", {"value": "good"})]
