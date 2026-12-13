@@ -135,7 +135,7 @@ test('a paired phone confirms only the submitted Bot request and preserves attac
     await phone.evaluate(() => sessionStorage.setItem('test.hold-bot-receipt', '1'));
     await send.click();
     await expect.poll(() => phone.evaluate(() => sessionStorage.getItem('test.hold-bot-receipt'))).toBe('held');
-    await phone.getByRole('button', { name: '对话', exact: true }).click();
+    await phone.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '会话', exact: true }).click();
     await openBot();
     const newerDraft = '在原回执到达之前输入的新草稿。';
     await composer.fill(newerDraft);
@@ -152,6 +152,7 @@ test('a paired phone confirms only the submitted Bot request and preserves attac
     }));
     await expect.poll(pendingSubmission).toBe(false);
     await phone.reload();
+    await openBot();
     await expect(composer).toHaveValue(newerDraft);
 
     await phone.evaluate(() => {
@@ -225,7 +226,7 @@ test('a paired phone confirms only the submitted Bot request and preserves attac
     await composer.fill('移除连接时清理这份本地草稿。');
     await attachments.setInputFiles(upload[0]);
     await expect(phone.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
-    await phone.getByRole('button', { name: '手机连接', exact: true }).click();
+    await phone.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '设置', exact: true }).click();
     await phone.getByText('连接管理', { exact: true }).click();
     await phone.getByRole('button', { name: '移除连接', exact: true }).click();
     await phone.getByRole('alertdialog').getByRole('button', { name: '移除连接', exact: true }).click();

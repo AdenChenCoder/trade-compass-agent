@@ -33,7 +33,7 @@ test('desktop and paired phone can pause and resume a decision with the same rev
     const openPhoneDecisions = async () => {
       await phone.getByRole('button', { name: 'Bot', exact: true }).click();
       await phone.getByRole('button', { name: '工作与设置', exact: true }).click();
-      await phone.getByRole('button', { name: '设置', exact: true }).click();
+      await phone.getByRole('navigation', { name: '工作台分区' }).getByRole('button', { name: '设置', exact: true }).click();
       await phone.getByRole('button', { name: '我的决定', exact: true }).click();
     };
     await openPhoneDecisions();

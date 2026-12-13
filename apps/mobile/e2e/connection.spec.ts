@@ -90,7 +90,9 @@ test('pair in desktop UI, continue the same session on phone, view tasks and rev
   await expect(phone.getByLabel('消息', { exact: true })).toBeEnabled();
   await phone.getByLabel('消息', { exact: true }).fill('执行结果不确定时，保留这段文字');
   await phone.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(phone.getByText('处理曾中断，无法确定这条请求是否完成。请先检查历史和执行结果，再决定是否发起新请求。')).toBeVisible();
+  const feedback = phone.getByRole('region', { name: '回复状态' });
+  await expect(feedback.getByText('执行结果待核实', { exact: true })).toBeVisible();
+  await expect(feedback.getByText('无法确定这条请求是否完成。请先检查历史和执行结果，再决定是否发起新请求。')).toBeVisible();
   await expect(phone.getByLabel('消息', { exact: true })).toHaveValue('执行结果不确定时，保留这段文字');
   await phone.getByRole('button', { name: '任务消息', exact: true }).click();
   await expect(phone.getByText('收盘复盘已完成')).toBeVisible();
