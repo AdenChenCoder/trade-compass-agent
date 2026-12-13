@@ -31,6 +31,32 @@ _maintenance_mode: ContextVar[bool] = ContextVar("llm_maintenance_mode", default
 _response_output_limit: ContextVar[int | None] = ContextVar("llm_response_output_limit", default=None)
 _response_schema: ContextVar[dict[str, Any] | None] = ContextVar("llm_response_schema", default=None)
 _precise_response: ContextVar[bool] = ContextVar("llm_precise_response", default=False)
+_reasoning_output_limit: ContextVar[int | None] = ContextVar("llm_reasoning_output_limit", default=None)
+
+
+@dataclass
+class _ReviewContinuation:
+    allow_finalization: bool
+    total_limit: int
+    final_output_reserve: int | None = None
+    owner_id: int | None = None
+    initial_limit: int = 0
+    remaining_limit: int = 0
+    private_reasoning: str = field(default="", repr=False)
+    partial_final: str = field(default="", repr=False)
+    finalizing: bool = False
+    used: bool = False
+
+    @property
+    def can_finalize(self) -> bool:
+        return (self.allow_finalization and self.owner_id is not None and self.remaining_limit > 0
+                and not self.used and bool(self.private_reasoning or self.partial_final))
+
+    def clear(self) -> None:
+        self.private_reasoning = self.partial_final = ""
+
+
+_review_continuation: ContextVar[_ReviewContinuation | None] = ContextVar("llm_review_continuation", default=None)
 
 
 class LLMExecutionCancelled(BaseException):
@@ -128,6 +154,48 @@ def llm_maintenance_mode(*, max_tokens: int = 4096, response_schema: dict[str, A
             yield
     finally:
         _maintenance_mode.reset(token)
+
+
+@contextmanager
+def llm_reasoning_mode(*, max_tokens: int):
+    """Use semantic reasoning with bounded output and parent control."""
+    if type(max_tokens) is not int or max_tokens <= 0:
+        raise ValueError("reasoning output limit must be a positive integer")
+    parent = llm_response_token_limit(max_tokens)
+    mode_token = _maintenance_mode.set(False)
+    limit_token = _reasoning_output_limit.set(min(parent, max_tokens) if parent is not None else max_tokens)
+    try:
+        yield
+    finally:
+        _reasoning_output_limit.reset(limit_token)
+        _maintenance_mode.reset(mode_token)
+
+
+@contextmanager
+def llm_review_generation(*, max_tokens: int, allow_finalization: bool, final_output_reserve: int | None = None):
+    """One logical review; transient continuation never enters saved evidence."""
+    with llm_reasoning_mode(max_tokens=max_tokens):
+        if final_output_reserve is not None and (type(final_output_reserve) is not int or final_output_reserve <= 0):
+            raise ValueError("final output reserve must be positive")
+        state = _ReviewContinuation(allow_finalization, _reasoning_output_limit.get(), final_output_reserve)
+        token = _review_continuation.set(state)
+        try:
+            yield state
+        finally:
+            state.clear()
+            _review_continuation.reset(token)
+
+
+@contextmanager
+def llm_review_finalization(state: _ReviewContinuation):
+    if _review_continuation.get() is not state or not state.can_finalize:
+        raise ValueError("no owned review continuation is available")
+    state.used, state.finalizing = True, True
+    try:
+        with llm_maintenance_mode(max_tokens=state.remaining_limit):
+            yield state.partial_final
+    finally:
+        state.finalizing = False
 
 
 def llm_response_token_limit(default: int) -> int:
@@ -562,6 +630,7 @@ class OpenAIChatClient:
         usage_db_path: Path | None = None,
         usage_timezone: str = "Asia/Shanghai",
         discover_context: bool = False,
+        thinking: bool | None = None,
     ) -> None:
         try:
             from openai import OpenAI
@@ -582,8 +651,9 @@ class OpenAIChatClient:
         self._client = OpenAI(**client_kwargs)
         self.model = model
         self.name = name
-        self._preserve_reasoning_context = name.startswith("lmstudio") and any(
-            version in model.lower() for version in ("qwen3.6", "qwen3.8")
+        self._thinking = thinking
+        self._preserve_reasoning_context = (name == "deepseek" and thinking is True) or (
+            name.startswith("lmstudio") and any(version in model.lower() for version in ("qwen3.6", "qwen3.8"))
         )
         self.max_retries = 0 if name.startswith("lmstudio") else max(0, max_retries)
         self._timeout = timeout
@@ -691,6 +761,7 @@ class OpenAIChatClient:
         return self._complete_api(kwargs, operation="vision")
 
     def _complete_api(self, kwargs: dict[str, Any], *, operation: str) -> ChatCompletion:
+        self._apply_thinking_mode(kwargs)
         remaining = _remaining_request_time()
         timeout = self._timeout if remaining is None else min(self._timeout, remaining)
         if remaining is not None:
@@ -720,6 +791,8 @@ class OpenAIChatClient:
                 from trade_compass_agent.runtime.exceptions import ModelResponseTimeout
 
                 raise ModelResponseTimeout(_request_error_detail(exc)) from exc
+            if limited := _http_model_limit(exc, self.name, self.model):
+                raise limited from exc
             raise AgentTurnError(f"LLM request failed: {_request_error_detail(exc)}") from exc
         audit.finish(
             status="completed",
@@ -743,13 +816,14 @@ class OpenAIChatClient:
         # reasoning_content instead of content; merge them.
         content = choice.content or ""
         reasoning = getattr(choice, "reasoning_content", None) or ""
-        if not content and reasoning:
+        if not content and reasoning and self.name != "deepseek":
             content = reasoning
         return ChatCompletion(
             content=content or None,
             tool_calls=tool_calls,
             model=self.model,
             provider=self.name,
+            reasoning_content=reasoning if self._preserve_reasoning_context and tool_calls else "",
         )
 
     def stream_complete(
@@ -770,7 +844,14 @@ class OpenAIChatClient:
                 if message.role not in {"system", "user", "assistant"} or message.tool_calls:
                     raise ValueError("Non-thinking maintenance requires plain text messages")
                 prompt_parts.append(f"<|im_start|>{message.role}\n{message.content}<|im_end|>\n")
-            prompt_parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            continuation = _review_continuation.get()
+            if continuation is not None and continuation.finalizing:
+                if continuation.owner_id != id(self):
+                    raise ValueError("review finalization must use its original model client")
+                prompt_parts.append("<|im_start|>assistant\n<think>\n" + continuation.private_reasoning
+                                    + "\n</think>\n\n" + continuation.partial_final)
+            else:
+                prompt_parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
             summary_kwargs = {
                 "model": self.model, "prompt": "".join(prompt_parts),
                 "temperature": 0.3,
@@ -820,6 +901,22 @@ class OpenAIChatClient:
         raw: bool = False, on_delta: Callable[[str], None] | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> ChatCompletion:
+        self._apply_thinking_mode(kwargs)
+        continuation = _review_continuation.get()
+        capture_review = bool(continuation is not None and continuation.allow_finalization
+                              and not continuation.finalizing and self._preserve_reasoning_context
+                              and is_lmstudio_qwen(self.name, self.model) and not raw)
+        if capture_review:
+            total = min(continuation.total_limit, kwargs.get("max_tokens") or continuation.total_limit)
+            if total >= 2:
+                continuation.total_limit = total
+                continuation.owner_id = id(self)
+                reserve = min(continuation.final_output_reserve, total * 3 // 4) if continuation.final_output_reserve else total // 2
+                continuation.initial_limit = total - reserve
+                continuation.remaining_limit = total - continuation.initial_limit
+                kwargs = {**kwargs, "max_tokens": continuation.initial_limit}
+            else:
+                capture_review = False
         if is_lmstudio_qwen(self.name, self.model) and not raw:
             # Qwen's general thinking profile; generic low-temperature decoding
             # can exhaust the output budget without reaching a final answer.
@@ -893,15 +990,22 @@ class OpenAIChatClient:
                                         or getattr(delta, "reasoning", None) or getattr(delta, "tool_calls", None)):
                                     health.activity()
                             if self.name.startswith("lmstudio") and chunk.choices[0].finish_reason == "length":
-                                from trade_compass_agent.runtime.exceptions import AgentTurnError, LLMIncompleteResponseError
+                                from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, LLMOutputLimitError
                                 final_delta = getattr(chunk.choices[0], "delta", None)
                                 private_only = reasoning_started or bool(
                                     getattr(final_delta, "reasoning_content", None) or getattr(final_delta, "reasoning", None))
+                                tail = getattr(chunk.choices[0], "text", None) if raw else getattr(final_delta, "content", None)
+                                limit_error = LLMOutputLimitError(output_limit=kwargs.get("max_tokens"),
+                                    final_content_chars=sum(map(len, content_parts)) + len(tail or ""),
+                                    reasoning_started=private_only)
+                                if capture_review:
+                                    continuation.private_reasoning = "".join(reasoning_parts)
+                                    continuation.partial_final = "".join(content_parts) + (tail or "")
                                 if (private_only and not "".join(content_parts).strip() and not tool_calls_by_index
                                         and not (getattr(final_delta, "content", None) or "").strip()
                                         and not getattr(final_delta, "tool_calls", None)):
-                                    raise LLMIncompleteResponseError("模型达到输出上限，仅产生思考，未返回最终答案")
-                                raise AgentTurnError("模型已达到输出上限，未完成本轮结果")
+                                    raise LLMIncompleteResponseError("模型达到输出上限，仅产生思考，未返回最终答案") from limit_error
+                                raise limit_error
                             if raw:
                                 part = chunk.choices[0].text or ""
                                 if part and health is not None:
@@ -941,7 +1045,7 @@ class OpenAIChatClient:
                             raise LLMIncompleteResponseError("模型未返回最终答案或工具调用")
                         break
                     except Exception as exc:
-                        from trade_compass_agent.runtime.exceptions import AgentTurnError, LLMContextBudgetError, LLMIncompleteResponseError, TurnInterruptedError
+                        from trade_compass_agent.runtime.exceptions import AgentTurnError, LLMContextBudgetError, LLMIncompleteResponseError, LLMOutputLimitError, TurnInterruptedError
 
                         model_timeout = _is_model_timeout(exc)
                         if model_timeout:
@@ -949,8 +1053,10 @@ class OpenAIChatClient:
                         _remaining_request_time()
                         if is_cancelled and is_cancelled():
                             raise TurnInterruptedError("".join(content_parts)) from exc
-                        if isinstance(exc, (TurnInterruptedError, LLMIncompleteResponseError, LLMContextBudgetError)):
+                        if isinstance(exc, (TurnInterruptedError, LLMIncompleteResponseError, LLMContextBudgetError, LLMOutputLimitError)):
                             raise
+                        if limited := _http_model_limit(exc, self.name, self.model):
+                            raise limited from exc
                         has_partial_response = bool(content_parts or tool_calls_by_index or reasoning_started)
                         can_retry = (
                             stream_created
@@ -1019,6 +1125,46 @@ class OpenAIChatClient:
             provider=self.name,
             reasoning_content="".join(reasoning_parts),
         )
+
+    def _apply_thinking_mode(self, kwargs: dict[str, Any]) -> None:
+        if self.name != "deepseek" or self._thinking is None:
+            return
+        messages = kwargs.get("messages", [])
+        continues_tools = bool(kwargs.get("tools")) or any(
+            message["role"] == "tool" or message.get("tool_calls") for message in messages
+        )
+        has_missing_reasoning = continues_tools and any(
+            message["role"] == "assistant" and not message.get("reasoning_content") for message in messages
+        )
+        # The provider needs the original reasoning to continue a live tool exchange.
+        # If a caller supplies old messages, keep the evidence usable without it.
+        thinking = self._thinking and not has_missing_reasoning
+        mode = "enabled" if thinking else "disabled"
+        kwargs["extra_body"] = {**kwargs.get("extra_body", {}), "thinking": {"type": mode}}
+        if not thinking:
+            kwargs["messages"] = [{k: v for k, v in message.items() if k != "reasoning_content"} for message in messages]
+        elif (limit := _reasoning_output_limit.get()) is not None:
+            kwargs["max_tokens"] = min(limit, kwargs.get("max_tokens") or limit)
+
+
+def _http_model_limit(exc: Exception, provider: str, model: str):
+    from datetime import datetime, timedelta, timezone
+    from email.utils import parsedate_to_datetime
+
+    from trade_compass_agent.runtime.exceptions import ModelRateLimited
+
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) != 429:
+        return None
+    value = response.headers.get("Retry-After", "").strip()
+    at = datetime.now(timezone.utc)
+    try:
+        until = at + timedelta(seconds=int(value)) if value.isascii() and value.isdecimal() else parsedate_to_datetime(value)
+    except (ValueError, OverflowError, TypeError):
+        return None
+    if until.tzinfo is None or until <= at:
+        return None
+    return ModelRateLimited(until.astimezone(timezone.utc), provider=provider, model=model)
 
 
 def _is_model_timeout(exc: Exception) -> bool:
@@ -1166,6 +1312,7 @@ def create_chat_client(config: AppConfig | None = None) -> ChatClient:
                 max_retries=max_retries,
                 usage_db_path=app_config.data_dir / "llm_usage.db",
                 usage_timezone=app_config.scheduler.timezone,
+                thinking=llm.thinking,
             )
         except RuntimeError as exc:
             raise AgentUnavailableError(str(exc)) from exc

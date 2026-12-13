@@ -1,3 +1,4 @@
+import { MemoryRouter } from "react-router-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -36,7 +37,7 @@ it.each([
   }] });
   view = document.createElement("div"); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><JobsPage /></MemoryRouter></QueryClientProvider>)); await settle();
   await click('[role="tab"][id$="-history"]');
   await click('.run-disclosure');
   await click('[aria-label="步骤 report"]');
@@ -60,7 +61,7 @@ it("shows a partial report's concrete gap without exposing verification internal
   } }] });
   view = document.createElement("div"); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><JobsPage /></MemoryRouter></QueryClientProvider>)); await settle();
   await click('[role="tab"][id$="-history"]');
   await click('.run-disclosure');
   await click('[aria-label="步骤 report"]');
@@ -81,7 +82,7 @@ it("opens run and step details without executing a job, and retries a failed det
   vi.mocked(api.fetchJobRunDetail).mockRejectedValueOnce(new Error("读取中断"));
   view = document.createElement("div"); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><JobsPage /></MemoryRouter></QueryClientProvider>)); await settle();
   expect(api.fetchJobRunDetail).not.toHaveBeenCalled();
   const channels = view.querySelector<HTMLButtonElement>(".delivery-trigger")!;
   expect(channels.getAttribute('aria-expanded')).toBe('false');
@@ -113,7 +114,7 @@ it("saves channels through the matching job API, retains a channel, and keeps fa
   vi.mocked(api.updateCustomJob).mockImplementation(async (id, patch) => { customChannels = patch.delivery_channels!; return { id, name: '自建观察', enabled: true, delivery_channels: customChannels }; });
   view = document.createElement('div'); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><JobsPage /></MemoryRouter></QueryClientProvider>)); await settle();
   const option = (label: string) => [...document.querySelectorAll<HTMLLabelElement>('.delivery-option')].find(el => el.textContent === label)!.querySelector<HTMLInputElement>('input')!;
   const change = async (label: string) => { await act(async () => option(label).click()); await settle(); };
   await click('[aria-label="调整 盘前扫描 的推送渠道"]');
@@ -155,7 +156,7 @@ it("opens the selected time, preserves its draft across views, and shows only sa
   vi.mocked(api.fetchSchedulerConfig).mockResolvedValue({ enabled: false, timezone: "Asia/Shanghai", premarket_time: "08:50", morning_plan_time: "09:15", close_time: "15:10", eod_review_time: "15:30", postmarket_time: "16:30", weekly_day: "sat", weekly_time: "10:00" });
   view = document.createElement("div"); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><JobsPage /></MemoryRouter></QueryClientProvider>)); await settle();
   await click('[aria-label="修改晨间计划时间 09:15"]');
   const time = view.querySelector<HTMLInputElement>('#morning_plan_time')!;
   expect(document.activeElement).toBe(time);
@@ -185,7 +186,7 @@ it("renders run status badges and custom job source labels without falling back 
   vi.mocked(api.fetchSchedulerConfig).mockResolvedValue({ enabled: true, timezone: "Asia/Shanghai", premarket_time: "08:50", morning_plan_time: "09:15", close_time: "15:10", eod_review_time: "15:30", postmarket_time: "16:30", weekly_day: "sat", weekly_time: "10:00" });
   view = document.createElement("div"); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><JobsPage /></QueryClientProvider>)); await settle();
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><JobsPage /></MemoryRouter></QueryClientProvider>)); await settle();
   expect(view.querySelector('#custom-jobs')?.textContent).toContain('Agent 创建');
   await click('[role="tab"][id$="-history"]');
   const recentRunsText = view.querySelector('#recent-runs')?.textContent ?? '';

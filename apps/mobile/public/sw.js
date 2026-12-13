@@ -35,11 +35,15 @@ self.addEventListener('push', event => {
   event.waitUntil((async () => {
     let payload = {};
     try { payload = event.data?.json() || {}; } catch { /* Always show a visible notification. */ }
+    const attention = payload.kind === 'bot_attention' && /^[a-f0-9]{32}$/.test(payload.id);
     const task = payload.kind === 'task';
-    await self.registration.showNotification(task ? '交易罗盘任务消息' : '交易罗盘连接测试', {
-      body: task ? '电脑有一条新的任务结果。打开交易罗盘查看。' : '这是你的电脑发送的测试通知。点击返回交易罗盘。',
+    const title = attention ? '交易罗盘 Bot 消息' : task ? '交易罗盘任务消息' : '交易罗盘连接测试';
+    const body = attention ? '投资幕僚有一条新消息。打开交易罗盘查看。'
+      : task ? '电脑有一条新的任务结果。打开交易罗盘查看。' : '这是你的电脑发送的测试通知。点击返回交易罗盘。';
+    await self.registration.showNotification(title, {
+      body,
       icon: './icon-192.png', tag: /^[a-f0-9]{32}$/.test(payload.id) ? payload.id : 'compass-test',
-      data: { kind: task ? 'task' : 'test' },
+      data: attention ? { kind: 'bot_attention', deliveryId: payload.id } : { kind: task ? 'task' : 'test' },
     });
     if (PEER_MODE && /^[a-f0-9]{32}$/.test(payload.id)) await receipts('put', payload.id);
     if (!PEER_MODE && /^[a-f0-9]{32}$/.test(payload.id)) {
@@ -54,23 +58,27 @@ self.addEventListener('notificationclick', event => {
   event.notification.close();
   event.waitUntil((async () => {
     const home = new URL('./', self.registration.scope).href;
-    const task = event.notification.data?.kind === 'task';
+    const { kind, deliveryId } = event.notification.data || {};
+    const attention = kind === 'bot_attention' && /^[a-f0-9]{32}$/.test(deliveryId);
+    const task = kind === 'task';
+    const intent = task || attention;
     const id = crypto.randomUUID().replaceAll('-', '');
     // Save only an explicit click. iOS may resume an existing document or drop an opening URL's query.
-    if (task) await notificationNavigation('put', id).catch(() => null);
+    const click = { id, ...(attention ? { deliveryId } : {}) };
+    if (intent) await notificationNavigation('put', click).catch(() => null);
     const windows = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true }))
       .filter(client => client.url.startsWith(home));
     const existing = windows.find(client => client.focused) || windows.find(client => client.visibilityState === 'visible') || windows[0];
     if (existing) {
-      if (task) try { existing.postMessage({ type: 'compass-open-notices', id }); } catch { /* Document is not live yet. */ }
+      if (intent) try { existing.postMessage({ type: 'compass-open-notices', ...click }); } catch { /* Document is not live yet. */ }
       try { return await existing.focus(); } catch { /* The resumed document can consume the saved click once ready. */ }
     }
     const opened = await self.clients.openWindow(task ? `${home}?view=notices` : home);
-    if (task && opened) try { opened.postMessage({ type: 'compass-open-notices', id }); } catch { /* Read on startup. */ }
+    if (intent && opened) try { opened.postMessage({ type: 'compass-open-notices', ...click }); } catch { /* Read on startup. */ }
   })());
 });
 
-async function notificationNavigation(action, id) {
+async function notificationNavigation(action, click) {
   const db = await new Promise((resolve, reject) => {
     const open = indexedDB.open(`compass-navigation:${new URL(self.registration.scope).pathname}`, 1);
     open.onupgradeneeded = () => open.result.createObjectStore('navigation');
@@ -87,8 +95,8 @@ async function notificationNavigation(action, id) {
         const saved = request.result;
         if (saved && Date.now() - saved.created_at < 5 * 60 * 1000) result = saved;
         else store.delete('pending');
-        if (action === 'put') store.put({ id, created_at: Date.now() }, 'pending');
-        if (action === 'ack' && saved?.id === id) store.delete('pending');
+        if (action === 'put') store.put({ ...click, created_at: Date.now() }, 'pending');
+        if (action === 'ack' && saved?.id === click) store.delete('pending');
       };
       transaction.oncomplete = () => resolve(result);
       transaction.onerror = () => reject(transaction.error);

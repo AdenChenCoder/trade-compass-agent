@@ -3,8 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -64,6 +64,8 @@ class ConditionResult:
     matched: bool
     actual: float | None
     message: str
+    latest_bar_at: datetime | None = None
+    latest_bar_source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,9 +77,12 @@ class WatchTriggerEvent:
     triggered_at: datetime
     results: list[ConditionResult]
     analysis: str
+    observed_at: datetime | None = None
 
 
 class WatchPlanStore:
+    EVENT_LIMIT = 500
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -195,29 +200,33 @@ class WatchPlanStore:
             raw = self._read_raw()
             events = list(raw.get("events", []) or [])
             events.append(_event_to_dict(event))
-            raw["events"] = events[-500:]
+            raw["events"] = events[-self.EVENT_LIMIT:]
             last_triggered = dict(raw.get("last_triggered", {}) or {})
             last_triggered[f"{event.plan_id}:{event.symbol}"] = event.triggered_at.isoformat()
             raw["last_triggered"] = last_triggered
             self._write_raw(raw)
 
     def recent_events(self, limit: int = 50) -> list[WatchTriggerEvent]:
-        raw = self._read_raw()
-        events = [_decode_event(item) for item in raw.get("events", []) or []]
-        return events[-limit:]
+        events = []
+        for item in self._read_raw()["events"][-limit:]:
+            try:
+                events.append(_decode_event(item))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                logger.warning("Skipping an invalid watch-plan trigger record")
+        return events
 
     def _read_raw(self) -> dict[str, Any]:
-        if not self.path.exists():
-            return {"plans": [], "events": [], "last_checked": {}, "last_triggered": {}}
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            return {"plans": [], "events": [], "last_checked": {}, "last_triggered": {}}
+        except (FileNotFoundError, json.JSONDecodeError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
         return {
-            "plans": list(raw.get("plans", []) or []),
-            "events": list(raw.get("events", []) or []),
-            "last_checked": dict(raw.get("last_checked", {}) or {}),
-            "last_triggered": dict(raw.get("last_triggered", {}) or {}),
+            "plans": raw["plans"] if isinstance(raw.get("plans"), list) else [],
+            "events": raw["events"] if isinstance(raw.get("events"), list) else [],
+            "last_checked": raw["last_checked"] if isinstance(raw.get("last_checked"), dict) else {},
+            "last_triggered": raw["last_triggered"] if isinstance(raw.get("last_triggered"), dict) else {},
         }
 
     def _write_plans(self, plans: list[WatchPlan]) -> None:
@@ -285,7 +294,13 @@ class WatchPlanMonitor:
             if not self.store.should_trigger(plan, symbol, current):
                 continue
             bars_by_timeframe = self._fetch_bars(symbol, plan.conditions)
-            results = [evaluate_condition(condition, bars_by_timeframe[condition.timeframe]) for condition in plan.conditions]
+            results = []
+            for condition in plan.conditions:
+                bars = bars_by_timeframe[condition.timeframe]
+                result = evaluate_condition(condition, bars)
+                if bars and result.actual is not None:
+                    result = replace(result, latest_bar_at=bars[-1].timestamp, latest_bar_source=bars[-1].source)
+                results.append(result)
             matched = any(r.matched for r in results) if plan.match_policy == "any" else all(r.matched for r in results)
             if not matched:
                 continue
@@ -298,6 +313,7 @@ class WatchPlanMonitor:
                 triggered_at=current,
                 results=results,
                 analysis=analysis,
+                observed_at=current.astimezone(timezone.utc),
             )
             self.store.record_trigger(event)
             self._notify(plan, event)
@@ -474,12 +490,15 @@ def _event_to_dict(event: WatchTriggerEvent) -> dict[str, Any]:
         "plan_name": event.plan_name,
         "symbol": event.symbol,
         "triggered_at": event.triggered_at.isoformat(),
+        "observed_at": event.observed_at.isoformat() if event.observed_at else None,
         "results": [
             {
                 "condition": _condition_to_dict(item.condition),
                 "matched": item.matched,
                 "actual": item.actual,
                 "message": item.message,
+                "latest_bar_at": item.latest_bar_at.isoformat() if item.latest_bar_at else None,
+                "latest_bar_source": item.latest_bar_source,
             }
             for item in event.results
         ],
@@ -488,22 +507,31 @@ def _event_to_dict(event: WatchTriggerEvent) -> dict[str, Any]:
 
 
 def _decode_event(raw: dict[str, Any]) -> WatchTriggerEvent:
+    triggered_at = _parse_dt(raw.get("triggered_at"))
+    if triggered_at is None or not all(isinstance(raw.get(key), str) and raw[key] for key in ("id", "plan_id", "symbol")):
+        raise ValueError("Invalid watch-plan trigger identity or time")
+    results = raw.get("results") or []
+    if not isinstance(results, list) or any(not isinstance(item, dict) or not isinstance(item.get("matched"), bool) for item in results):
+        raise ValueError("Invalid watch-plan trigger results")
     return WatchTriggerEvent(
         id=str(raw["id"]),
         plan_id=str(raw["plan_id"]),
         plan_name=str(raw.get("plan_name", "")),
         symbol=str(raw["symbol"]),
-        triggered_at=_parse_dt(raw.get("triggered_at")) or datetime.now(),
+        triggered_at=triggered_at,
         results=[
             ConditionResult(
                 condition=_coerce_condition(item.get("condition", {})),
                 matched=bool(item.get("matched", False)),
                 actual=float(item["actual"]) if item.get("actual") is not None else None,
                 message=str(item.get("message", "")),
+                latest_bar_at=_parse_dt(item.get("latest_bar_at")),
+                latest_bar_source=str(item["latest_bar_source"]) if item.get("latest_bar_source") else None,
             )
-            for item in raw.get("results", []) or []
+            for item in results
         ],
         analysis=str(raw.get("analysis", "")),
+        observed_at=_parse_dt(raw.get("observed_at")),
     )
 
 

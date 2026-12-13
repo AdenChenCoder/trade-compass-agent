@@ -183,6 +183,7 @@ def to_job_run_payload_v2(run: RunRecord) -> s.JobRunPayload:
         job_id=run.job_id,
         status=run.status,
         started_at=run.started_at or run.created_at,
+        execution_started_at=run.started_at,
         finished_at=run.finished_at,
         ok=run.ok,
         message=run.message,

@@ -157,7 +157,7 @@ class Fact:
         stamp = self.observed_at or "时点未提供"
         details = json.loads(self.scope) if self.scope else {}
         labels = {"timeframe": "周期", "adjustment": "复权口径", "classification": "分类来源",
-                  "url": "来源地址", "market_date": "市场日期", "category": "资金类别"}
+                  "provider": "刊载媒体", "published_at": "刊载时间", "url": "来源地址", "market_date": "市场日期", "category": "资金类别"}
         notes = [f"{labels[k]}：{v}" for k, v in details.items() if k in labels]
         if details.get("adjusted") is not None:
             notes.append("复权数据" if details["adjusted"] else "未复权数据")
@@ -408,6 +408,11 @@ class EvidenceCatalog:
         stamp = stamp or meta.get("data_as_of") or meta.get("as_of")
         if stamp == value.get("date") and value.get("time") and "T" not in str(stamp):
             stamp = f"{stamp}T{value['time']}"
+        if tool in {"search_stock_news", "batch_search_news"} and observation_time(value.get("published_at")):
+            stamp = value["published_at"]
+            context["published_at"] = stamp
+            if isinstance(value.get("source"), str) and value["source"]:
+                context["provider"] = value["source"]
         if stamp:
             context["observed_at"] = observation_time(stamp, value.get("timezone") or meta.get("timezone") or "Asia/Shanghai")
         # Retrieved_at is intentionally not an observation timestamp.
@@ -455,7 +460,7 @@ class EvidenceCatalog:
                     continue
                 fid = hashlib.sha256((rid + pointer).encode()).hexdigest()[:24]
                 subject = " ".join(context.get(k, "") for k in ("symbol", "name")).strip()
-                scope = {k: context[k] for k in ("timeframe", "adjustment", "classification", "url") if context.get(k)}
+                scope = {k: context[k] for k in ("timeframe", "adjustment", "classification", "url", "published_at", "provider") if context.get(k)}
                 if kind == 'chip_cost':
                     scope['estimate'] = 'chip_cost_distribution'
                     if isinstance(meta.get('source'), str) and meta['source']:

@@ -136,8 +136,10 @@ class ContextBuilder:
         compression_config=None,
         trading_policy: str = "",
         frozen_system: str | None = None,
+        scoped_memory_dir=None,
     ) -> None:
         self.memory_dir = memory_dir
+        self.scoped_memory_dir = scoped_memory_dir
         self.skills = skills
         self._skills_config = skills_config
         self._memory_store = memory_store
@@ -159,6 +161,7 @@ class ContextBuilder:
 
     def current_session_state(self) -> str:
         return build_session_state(
+            scoped_memory_dir=self.scoped_memory_dir,
             memory_dir=self.memory_dir,
             skills=self.skills,
             skills_config=self._skills_config,

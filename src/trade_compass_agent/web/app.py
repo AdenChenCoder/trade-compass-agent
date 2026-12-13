@@ -112,6 +112,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 set_active_scheduler(scheduler)
                 logger.info("Scheduler started via lifespan")
 
+            from trade_compass_agent.bots.runtime import BotSupervisor
+            research_enabled = os.getenv("TRADE_COMPASS_BOT_RESEARCH_SCHEDULER", "").lower() in {"1", "true", "yes"}
+            bot_supervisor = BotSupervisor(config, automatic=not skip, research_automatic=research_enabled)
+            app.state.bot_supervisor = bot_supervisor
+            bot_supervisor.start()
+            stack.callback(bot_supervisor.stop)
+
             if config.channels.gateway_enabled:
                 _gateway_daemon = await _start_gateway(config)
                 from trade_compass_agent.channels.gateway import set_active_gateway

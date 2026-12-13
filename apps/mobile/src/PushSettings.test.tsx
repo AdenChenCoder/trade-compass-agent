@@ -58,6 +58,58 @@ it('requests permission from the switch tap and keeps both controls disabled unt
   expect(switchFor('接收任务提醒').disabled).toBe(false);
 });
 
+it('explains a slow system permission request and registers a late grant only once', async () => {
+  vi.stubGlobal('Notification', { permission: 'default', requestPermission: permission });
+  const requested = deferred<NotificationPermission>();
+  permission.mockReturnValueOnce(requested.promise);
+  await mount();
+  await toggle('手机通知');
+  expect(element.querySelector('#phone-notification-status')?.textContent).toContain('等待系统通知授权');
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+  expect(element.querySelector('#phone-notification-status')?.textContent).toContain('系统尚未返回通知权限');
+  expect(switchFor('手机通知').disabled).toBe(true);
+  expect(switchFor('手机通知').checked).toBe(false);
+  expect(vi.mocked(api).mock.calls.filter(call => call[1] === 'POST')).toHaveLength(0);
+
+  vi.stubGlobal('Notification', { permission: 'granted', requestPermission: permission });
+  await act(async () => requested.resolve('granted'));
+  expect(permission).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(api).mock.calls.filter(call => call[1] === 'POST').map(call => call[0])).toEqual(['push/subscription']);
+  expect(switchFor('手机通知').checked).toBe(true);
+  expect(element.querySelector('#phone-notification-status')?.textContent).toBe('通知已开启');
+});
+
+it('distinguishes a slow phone subscription from a slow confirmation by the computer', async () => {
+  const registration = await navigator.serviceWorker.getRegistration();
+  vi.mocked(registration!.pushManager.getSubscription).mockResolvedValue(null);
+  const pendingSubscription = deferred<typeof subscription>();
+  subscribe.mockReturnValueOnce(pendingSubscription.promise);
+  await mount();
+  await toggle('手机通知');
+  expect(element.querySelector('#phone-notification-status')?.textContent).toContain('正在建立手机通知订阅');
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+  expect(element.querySelector('#phone-notification-status')?.textContent).toContain('手机通知订阅耗时较长');
+
+  const pendingConfirmation = deferred<typeof server>();
+  const normalApi = vi.mocked(api).getMockImplementation()!;
+  vi.mocked(api).mockImplementation(async (...args) => {
+    if (args[0] === 'push/subscription') return pendingConfirmation.promise as ReturnType<typeof api>;
+    return normalApi(...args);
+  });
+  await act(async () => pendingSubscription.resolve(subscription));
+  expect(element.querySelector('#phone-notification-status')?.textContent).toContain('正在向电脑保存手机订阅');
+  await act(async () => { await vi.advanceTimersByTimeAsync(12000); });
+  expect(element.querySelector('#phone-notification-status')?.textContent).toContain('正在等待电脑响应');
+  expect(switchFor('手机通知').checked).toBe(false);
+
+  server = { ...server, subscribed: true };
+  await act(async () => pendingConfirmation.resolve(server));
+  expect(switchFor('手机通知').checked).toBe(true);
+  expect(element.querySelector('#phone-notification-status')?.textContent).toBe('通知已开启');
+  expect(subscribe).toHaveBeenCalledTimes(1);
+});
+
 it('turns off task reminders with phone notifications and requires a new task opt-in after re-enabling', async () => {
   server = { ...server, subscribed: true, tasks_enabled: true }; await mount();
   await toggle('手机通知');

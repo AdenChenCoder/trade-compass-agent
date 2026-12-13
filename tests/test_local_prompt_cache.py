@@ -222,7 +222,7 @@ def test_local_debate_research_does_not_overlap(monkeypatch):
         stages={"research": PlanStageAsset(id="research", agents=tuple(agents))}, agents=agents,
     )
     config = AppConfig(llm=LLMConfig(provider="lmstudio", model="qwen3.8-27b"))
-    state = SimpleNamespace(team=SimpleNamespace(id="test"), on_event=None, config=config)
+    state = SimpleNamespace(team=SimpleNamespace(id="test"), on_event=None, config=config, task="分析 600519")
     monkeypatch.setattr(debate_team, "_run_agent", worker)
     result = debate_team._run_research_stage(
         state, plan_asset=plan, symbol="600519", context="",

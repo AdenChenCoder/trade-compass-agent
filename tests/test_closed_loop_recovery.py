@@ -998,7 +998,7 @@ def test_auxiliary_review_outage_preserves_scheduled_report(tmp_path, monkeypatc
                        llm=LLMConfig(provider="openai"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
     completions = [
         ChatCompletion(content=None, tool_calls=[
-            ToolCall("m", "write_memory", json.dumps({"scope": "trade-log", "content": "当前暂无交易计划。"})),
+            ToolCall("m", "write_memory", json.dumps({"scope": "market-notes", "content": "当前暂无交易计划。"})),
         ]),
         *([ChatCompletion(content='{"valid":true,"issues":[]}')] if valid_review else
           [ChatCompletion(content="not-json"), ChatCompletion(content="still-not-json")]),

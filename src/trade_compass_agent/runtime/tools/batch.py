@@ -358,11 +358,16 @@ def tool_batch_search_news(stack: MarketStack, *, symbols: str, limit_per_symbol
                 description=f"search-news:{sym}",
             )
             parsed = json.loads(raw)
-            items = parsed.get("news") or parsed.get("articles") or []
-            compact = [
-                {"title": it.get("title", ""), "date": it.get("date", "")}
-                for it in items[:limit_per_symbol]
-            ]
+            if error := parsed.get("error"):
+                return sym, None, short_error_message(RuntimeError(str(error)))
+            items = parsed.get("news", parsed.get("articles"))
+            if not isinstance(items, list):
+                raise ValueError("新闻来源返回格式不完整")
+            compact = []
+            for item in items[:limit_per_symbol]:
+                published_at = item.get("published_at") or item.get("time") or item.get("date") or ""
+                compact.append({"title": item.get("title", ""), "date": published_at, "published_at": published_at,
+                                "source": item.get("source", ""), "url": item.get("url", "")})
             return sym, compact, None
         except Exception as exc:
             return sym, None, short_error_message(exc)

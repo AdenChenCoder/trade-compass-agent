@@ -28,6 +28,12 @@ _MAX_ROWS = 6000
 _BAR_FIELDS = "ts_code,trade_date,open,high,low,close,vol,amount"
 
 
+class TushareAPIError(ProviderError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(message)
+
+
 def query_tushare(api_name: str, *, token: str, timeout: float, fields: str = "", **params):
     """Use the official HTTPS API for both bars and fundamentals.
 
@@ -49,11 +55,15 @@ def query_tushare(api_name: str, *, token: str, timeout: float, fields: str = ""
             raise ProviderError(f"Tushare HTTP {response.status_code}")
         payload = response.json()
         if payload.get("code") != 0:
-            raise ProviderError(f"Tushare {payload.get('code')}: {payload.get('msg') or 'request failed'}")
+            code = payload.get("code")
+            message = f"Tushare {code}: {payload.get('msg') or 'request failed'}".replace(token, "[redacted]")
+            raise TushareAPIError(code, short_error_message(RuntimeError(message)))
         data = payload.get("data")
         if not isinstance(data, dict) or not isinstance(data.get("fields"), list) or not isinstance(data.get("items"), list):
             raise ProviderError("Tushare returned invalid data")
         return pd.DataFrame(data["items"], columns=data["fields"])
+    except TushareAPIError:
+        raise
     except Exception as exc:
         message = str(exc).replace(token, "[redacted]")
         raise ProviderError(short_error_message(RuntimeError(message))) from None

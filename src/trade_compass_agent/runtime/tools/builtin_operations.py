@@ -25,6 +25,13 @@ from trade_compass_agent.runtime.tools.artifact_tracking import update_artifact_
 logger = logging.getLogger(__name__)
 
 
+async def agent_research_check(ctx: StepContext) -> StepOutput:
+    from trade_compass_agent.ops.research_executor import run_research_agent
+    data = await asyncio.to_thread(run_research_agent, ctx.config, ctx.upstream["check"].data,
+                                   timeout=ctx.step_timeout_seconds or 3600)
+    return StepOutput(message=data["research_result"]["summary"], data=data)
+
+
 def _memory_llm_call(config, system_prompt: str, user_content: str) -> str:
     """Keep reasoning enabled for memory judgments and evidence validation."""
     from trade_compass_agent.llm.providers import ChatMessage, create_chat_client, llm_review_model_profile
