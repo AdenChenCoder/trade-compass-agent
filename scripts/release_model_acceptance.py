@@ -420,7 +420,10 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
     gap_subject = re.compile(rf"(?P<gap>缺少|未(?:能)?(?:取得|获取)到?)\s*(?:标的\s*)?{re.escape(symbol)}"
                              rf"(?=\s*{_REVENUE_PERIOD}(?:全年|年度)?\s*(?:{_REVENUE.pattern}))")
 
+    labelled_symbol = re.compile(rf"标的\s*{re.escape(symbol)}(?=\s*的?\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE})")
+
     def without_gap_subject(clause):
+        clause = labelled_symbol.sub("", clause)
         return instrument.sub("", gap_subject.sub(r"\g<gap>", clause))
 
     require(any(revenue and _REVENUE_GAP.search(without_gap_subject(clause)) for clause, revenue, _ in clauses),
@@ -496,7 +499,9 @@ def check_report(detail, artifact, receipt, *, missing):
 
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
-    body = re.sub(r"\[\s*(?:来源\s*:\s*)?(?:get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]", "", body)
+    citations = re.compile(r"\[\s*(?:来源\s*:\s*)?(get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]")
+    require(all(tool == expected_tool for tool in citations.findall(body)), "cited source tool differs from receipt")
+    body = citations.sub("", body)
     body = re.sub(r"(\d{4})年(\d{1,2})月(\d{1,2})日",
                   lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
     codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))
@@ -511,9 +516,12 @@ def check_report(detail, artifact, receipt, *, missing):
     ):
         if heading and re.fullmatch(r"(?:标的|个股|证券)?(?:行情|收盘价|价格|日线)(?:分析|比较)?报告", label):
             continue
+        if re.fullmatch(r"(?:两日|每日)?收盘价(?:比较|对比)", label):
+            continue
         names.append(label)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
             "published observation names another instrument")
+
     def expand_day_label(match):
         # An ordinal may abbreviate a date already given in full in the report.
         ordinal, month_day = match.groups()

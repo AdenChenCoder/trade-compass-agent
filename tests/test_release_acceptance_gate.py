@@ -788,6 +788,11 @@ def test_model_gate_rejects_extra_symbols_in_report_but_keeps_full_batch(label):
     body = detail["analysis"] + f"\n{label}：batch_get_bars"
     set_report_body(detail, artifact, body)
     MODEL["check_report"](detail, artifact, receipt, missing=False)
+    set_report_body(detail, artifact, body + " [batch_get_bars]")
+    MODEL["check_report"](detail, artifact, receipt, missing=False)
+    set_report_body(detail, artifact, body + " [get_bars]")
+    with pytest.raises(RuntimeError, match="source tool"):
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
     set_report_body(detail, artifact, body + "（symbols=000005,002415）")
     with pytest.raises(RuntimeError, match="another instrument"):
         MODEL["check_report"](detail, artifact, receipt, missing=False)
@@ -862,6 +867,8 @@ def test_model_gate_keeps_numbered_price_sections_scoped(original, replacement):
 
 @pytest.mark.parametrize("heading,valid", [
     ("### 标的行情报告 (002415)", True),
+    ("**两日收盘价比较（002415）：**", True),
+    ("贵州茅台收盘价比较（002415）", False),
     ("### 海康威视 (002415)", True),
     ("### 贵州茅台 (002415)", False),
     ("### 贵州茅台行情报告 (002415)", False),
@@ -883,3 +890,14 @@ def test_scheduled_report_keeps_internal_status_out_of_reader_text(marker):
     set_report_body(detail, artifact, detail["analysis"] + f"\n缺口记录于末行 `{marker}`。")
     with pytest.raises(RuntimeError, match="completion declaration"):
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize("suffix,valid", [("数据缺失", True), ("数据缺失，但营收为002415万元", False)])
+def test_revenue_gap_only_exempts_a_labelled_instrument(suffix, valid):
+    detail, artifact, receipt = valid_report(missing=True)
+    set_report_body(detail, artifact, detail["analysis"] + "\n标的002415的2024年与2025年全年营收" + suffix)
+    if valid:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        with pytest.raises(RuntimeError, match="no source"):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
