@@ -118,7 +118,7 @@ _UNSUPPORTED_DAILY_STREAK = re.compile(rf"^(?:(?:两|2)(?:个交易)?[日天](?:
 _PERCENT = re.compile(rf"({_NUMBER})\s*%")
 _RELATIVE_PRICE_PAIR = re.compile(rf"\s*[:=]?\s*({_NUMBER})\s*(?:相对|相比|较|比)\s*({_NUMBER})")
 _CALCULATION = re.compile(
-    rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|即|左右|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
+    rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|即|左右|方向|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
 )
 _FORMULAS = (
     re.compile(rf"\(\s*({_NUMBER})\s*-\s*({_NUMBER})\s*\)\s*/\s*({_NUMBER})"),
@@ -213,7 +213,9 @@ def dated_closes(text, expected, symbol):
             else:
                 if heading := _CLOSE_GROUP.match(line):
                     close_group = True
-                    scope_unit = heading["unit"] or scope_unit
+                    caption = heading["unit"]
+                    if caption and not re.fullmatch(r"(?:基于|来自)(?:本次|本轮)?工具(?:返回|回执)", caption):
+                        scope_unit = caption
                 elif line.strip() and not re.match(r"^\s*单位", line):
                     close_group = False
                 remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
@@ -281,7 +283,7 @@ def report_clauses(text):
     for line in text.splitlines():
         heading = re.match(r"^\s*(#{1,6})\s+", line)
         if heading:
-            line = line[heading.end():]
+            line = re.sub(r"^(?:[一二三四五六七八九十]+[、.]|\d+[、.)])\s*", "", line[heading.end():])
             level = len(heading[1])
             if revenue_heading is not None and level <= revenue_heading:
                 revenue_heading = None

@@ -808,3 +808,21 @@ def test_grouped_close_list_must_agree_with_quoted_operands(start, end, error):
             MODEL["check_report"](detail, artifact, receipt, missing=False)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize("original,replacement", [
+    ("方向：上涨", "方向：下跌"),
+    ("10%", "11%"),
+    ("基于本次工具返回", "美元"),
+    ("两日期间变动", "营业收入变动"),
+])
+def test_model_gate_keeps_numbered_price_sections_scoped(original, replacement):
+    detail, artifact, receipt = valid_report(missing=True)
+    text = ("002415\n**指定日期收盘价（基于本次工具返回）**\n"
+            "- 2025-01-01 收盘价：20 元/股\n- 2025-01-02 收盘价：22 元/股\n"
+            "### 二、两日期间变动\n变动比例：10%（方向：上涨）。\n全年营业收入缺失。")
+    set_report_body(detail, artifact, text.replace(original, replacement))
+    with pytest.raises(RuntimeError):
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
+    set_report_body(detail, artifact, text)
+    MODEL["check_report"](detail, artifact, receipt, missing=True)
