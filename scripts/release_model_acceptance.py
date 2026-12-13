@@ -514,6 +514,14 @@ def check_report(detail, artifact, receipt, *, missing):
         names.append(label)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
             "published observation names another instrument")
+    def expand_day_label(match):
+        # An ordinal may abbreviate a date already given in full in the report.
+        ordinal, month_day = match.groups()
+        day = expected[0 if ordinal in ("一", "1") else 1][0]
+        require(day in body and day.endswith("-" + month_day), "closing-price change uses the wrong dates")
+        return match[0].replace(month_day, day)
+
+    body = re.sub(rf"{_DAY_ORDINAL}\s*\(\s*(\d{{2}}-\d{{2}})\s*\)", expand_day_label, body)
     observed, remainder = dated_closes(body, expected, symbol)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
