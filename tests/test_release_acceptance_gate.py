@@ -974,3 +974,42 @@ def test_dated_close_gain_is_not_revenue_and_must_match_both_closes(separator):
         set_report_body(detail, artifact, invalid)
         with pytest.raises(RuntimeError):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("original", "replacement", "error"), [
+    ("02 | 20", "02 | 20", None),
+    ("02 | 20", "03 | 20", "dates"),
+    ("20 | 22", "22 | 20", "comparison close"),
+    ("002415", "000005", "another instrument"),
+    ("上涨", "下跌", "direction"),
+    ("10%", "12%", "incorrect"),
+    ("元/股", "万元", "closing-price change"),
+    ("收盘价", "成交量", "closing-price change"),
+])
+def test_comparison_table_checks_each_named_operand(original, replacement, error):
+    detail, artifact, receipt = valid_report()
+    prefix = detail["analysis"].partition("变动比例")[0]
+    table = ("## 变动比较\n| 证券代码 | 比较区间 | 第一日收盘价（元/股） | 第二日收盘价（元/股） | 方向 | 变动比例 |\n"
+             "|---|---|---|---|---|---|\n| 002415 | 2025-01-01 → 02 | 20 | 22 | 上涨 | +10% |")
+    set_report_body(detail, artifact, prefix + table.replace(original, replacement))
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=False)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize(("baseline", "extra", "error"), [
+    (20, "", None), (19, "", "incorrect"), (20, "营收增长10%。", "revenue"),
+])
+def test_dated_comparison_with_quoted_base_and_annual_gap(baseline, extra, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    prefix = detail["analysis"].partition("变动比例")[0]
+    body = (f"第二日（2025-01-02）收盘价 22 元/股 相对第一日（2025-01-01）收盘价 {baseline} 元/股 "
+            f"的变动比例为 +10%，方向为上涨。\n未获取到2025年与2024年全年营收数据。{extra}")
+    set_report_body(detail, artifact, prefix + body)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)

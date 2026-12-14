@@ -117,7 +117,7 @@ _ORDINAL_CLOSE = re.compile(
 )
 _PRICE_QUOTED_BASE = re.compile(
     rf"(?:相较于?|相比|相对|较|比)\s*(?:(?P<day>{_DAY})(?:日)?|{_DAY_ORDINAL}\s*\(\s*(?P<label_day>{_DAY})\s*\))\s*(?:的\s*)?收盘价?\s*"
-    rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
+    rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:的\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _DIRECTION_LABEL = re.compile(
     rf"^(?:(?:{_PRICE}\s*)?(?:相对|变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
@@ -142,7 +142,7 @@ _PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:(?:上
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
-    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|(?:未能?|无法)(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
+    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|(?:未能?|无法)(?:(?:取得|获取)到?|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
     rf"|{_REVENUE_SOURCE}\s*(?:在(?:行情|日)?(?:K线)?回执中)?(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可(?:用|得)|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
@@ -316,19 +316,33 @@ def report_clauses(text, expected, symbol):
         else:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             labels = ("比较期间", "变动方向", "变动比例")
-            headers = ["比较期间" if cell == "对比期间" else cell for cell in cells]
-            if close_context and not revenue_context and len(headers) == len(labels) and set(headers) == set(labels):
-                comparison_columns = tuple(headers.index(label) for label in labels)
+            aliases = {"对比期间": "比较期间", "比较区间": "比较期间", "方向": "变动方向"}
+            headers = [aliases.get(cell, cell) for cell in cells]
+            operands = ("第一日收盘价(元/股)", "第二日收盘价(元/股)")
+            extra = set(headers) - set(labels)
+            # A table can establish its own metric only with both labelled operands.
+            if (not revenue_context and len(set(headers)) == len(headers) and set(labels) <= set(headers)
+                    and (close_context or set(operands) <= extra)
+                    and extra - {"证券代码"} in (set(), set(operands))):
+                comparison_columns = headers
+                close_context = True
                 continue
             if comparison_columns is not None:
                 if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
                     continue
-                require(len(cells) == len(labels), "incomplete comparison columns")
-                period, movement, percentage = (cells[i] for i in comparison_columns)
-                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→)\s*({_DAY})", period)
+                require(len(cells) == len(comparison_columns), "incomplete comparison columns")
+                row = dict(zip(comparison_columns, cells, strict=True))
+                require(row.get("证券代码", symbol) == symbol, "comparison names another instrument")
+                if operands[0] in row:
+                    for label, (_, value) in zip(operands, expected, strict=True):
+                        require(re.fullmatch(_NUMBER, row[label]) and Decimal(row[label]) == value,
+                                "incorrect comparison close")
+                period, movement, percentage = (row[label] for label in labels)
+                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→)\s*({_DAY}|\d{{2}})", period)
                 require(pair, "incorrect comparison dates")
                 # An arrow runs from baseline to observation, unlike “B 相对 A”.
-                dates = (pair[1], pair[3]) if pair[2] == "→" else (pair[3], pair[1])
+                other = pair[3] if len(pair[3]) > 2 else pair[1][:-2] + pair[3]
+                dates = (pair[1], other) if pair[2] == "→" else (other, pair[1])
                 require(dates == tuple(day for day, _ in expected), "incorrect comparison dates")
                 require(re.fullmatch(_DIRECTION, movement) and _PERCENT.fullmatch(percentage),
                         "invalid comparison columns")
