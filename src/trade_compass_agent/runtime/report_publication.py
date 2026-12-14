@@ -495,14 +495,15 @@ TASK_REPORT_STATUS_INSTRUCTION = (
     "对照本轮任务明确要求的每项交付内容，写出可独立阅读的报告。"
     "正文用标题、表头或文字交代数字对应的对象、指标和单位。读者应能从正文理解这些数字。"
     "写完后按最终正文逐项核对，先补齐已有依据的漏项，正文无需展示核对过程。"
+    "证券行情报告先按任务列出报告对象和对照对象。任务给出代码时，在标题或表格中写明每个报告对象的证券代码，单只也要写明。"
     "任务限定报告对象时，标题、正文、表格和来源说明均只写指定对象，保留任务要求的对照对象。"
     "任务明确限定日期和指标时，数据依据也只列这些日期和指标，不附原始数据行。"
-    "若用户未指定格式，逐日比较时优先用表格，日期和各指标分别列出，表头写单位，表后单列要求的比较结果。"
+    "若用户未指定格式，逐日比较时优先用表格，每行对应一个标的和日期，指标分列，表头写单位，表后只列要求的比较结果。"
     "必要资料未取得时，在正文明确指出缺少的项目和期间，已核实的部分照常交付。得到的数据不得列为缺口。"
     "查询范围与报告范围分别处理。在相关数字旁用 [工具名] 标注来源，不要在报告中复述调用参数、批量代码列表或范围外的证券。"
     "每个来源标签必须逐字采用本轮返回该数据的工具名。调用 batch_get_bars 时，即使只展示一只证券也标注 [batch_get_bars]，不要照搬单只行情的示例。"
     "状态行只供程序读取，不会展示给读者。正文不得引用状态行、标签或字段名，直接说明缺口对结论的影响。"
-    "最后单独一行写 <task-report-status>...</task-report-status>，标签内为 JSON 对象，只含 missing_data 和 unfinished 两个数组。"
+    "最后一行按下方格式原样保留起止标签，两个标签之间填写状态 JSON，只含 missing_data 和 unfinished 两个数组。"
     "判定完成状态只依据本次用户委托。通用规则仅约束相关操作，不增加交付项目。"
     "若任务限定使用给定资料，只判断这些资料能否得出所要求的结果，不扩展为完整研究或交易评估。"
     "列入 missing_data 前，确认缺少该资料会使哪项必需结果无法得出；若仍能完成该项，就不列入。"
@@ -516,6 +517,22 @@ _TASK_STATUS_OPEN = "<task-report-status>"
 _TASK_STATUS_CLOSE = "</task-report-status>"
 _TASK_STATUS_BLOCK = re.compile(r"^[ \t]*<task-report-status>([^<]*)</task-report-status>[ \t]*$", re.MULTILINE)
 _TASK_STATUS_LINE = re.compile(r"^[ \t]*</?task-report-status>[^\n]*(?:\n|$)", re.MULTILINE)
+
+
+def _strip_invalid_status(body: str) -> str:
+    # A detached payload is never evidence of completion. Only discard it
+    # when the reserved tag is adjacent and the entire final line is metadata.
+    lines = body.rsplit("\n", 2)
+    if (len(lines) == 3 and lines[1].strip() in {_TASK_STATUS_OPEN, _TASK_STATUS_CLOSE}
+            and len(lines[2]) <= 8000):
+        try:
+            payload = json.loads(lines[2])
+        except (ValueError, RecursionError):
+            payload = None
+        if (isinstance(payload, dict) and set(payload) == {"missing_data", "unfinished"}
+                and all(isinstance(items, list) for items in payload.values())):
+            body = lines[0]
+    return _TASK_STATUS_LINE.sub("", body).rstrip()
 
 
 def _read_task_report_status(draft: str) -> tuple[str, str, str, list[Finding]]:
@@ -539,7 +556,7 @@ def _read_task_report_status(draft: str) -> tuple[str, str, str, list[Finding]]:
             raise ValueError
     except (ValueError, RecursionError):
         # A failed metadata declaration cannot prevent the user's report from being read.
-        return _TASK_STATUS_LINE.sub("", body).rstrip(), "unknown", "available", [
+        return _strip_invalid_status(body), "unknown", "available", [
             Finding("report", "completion_unconfirmed", "报告完整度未确认。"),
         ]
 

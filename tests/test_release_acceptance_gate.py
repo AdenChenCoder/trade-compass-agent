@@ -952,3 +952,16 @@ def test_batch_gate_preserves_query_evidence_outside_report_scope(fault):
     owned.update(result=raw, sha256=hashlib.sha256(raw.encode()).hexdigest())
     with pytest.raises(RuntimeError, match="batch evidence|another instrument"):
         MODEL["check_report"](detail, artifact, receipt, missing=False)
+
+
+@pytest.mark.parametrize("separator", ["，", "："])
+def test_dated_close_gain_is_not_revenue_and_must_match_both_closes(separator):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = ("002415 2025年1月1日收盘价20元，2025年1月2日收盘价22元。\n"
+            f"两日收盘价变动{separator}上涨 2 元/股，变动比例为10%。\n全年营收缺失。")
+    set_report_body(detail, artifact, body)
+    MODEL["check_report"](detail, artifact, receipt, missing=True)
+    for invalid in (body.replace("上涨 2", "上涨 3"), body + "营收上涨 2 元/股。"):
+        set_report_body(detail, artifact, invalid)
+        with pytest.raises(RuntimeError):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
