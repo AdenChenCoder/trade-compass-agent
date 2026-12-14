@@ -72,7 +72,7 @@
 | 模型/原生适配器 | 使用受影响的真实适配器；协议模拟不能证明真实认证、线程续接或模型行为 |
 | 状态所有权与升级恢复 | 新旧记录经正常入口可读；重启、升级及包含新增记录的回退不丢失历史或身份 |
 
-目前提供两个本地验证入口，须使用安装候选 wheel 的解释器：
+以下两个通用验收入口须使用安装候选 wheel 的解释器：
 
 ```bash
 /path/to/installed-venv/bin/python -I scripts/release_acceptance.py \
@@ -89,6 +89,16 @@
 正常场景必须完整成功；安全拦截了错误答案仍表示该正常任务未完成。
 真实缺口场景必须保留缺口与已核实内容，不能伪装成功。两者均保存摘要和失败证据，
 拒绝覆盖已有输出目录，不自动重采样。
+
+MCP 兼容性变更还需在装有候选 wheel 和待测 MCP SDK 的隔离环境分别执行以下命令。每个环境使用新的输出目录。
+
+```bash
+/path/to/installed-venv/bin/python -I /path/to/checkout/scripts/mcp_model_acceptance.py \
+  --wheel /path/to/candidate.whl --model MODEL_ID \
+  --output /outside/checkout/new-mcp-result
+```
+
+脚本连接本机 LM Studio，仅注册自带的 stdio 回显服务。首次成功、工具主动报错、重启后成功三个场景分别核对参数、服务端调用次数、回执状态和模型最终答复。查看输出目录中的 `acceptance.json` 和各场景记录区分失败环节。只有模拟工具数据和公开答复进入场景记录，模型续接上下文只在进程内传递。HTTP 和 SSE 需另行验证。
 
 单元测试默认阻止连接本机 LM Studio/Ollama 端点，即使调用异常被业务降级处理吞掉，也在测试收尾判失败；必须注入明确的模型替身。真实模型验收独立运行，并记录并发负载，不能让单元测试偷偷启动真实推理污染验收环境。
 
