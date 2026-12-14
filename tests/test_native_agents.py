@@ -22,9 +22,12 @@ import json, os, sys, time, uuid
 def emit(v):
     print(json.dumps(v), flush=True)
 def request_tool():
+    arguments=json.loads(os.environ.get('FAKE_ARGUMENTS','{"symbol":"600519","limit":3}'))
+    if os.environ.get("FAKE_DISTINCT_WINDOWS"):
+        arguments["limit"] = tool_number + 2
     emit({'id':'tool-request','method':'item/tool/call','params':{
         'tool':os.environ.get('FAKE_TOOL','get_bars'),
-        'arguments':json.loads(os.environ.get('FAKE_ARGUMENTS','{"symbol":"600519","limit":3}')),
+        'arguments':arguments,
         'callId': 'call-test' if tool_number == 1 else 'call-test-' + str(tool_number)}})
 for line in sys.stdin:
     msg=json.loads(line)

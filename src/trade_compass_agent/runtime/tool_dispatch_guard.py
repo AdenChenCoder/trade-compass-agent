@@ -19,6 +19,11 @@ def tool_dispatch_scope():
         _turn_dispatch.reset(token)
 
 
+def is_duplicate_receipt(name, value):
+    return (isinstance(value, dict) and value.get("code") == "duplicate_tool_call"
+            and value.get("execution") == "not_applied" and value.get("tool") == name)
+
+
 def _succeeded(result):
     try:
         payload = json.loads(result)
