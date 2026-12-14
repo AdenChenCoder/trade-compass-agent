@@ -275,10 +275,11 @@ def test_bot_research_composition_uses_null_receipt_and_keeps_supported_values()
         packet = json.loads(user)
         assert packet["草稿"] == draft
         assert packet["数据回执"][0]["calculations"][0]["value"] is None
-        return "12月4日折价0.25%。汇率归因：`unavailable`。"
+        return "12月4日折价0.25%。汇率归因：`unavailable`。归因缺项（value=null）。"
 
     revised, gaps = finish_gold_review(draft, evidence, correct, lambda: None)
     assert "汇率归因：数据缺失。" in revised
+    assert "value=null" not in revised and "归因缺项" in revised
     assert gaps and "0.25%" in revised and "2%" not in revised
     assert "汇率归因缺少可核实的输入" in revised
     fallback, gaps = finish_gold_review(draft, evidence, lambda *_: "", lambda: None)

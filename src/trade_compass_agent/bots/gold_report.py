@@ -28,7 +28,7 @@ _REVIEW = """你是正在交付这份黄金复盘的 Agent。根据本轮工具�
 Standard Bullion 序列是批发现货参考。天天基金累计收益率曲线换算的基金区间回报只保留两位小数。
 基金总回报若使用带华安分红记录的两端官净，应写清按期间无分红和拆分的原始披露核算。
 若取得基金总回报但缺少同区间正式基准，应保留基金回报并直说缺少基准，不能把两者合称为缺项。
-对 value=null 的归因，正文和摘要均说明缺项，删除所有大小、方向、上限、下限、占比和替代估算。
+对没有可核实数值的归因，正文和摘要均说明缺项，删除所有大小、方向、上限、下限、占比和替代估算。
 折溢价变化只能支撑该指标的描述，不能代替产品因素的合计归因。
 完整区间的 15:00 汇率、较短区间的纽约参考汇率及其他观察数据都只描述各自口径和覆盖范围，
 不能用它们计算 15:30 黄金归因的量级或界限。不能把境内金与 ETF 涨跌差当作基金跟踪偏差。
@@ -99,6 +99,13 @@ def _closing_observation(receipts):
         return f"{day} 缺项，同日未复权收盘回执不一致。", True
     value, = observations[day]
     return f"{day} · {value} 元/份", False
+
+
+# Keep the typed receipt intact. Render machine-readable missing-value
+# annotations only in the human-facing copy, never in stored evidence.
+_MISSING_FIELD = r"""(?:["']?value["']?\s*[:：=]\s*null|["']?data_status["']?\s*[:：=]\s*["']?unavailable["']?)"""
+_MISSING_ANNOTATION = re.compile(rf"[(（]\s*`?{_MISSING_FIELD}`?\s*[)）]", re.I)
+_MISSING_VALUE = re.compile(rf"(?<![A-Za-z0-9_/?&])`?(?:{_MISSING_FIELD}|unavailable)`?(?![A-Za-z0-9_/])", re.I)
 
 
 _CLOCK = re.compile(r"(?<![\d:])(?:[01]?\d|2[0-3])[:：][0-5]\d(?!\d)")
@@ -179,7 +186,7 @@ def finish_gold_review(draft, evidence, call, check_active, *, request=""):
         # The model sees the authoritative line and may echo it verbatim.
         revised = "\n".join(line for line in revised.splitlines() if line.strip() != closing_line).strip()
     if revised:
-        revised = re.sub(r"(?<![A-Za-z0-9_/])`?unavailable`?(?![A-Za-z0-9_/])", "数据缺失", revised)
+        revised = _MISSING_VALUE.sub("数据缺失", _MISSING_ANNOTATION.sub("（缺少可核实的数据）", revised))
         revised = _DATE_REFERENCE.sub(lambda match: date_references.get(match[0], "日期未核实"), revised)
         return "\n\n".join(filter(None, (closing_line, comparison_line, revised, known_gaps, spot_credit))), has_gaps
 
