@@ -89,7 +89,11 @@ _UP = ("上升", "上涨", "上行", "升至", "涨至", "向上", "走高", "�
 _DOWN = ("下降", "下跌", "下行", "降至", "跌至", "向下", "走低", "收跌")
 _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
-_ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)|相对)\s*"
+_SESSION_DATE = rf"(?:\s*\(\s*{_DAY}\s*\))?"
+_ORDERED_SESSIONS = (
+    rf"第[二2](?:日|天){_SESSION_DATE}\s*(?:{_CLOSE}\s*)?"
+    rf"(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天){_SESSION_DATE}|相对)\s*"
+)
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
 _CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|金额|额|率)"
 _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
@@ -97,7 +101,7 @@ _CHANGE_ORDER = r"(?:\s*\(\s*第[二2]日\s*(?:vs\.?|相比|相对)\s*第[一1]�
 _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}{_CHANGE_ORDER}", re.I)
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
-_REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
+_REFERENCE_DAY = rf"(?:第[一二12](?:日|天){_SESSION_DATE}|{_DAY}(?:日)?|前一日|上一交易日|前者)"
 _INLINE_CLOSE = re.compile(
     rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)\s*(?:的\s*)?收盘价?\s*(?:为|是|:|=)?\s*"
     rf"({_NUMBER})\s*({_QUOTE_UNIT})\s*(?=(?P<base>(?:为|作为)基准)|(?:相对)?{_CHANGE}|{_DIRECTION})",
