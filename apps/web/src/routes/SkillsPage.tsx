@@ -1,3 +1,4 @@
+import { formatDraftSkill } from "../../../shared/skill-message";
 import { motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -489,11 +490,11 @@ export function SkillsPage() {
                   <h3 className="detail-title">{parsedDoc.displayTitle ?? detail.name}</h3>
 
                   <div className="skill-command-bar">
-                    <code className="skill-command-code">/skill {detail.name}</code>
+                    <code className="skill-command-code">{formatDraftSkill(detail.name)}</code>
                     <button
                       type="button"
                       className="skill-command-copy"
-                      onClick={() => void copyText(`/skill ${detail.name}`, "command", detail.name)}
+                      onClick={() => void copyText(formatDraftSkill(detail.name), "command", detail.name)}
                     >
                       {copiedCommand === detail.name ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
                       <span>{copiedCommand === detail.name ? "已复制指令" : "复制调用指令"}</span>

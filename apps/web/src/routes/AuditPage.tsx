@@ -362,7 +362,7 @@ export function AuditPage() {
                       </span>
                     ))}
                   </div>
-                  <h3 className="detail-title">{detailSummary.headline}</h3>
+                  <h3 className="detail-title">{detailSummary.hasRichBody ? detailSummary.headline : detail.summary || detail.id}</h3>
                 </header>
 
                 <dl className="record-facts audit-record-facts">
@@ -398,7 +398,9 @@ export function AuditPage() {
                       <h4 className="document-label">事件产出摘要</h4>
                     </div>
                     <div className="skill-document">
-                      <MarkdownRenderer>{detailSummary.body}</MarkdownRenderer>
+                      <MarkdownRenderer components={{ img: ({ alt }) => <span>{alt || "图片"}</span> }}>
+                        {detailSummary.body}
+                      </MarkdownRenderer>
                     </div>
                   </section>
                 ) : null}

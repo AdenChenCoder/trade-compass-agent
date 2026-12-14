@@ -1,3 +1,4 @@
+import { sendSkillMessage } from "../../../shared/skill-message";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -194,4 +195,43 @@ it("sorts audit events newest-to-oldest and renders clean headlines with trigger
   const detail = view.querySelector('[aria-label="事件详情"]')!;
   expect(detail.textContent).toContain("请推演放量突破的确认与失效条件");
   expect(detail.querySelector(".skill-document h2")?.textContent).toBe("一、触发条件");
+});
+
+it("copies a command that addresses the exact skill even with a trailing dot", async () => {
+  const skill = { ...common, name: "learned.review.", description: "复核" };
+  vi.mocked(api.fetchSkills).mockResolvedValue({ skills: [skill], total: 1 });
+  vi.mocked(api.fetchSkillDetail).mockResolvedValue({ ...skill, content: "复核" });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  try {
+    await render("skills");
+    await click(".skill-open");
+    await click(".skill-command-bar button");
+    const command = view.querySelector(".skill-command-code")!.textContent!;
+    expect(writeText).toHaveBeenCalledWith(command);
+    expect(sendSkillMessage(command)).toBe("请加载并使用 learned.review. 技能");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("replays Markdown without fetching images from the audit record", async () => {
+  const event = { id: "a", event_type: "review", timestamp: "2026-12-01T08:00:00Z",
+    summary: "# 复查\n\n![趋势图](https://example.invalid/chart.png)", payload: {} };
+  vi.mocked(api.fetchAudit).mockResolvedValue([event]);
+  vi.mocked(api.fetchAuditEvent).mockResolvedValue(event);
+  await render("audit");
+  await click(".audit-event-open");
+  expect(view.querySelector("#audit-detail img")).toBeNull();
+  expect(view.querySelector("#audit-detail .skill-document")?.textContent).toContain("趋势图");
+});
+
+it("preserves the complete single-line audit summary in the detail", async () => {
+  const event = { id: "review-1", event_type: "review", timestamp: "2026-12-01T08:00:00Z",
+    summary: "1. 复查 [来源](https://example.invalid/report)", payload: {} };
+  vi.mocked(api.fetchAudit).mockResolvedValue([event]);
+  vi.mocked(api.fetchAuditEvent).mockResolvedValue(event);
+  await render("audit");
+  await click(".audit-event-open");
+  expect(view.querySelector("#audit-detail .detail-title")?.textContent).toBe(event.summary);
 });
