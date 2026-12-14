@@ -545,6 +545,7 @@ def check_report(detail, artifact, receipt, *, missing):
                     "batch evidence lost or changed a dated close")
 
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
+    body = re.sub(r"(?m)^[ \t]{0,3}(?:>[ \t]?)+", "", body)
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
     citations = re.compile(r"\[\s*(?:来源\s*:\s*)?(get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]")
     require(all(tool == expected_tool for tool in citations.findall(body)), "cited source tool differs from receipt")
