@@ -274,12 +274,13 @@ def test_bot_research_composition_uses_null_receipt_and_keeps_supported_values()
         assert "上限" in system
         packet = json.loads(user)
         assert packet["草稿"] == draft
-        assert packet["数据回执"][0]["calculations"][0]["value"] is None
-        return "12月4日折价0.25%。汇率归因：`unavailable`。归因缺项（value=null）。"
+        assert receipt["calculations"][0]["value"] is None
+        assert "fx_contribution_to_cny_gold" not in user and "null" not in user
+        assert len(packet["核实数据"]) == 1 and float(packet["核实数据"][0]["数值"]) == -0.25
+        assert "汇率归因" in packet["缺项"][0]
+        return "12月4日折价0.25%。汇率归因缺少同时点数据。"
 
     revised, gaps = finish_gold_review(draft, evidence, correct, lambda: None)
-    assert "汇率归因：数据缺失。" in revised
-    assert "value=null" not in revised and "归因缺项" in revised
     assert gaps and "0.25%" in revised and "2%" not in revised
     assert "汇率归因缺少可核实的输入" in revised
     fallback, gaps = finish_gold_review(draft, evidence, lambda *_: "", lambda: None)
@@ -332,7 +333,9 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
             assert tools is None and "上限" in messages[0].content
             packet = json.loads(messages[-1].content)
             assert packet["草稿"] == model_draft.replace("15:04", "未核实的时点")
-            assert packet["数据回执"] == [receipt]
+            assert len(packet["核实数据"]) == 1 and float(packet["核实数据"][0]["数值"]) == -7.15
+            assert "汇率归因" in packet["缺项"][0]
+            assert "fx_contribution_to_cny_gold" not in messages[-1].content
             assert packet["日期引用"] == {"{{日期:1}}": FIRST.isoformat(), "{{日期:2}}": LAST.isoformat()}
             return ChatCompletion(packet["程序收盘栏"] + "\n\n" + reviewed)
 

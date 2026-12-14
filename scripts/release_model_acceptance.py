@@ -460,7 +460,12 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
 
     labelled_symbol = re.compile(rf"标的\s*{re.escape(symbol)}(?=\s*的?\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE})")
 
+    comparison_subject = re.compile(
+        rf"(?P<verb>比较|对比)\s*{re.escape(symbol)}(?=\s*在\s*{_YEAR_LABEL}\s*(?:与|和|及|至))"
+    )
+
     def without_gap_subject(clause):
+        clause = comparison_subject.sub(r"\g<verb>", clause)
         clause = labelled_symbol.sub("", clause)
         return instrument.sub("", gap_subject.sub(r"\g<gap>", clause))
 
@@ -567,7 +572,7 @@ def check_report(detail, artifact, receipt, *, missing):
     ):
         if heading and re.fullmatch(r"(?:标的|个股|证券)?(?:行情|收盘价|价格|日线)(?:分析|比较)?报告", label):
             continue
-        if re.fullmatch(r"(?:两日|每日)?收盘价(?:比较|对比)", label):
+        if _CLOSE_GROUP.fullmatch(label) or re.fullmatch(r"(?:两日|每日)?收盘价(?:比较|对比)", label):
             continue
         names.append(label)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
@@ -581,6 +586,9 @@ def check_report(detail, artifact, receipt, *, missing):
         return match[0].replace(month_day, day)
 
     body = re.sub(rf"{_DAY_ORDINAL}\s*\(\s*(\d{{2}}-\d{{2}})\s*\)", expand_day_label, body)
+    # The caption may carry the ticker in the same position as a unit.
+    body = re.sub(rf"(?m)^([ \t#]*(?:指定日期|两日|每日)?收盘价(?:数据|明细|列表)?)\s*\({re.escape(symbol)}\)[ \t]*$",
+                  r"\1", body)
     observed, remainder = dated_closes(body, expected, symbol)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 

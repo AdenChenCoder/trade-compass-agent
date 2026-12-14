@@ -1032,3 +1032,19 @@ def test_symbol_scope_in_price_header_and_missing_annual_pair(column, suffix, er
             MODEL["check_report"](detail, artifact, receipt, missing=True)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("label", "extra", "error"), [
+    ("指定日期收盘价", "", None),
+    ("其他公司", "", "another instrument"),
+    ("指定日期收盘价", "营收为002415万元。", "revenue"),
+])
+def test_ticker_in_close_caption_and_comparison_subject(label, extra, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"].replace("| 日期", f"**{label}（002415）**\n| 日期")
+    set_report_body(detail, artifact, body + f"\n任务要求比较002415在2025年与2024年全年营收。缺少全年营收数据。{extra}")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
