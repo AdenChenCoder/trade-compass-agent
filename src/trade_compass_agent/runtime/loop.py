@@ -80,6 +80,12 @@ _CHART_REPLY_INSTRUCTION = (
     "已请求的图表由工具结果随最终答复附上。正文用文字解释结果和限制，"
     "不要在正文中生成 Markdown 或 HTML 图片，也不要编码或输出图像字节。"
 )
+_BATCH_REPORT_GUIDANCE = (
+    "批量回执中的证券是取数范围。按原任务选择报告对象和指定的对照对象，保留各自代码。"
+    "简称只用任务或回执明确提供的内容。若已足够作答，只交付要求的结果、相关依据和必要缺口。"
+    "引用本次批量行情用 [batch_get_bars]。除非任务明确要求，不另附查询说明、取数代码列表或区间。"
+    "最后按原约定单独写完整的 <task-report-status>...</task-report-status> 状态行。"
+)
 _REPLY_INSTRUCTION = (
     "资料收集完成。直接用已有工具结果和原任务要求撰写发给用户的最终答复。"
     "如有缺口请如实说明。此阶段没有可用工具，也不要在正文里写出工具调用。"
@@ -712,16 +718,17 @@ class AgentLoop:
         reserve = getattr(client, "response_token_limit", 0)
         _budget = TokenBudget(self.config, context_window=window,
                               output_reserve=reserve if type(reserve) is int else 0)
-        def compact_context(*, in_turn, request_tools):
+        def compact_context(*, in_turn, request_tools, suffix=()):
             nonlocal messages
             if _budget.enabled:
+                inputs = [*messages, *suffix] if suffix else messages
                 measured = None
                 if str(getattr(client, "name", "")).startswith("lmstudio"):
                     counter = getattr(client, "measure_input_tokens", None)
                     if callable(counter):
-                        measured = counter(messages, tools=request_tools)
+                        measured = counter(inputs, tools=request_tools)
                 _est_tokens = measured.input_tokens if measured is not None else _budget.estimate(
-                    messages, tools_schemas=request_tools,
+                    inputs, tools_schemas=request_tools,
                 )
                 source_counts = dict(zip(map(id, messages), measured.public_message_tokens)) if measured is not None else {}
                 source_counter = (lambda item: source_counts[id(item)]) if len(source_counts) == len(messages) else None
@@ -1112,8 +1119,14 @@ class AgentLoop:
                 is_last_round = (_round == max_rounds - 1)
                 answer_only = write_reply or (is_last_round and streamable_reply)
                 request_tools = None if answer_only else tool_schemas
+                # Keep the scope reminder next to the large receipt for inference only.
+                # Count it in the request budget without saving it as a user turn.
+                suffix = []
+                if (not answer_only and self.capture_task_report_completion and tool_calls_log
+                        and tool_calls_log[-1][0] == "batch_get_bars"):
+                    suffix.append(ChatMessage(role="user", content=_BATCH_REPORT_GUIDANCE))
                 if _round:
-                    compact_context(in_turn=True, request_tools=request_tools)
+                    compact_context(in_turn=True, request_tools=request_tools, suffix=suffix)
                     _check_cancelled()
                 if health is not None:
                     health.enter("model")
@@ -1131,11 +1144,12 @@ class AgentLoop:
                         final_text += chunk
                     answer_delta(chunk)
 
+                if answer_only:
+                    suffix.append(ChatMessage(role="user", content=_REPLY_INSTRUCTION))
                 try:
                     with llm_tool_choice("none" if is_last_round else None):
                         completion = client.stream_complete(
-                            [*messages, ChatMessage(role="user", content=_REPLY_INSTRUCTION)]
-                            if answer_only else messages,
+                            [*messages, *suffix] if suffix else messages,
                             tools=request_tools,
                             on_delta=_on_delta,
                             is_cancelled=is_cancelled,

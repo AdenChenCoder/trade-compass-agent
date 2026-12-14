@@ -312,16 +312,20 @@ def report_clauses(text, expected, symbol):
         else:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             labels = ("比较期间", "变动方向", "变动比例")
-            if close_context and not revenue_context and len(cells) == len(labels) and set(cells) == set(labels):
-                comparison_columns = tuple(cells.index(label) for label in labels)
+            headers = ["比较期间" if cell == "对比期间" else cell for cell in cells]
+            if close_context and not revenue_context and len(headers) == len(labels) and set(headers) == set(labels):
+                comparison_columns = tuple(headers.index(label) for label in labels)
                 continue
             if comparison_columns is not None:
                 if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
                     continue
                 require(len(cells) == len(labels), "incomplete comparison columns")
                 period, movement, percentage = (cells[i] for i in comparison_columns)
-                pair = re.fullmatch(rf"({_DAY})\s*(?:相对|相比|较)\s*({_DAY})", period)
-                require(pair and pair.groups() == (expected[1][0], expected[0][0]), "incorrect comparison dates")
+                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→)\s*({_DAY})", period)
+                require(pair, "incorrect comparison dates")
+                # An arrow runs from baseline to observation, unlike “B 相对 A”.
+                dates = (pair[1], pair[3]) if pair[2] == "→" else (pair[3], pair[1])
+                require(dates == tuple(day for day, _ in expected), "incorrect comparison dates")
                 require(re.fullmatch(_DIRECTION, movement) and _PERCENT.fullmatch(percentage),
                         "invalid comparison columns")
                 parts = [f"变动方向: {movement}", f"变动比例: {percentage}"]

@@ -282,3 +282,50 @@ def test_revenue_source_failure_survives_in_report_and_job_api(tmp_path, monkeyp
     assert verification["execution"] == "completed" and verification["data"] == "insufficient"
     assert any(finding["code"] == "source_unavailable" and finding["tool"] == "web_search"
                and finding["scope"] == query for finding in verification["findings"])
+
+
+def test_batch_scope_guidance_is_only_in_the_model_request(tmp_path, monkeypatch):
+    task = "查询000001、000005、002415，只比较002415和000005。"
+    raw = json.dumps({"results": {s: {"bars": [{"C": 50}]} for s in ("000001", "000005", "002415")}})
+    body = "002415 与 000005 的收盘价均为50元/股。"
+    seen = []
+
+    class Client:
+        name = model = "mock"
+
+        def stream_complete(self, messages, **kwargs):
+            seen.append(list(messages))
+            if len(seen) == 1:
+                return ChatCompletion(content="", tool_calls=[ToolCall(
+                    "batch", "batch_get_bars", '{"symbols":"000001,000005,002415"}')])
+            return ChatCompletion(content=declare_status(body))
+
+        complete = stream_complete
+
+    config = AppConfig(data_dir=tmp_path/"data", memory_dir=tmp_path/"memory",
+                       data_provider="sample", agent=AgentConfig(learning_enabled=False))
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Client())
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.registry.ToolRegistry.execute", lambda *_: raw)
+    monkeypatch.setattr("trade_compass_agent.ops.delivery.DeliveryRouter.deliver", lambda *_: None)
+    job = PromptJobStore(config.data_dir/"scheduler.db").create(
+        name="对照", prompt=task, schedule="sat 23:59", delivery_channels=())
+    runs = SqliteRunStore(config.data_dir/"scheduler.db")
+    PromptJobExecutor(config, runs).execute(job)
+    run = runs.recent_runs(job_id="custom:" + job.id)[0]
+    assert run.status == "completed" and len(seen) == 2
+    assert task in seen[0][-1].content
+    assert seen[1][-2].role == "tool" and seen[1][-2].content == raw
+    instruction = seen[1][-1].content
+    assert "批量回执" in instruction and "对照" in instruction
+    monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
+    monkeypatch.setattr("trade_compass_agent.web.agent_api.load_app_config", lambda: config)
+    from trade_compass_agent.web.app import create_app
+    api = TestClient(create_app())
+    detail = api.get("/api/jobs/runs/" + run.id).json()
+    data = detail["step_runs"][0]["data"]
+    history = api.get("/api/agent/sessions/" + data["session_id"]).json()["messages"]
+    assert all(instruction not in m["content"] for m in history)
+    assert history[-1]["content"] == detail["analysis"]
+    assert body in detail["analysis"] and "000001" not in detail["analysis"]
+    artifact = json.loads((config.data_dir/"report_artifacts"/(data["verification"]["artifact_id"]+".json")).read_text())
+    assert artifact["receipts"][0]["result"] == raw
