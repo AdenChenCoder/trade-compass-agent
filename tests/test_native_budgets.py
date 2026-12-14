@@ -42,6 +42,7 @@ def started_turns(config):
 
 def test_native_turn_keeps_more_than_thirty_receipts_and_resumes(budget_config, monkeypatch):
     monkeypatch.setenv("FAKE_TOOL_COUNT", "35")
+    monkeypatch.setenv("FAKE_DISTINCT_WINDOWS", "1")
     events = []
     loop = AgentLoop.from_config(budget_config, on_event=events.append)
     calls = iter(range(100))
@@ -213,3 +214,22 @@ def test_http_turn_exposes_partial_completion_after_repeated_tool_results(budget
     assert body["degraded"] is True
     assert any("反复返回相同结果" in warning for warning in body["warnings"])
     assert "任务未全部完成" in body["summary"]
+
+def test_native_identical_calls_keep_both_receipts_but_execute_once(budget_config, monkeypatch):
+    monkeypatch.setenv("FAKE_TOOL_COUNT", "2")
+    loop = AgentLoop.from_config(budget_config)
+    calls = []
+
+    def read(name, arguments):
+        calls.append(name)
+        return '{"value":1}'
+
+    monkeypatch.setattr(loop._tools, "_execute", read)
+    response = loop.run_turn("查询行情")
+    saved = loop.session_store.load(response.session_id)
+    receipts = [json.loads(m.content) for m in saved.messages if m.role == "tool"]
+    assert calls == ["get_bars"]
+    assert len(receipts) == 2
+    assert receipts[0]["value"] == 1
+    assert receipts[1]["code"] == "duplicate_tool_call"
+    assert receipts[1]["execution"] == "not_applied"
