@@ -275,9 +275,10 @@ def test_bot_research_composition_uses_null_receipt_and_keeps_supported_values()
         packet = json.loads(user)
         assert packet["草稿"] == draft
         assert packet["数据回执"][0]["calculations"][0]["value"] is None
-        return "12月4日折价0.25%。汇率归因缺少同时点数据。"
+        return "12月4日折价0.25%。汇率归因：`unavailable`。"
 
     revised, gaps = finish_gold_review(draft, evidence, correct, lambda: None)
+    assert "汇率归因：数据缺失。" in revised
     assert gaps and "0.25%" in revised and "2%" not in revised
     assert "汇率归因缺少可核实的输入" in revised
     fallback, gaps = finish_gold_review(draft, evidence, lambda *_: "", lambda: None)
@@ -329,7 +330,7 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
             assert self.calls == 3
             assert tools is None and "上限" in messages[0].content
             packet = json.loads(messages[-1].content)
-            assert packet["草稿"] == model_draft
+            assert packet["草稿"] == model_draft.replace("15:04", "未核实的时点")
             assert packet["数据回执"] == [receipt]
             assert packet["日期引用"] == {"{{日期:1}}": FIRST.isoformat(), "{{日期:2}}": LAST.isoformat()}
             return ChatCompletion(packet["程序收盘栏"] + "\n\n" + reviewed)
@@ -484,3 +485,11 @@ def test_attribution_automatically_reads_authorized_feeds(tmp_path, monkeypatch,
         assert "benchmarkIndexCode=VERIFIED" in first["source_url"]
         assert "fundCode=518880" in first["supporting_source_urls"][0]
     assert "fixture-secret" not in json.dumps(result) and "fixture-token" not in json.dumps(result)
+
+def test_gold_draft_times_need_task_context_or_receipts():
+    from trade_compass_agent.bots.gold_report import _review_draft
+
+    draft = "提醒 09:31，参考价 15:00，报价 14:22。"
+    evidence = [("quote", json.dumps({"as_of": "2026-12-04T15:00:00"}))]
+    assert _review_draft(draft, "请在9：31提醒", evidence) == draft.replace("14:22", "未核实的时点")
+    assert _review_draft(draft, "提醒 09:31 和 14:22", evidence) == draft

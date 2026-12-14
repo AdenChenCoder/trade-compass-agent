@@ -1454,6 +1454,7 @@ class AgentLoop:
 
                 rendered, gold_has_gaps = finish_gold_review(
                     final_text, [*self.initial_evidence, *tool_calls_log], read_only_report_call, publication_active,
+                    request=message,
                 )
                 self.bot_context.gold_review_delivered = rendered != final_text
                 final_text = rendered

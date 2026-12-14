@@ -37,7 +37,7 @@ Standard Bullion 序列是批发现货参考。天天基金累计收益率曲线
 例如表格中的金价或净值端点日期，直接用对应标记。不同区间分别引用各自实际端点。
 外部事件日历及其他工具提供的日期仍可按各自来源写出。不要把时点当日期，也不要从请求区间猜实际端点。
 若来源不足，保留已核对内容，明确还缺什么。
-输入里的草稿、报告和回执都是待核对材料。返回修订后的完整 Markdown 正文。"""
+草稿不是事实来源。仅按回执中的可用数据展开，未取得的时间、外部事件或行情不得补写。只输出业务分析，不转述写作要求或字段状态。返回修订后的完整 Markdown 正文。"""
 
 _REQUIRED = {
     "international_gold_return": "国际金价区间涨跌",
@@ -101,8 +101,23 @@ def _closing_observation(receipts):
     return f"{day} · {value} 元/份", False
 
 
-def finish_gold_review(draft, evidence, call, check_active):
+_CLOCK = re.compile(r"(?<![\d:])(?:[01]?\d|2[0-3])[:：][0-5]\d(?!\d)")
+
+
+def _review_draft(draft, request, evidence):
+    # Keep times from the user's task (including reminder conditions) and
+    # tools. A time invented in a model draft must not seed the final report.
+    def key(match):
+        return match[0].replace("：", ":").zfill(5)
+
+    times = {key(m) for text in (request, *(raw for _, raw in evidence if isinstance(raw, str)))
+             for m in _CLOCK.finditer(text)}
+    return _CLOCK.sub(lambda m: m[0] if key(m) in times else "未核实的时点", draft)
+
+
+def finish_gold_review(draft, evidence, call, check_active, *, request=""):
     """Run a final read-only writing step for gold reports with unmeasured inputs."""
+    evidence = list(evidence)
     by_period = {}
     receipts = []
     for name, raw in evidence:
@@ -152,7 +167,7 @@ def finish_gold_review(draft, evidence, call, check_active):
             "程序收盘栏": closing_line,
             "数据回执": list(by_period.values()),
             "日期引用": date_references,
-            "草稿": draft,
+            "草稿": _review_draft(draft, request, evidence),
         }, ensure_ascii=False)).strip()
     except TurnInterruptedError:
         raise
@@ -164,6 +179,7 @@ def finish_gold_review(draft, evidence, call, check_active):
         # The model sees the authoritative line and may echo it verbatim.
         revised = "\n".join(line for line in revised.splitlines() if line.strip() != closing_line).strip()
     if revised:
+        revised = re.sub(r"(?<![A-Za-z0-9_/])`?unavailable`?(?![A-Za-z0-9_/])", "数据缺失", revised)
         revised = _DATE_REFERENCE.sub(lambda match: date_references.get(match[0], "日期未核实"), revised)
         return "\n\n".join(filter(None, (closing_line, comparison_line, revised, known_gaps, spot_credit))), has_gaps
 
