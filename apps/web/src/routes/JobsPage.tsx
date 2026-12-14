@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/table";
 import type { CustomJob, JobRun, ScheduledJob, SchedulerConfig, StepRun } from "@/lib/types";
 import { DELIVERY_CHANNEL_OPTIONS } from "@/lib/types";
+import { sortByRecency } from "@/lib/recency";
 import {
   createCustomJob,
   deleteCustomJob,
@@ -572,8 +573,8 @@ export function JobsPage() {
   });
 
   const jobs = jobsQuery.data ?? [];
-  const customJobs = customJobsQuery.data ?? [];
-  const runs = runsQuery.data ?? [];
+  const customJobs = sortByRecency(customJobsQuery.data ?? [], (job) => job.created_at);
+  const runs = sortByRecency(runsQuery.data ?? [], (run) => run.started_at);
   const schedulerDirty =
     schedulerDraft !== null &&
     schedulerQuery.data !== undefined &&

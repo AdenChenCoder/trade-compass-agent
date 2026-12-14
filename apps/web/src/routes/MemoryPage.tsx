@@ -1,5 +1,6 @@
 import { getPnlClassName, positivePrefix } from "@/lib/market-presentation";
 import { accountKindLabel } from "@/lib/account-labels";
+import { sortByRecency } from "@/lib/recency";
 import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { PageHeading } from "@/components/layout/PageHeading";
 import { useState } from "react";
@@ -104,9 +105,13 @@ function MemoryEntries({ target }: { target: "memory" | "user" }) {
     );
   }
 
-  const filtered = data.entries.filter((entry) =>
-    (memoryStatus === "all" || entry.status === memoryStatus) &&
-    (!filter || entry.text.toLowerCase().includes(filter.toLowerCase())));
+  const filtered = sortByRecency(
+    data.entries.filter((entry) =>
+      (memoryStatus === "all" || entry.status === memoryStatus) &&
+      (!filter || entry.text.toLowerCase().includes(filter.toLowerCase()))),
+    (entry) => entry.created_at,
+    { tieBreak: "reverse-index" },
+  );
   const stateLabels = { active: "有效", candidate: "候选", archived: "历史", all: "全部" };
   const sourceLabels: Record<string, string> = {
     agent: "Agent 记录",
@@ -291,9 +296,13 @@ function DecisionList() {
     reflected: "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400",
   };
 
-  const filtered = statusFilter === "all"
-    ? data.decisions
-    : data.decisions.filter((d) => d.status === statusFilter);
+  const filtered = sortByRecency(
+    statusFilter === "all"
+      ? data.decisions
+      : data.decisions.filter((d) => d.status === statusFilter),
+    (d) => d.decided_at,
+    { tieBreak: "reverse-index" },
+  );
 
   const awaitingCount = data.stats.awaiting_reflection ?? 0;
 
@@ -434,17 +443,24 @@ function InstrumentsList() {
     );
   }
 
+  const orderedInstruments = sortByRecency(
+    data.instruments,
+    (sym) => data.created_at?.[sym],
+    { tieBreak: (a, b) => a.localeCompare(b) },
+  );
+
   return (
     <div className="space-y-4">
-      <p className="text-xs text-muted-foreground">{data.instruments.length} 个标的</p>
+      <p className="text-xs text-muted-foreground">{data.instruments.length} 个标的 · 按建档时间倒序</p>
       <div className="flex flex-wrap gap-2">
-        {data.instruments.map((sym) => (
+        {orderedInstruments.map((sym) => (
           <div key={sym} className="flex items-center gap-1.5">
             <Button
               size="sm"
               aria-pressed={selected === sym}
               variant={selected === sym ? "default" : "outline"}
               className="cursor-pointer font-mono transition-colors"
+              title={data.created_at?.[sym] ? `建档于 ${data.created_at[sym].slice(0, 10)}` : undefined}
               onClick={() => setSelected(sym === selected ? null : sym)}
             >
               {sym}

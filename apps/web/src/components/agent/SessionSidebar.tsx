@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NewBadge } from "@/components/ui/new-badge";
 import type { AgentSessionSummary } from "@/lib/agent-api";
+import { sortByRecency } from "@/lib/recency";
 import { cn } from "@/lib/utils";
 
 function formatRelativeTime(iso: string): string {
@@ -130,7 +131,10 @@ export function SessionSidebar({
   const [editTitle, setEditTitle] = useState("");
   const [savingTitle, setSavingTitle] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const filteredSessions = filterSessions(sessions, searchQuery);
+  const filteredSessions = sortByRecency(
+    filterSessions(sessions, searchQuery),
+    (session) => session.updated_at,
+  );
   const grouped = groupSessions(filteredSessions);
 
   const startEditing = useCallback((session: AgentSessionSummary) => {

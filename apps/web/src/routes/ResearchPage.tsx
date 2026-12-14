@@ -13,6 +13,7 @@ import {
 } from "@/lib/workbench-api";
 import type { ResearchRun, StrategyDefinition, StrategyVersion } from "@/lib/research-types";
 import { cn } from "@/lib/utils";
+import { latestTimestampMs, parseTimestampMs, sortByRecency } from "@/lib/recency";
 
 const marketNames = { CN: "A 股", US: "美股", HK: "港股" };
 const money = (value: number) =>
@@ -159,7 +160,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       {result.open_positions.length ? (
         <div className="text-sm">
           <h3 className="font-medium">期末未平仓</h3>
-          {result.open_positions.map((position) => (
+          {sortByRecency(result.open_positions, (p) => p.entry_date, { tieBreak: "reverse-index" }).map((position) => (
             <p key={position.symbol} className="mt-2 text-muted-foreground">
               {position.symbol} · {position.quantity} 股 · 买入 {position.entry_date} @{" "}
               {position.entry_price.toFixed(3)} · 估值 {position.mark_price.toFixed(3)}（
@@ -172,7 +173,7 @@ function ResearchResult({ run }: { run: ResearchRun }) {
       {result.trades.length ? (
         <div className="overflow-x-auto">
           <table className="w-full whitespace-nowrap text-left text-sm">
-            <caption className="mb-2 text-left font-medium">已平仓交易</caption>
+            <caption className="mb-2 text-left font-medium">已平仓交易（最新平仓在前）</caption>
             <thead>
               <tr className="border-b text-muted-foreground">
                 {["买入日", "卖出日", "股数", "买价", "卖价", "总费用", "净盈亏"].map((label) => (
@@ -183,7 +184,11 @@ function ResearchResult({ run }: { run: ResearchRun }) {
               </tr>
             </thead>
             <tbody>
-              {result.trades.map((trade, index) => (
+              {sortByRecency(
+                result.trades,
+                (trade) => latestTimestampMs(trade.exit_date, trade.entry_date),
+                { tieBreak: "reverse-index" },
+              ).map((trade, index) => (
                 <tr key={`${trade.entry_date}-${index}`} className="border-b tabular-nums">
                   {[
                     trade.entry_date,
@@ -289,7 +294,7 @@ export function ResearchPage() {
                 </p>
               ) : strategies.data?.length ? (
                 <div className="space-y-1">
-                  {strategies.data.map((version) => (
+                  {sortByRecency(strategies.data, (version) => version.created_at).map((version) => (
                     <button
                         disabled={save.isPending}
                       key={`${version.definition.strategy_id}-${version.version}`}
@@ -326,7 +331,7 @@ export function ResearchPage() {
                 </p>
               ) : runs.data?.length ? (
                 <div className="space-y-1">
-                  {runs.data.map((run) => (
+                  {sortByRecency(runs.data, (run) => run.created_at).map((run) => (
                     <button
                       key={run.run_id}
                       onClick={() => setCurrentRun(run)}
@@ -335,12 +340,15 @@ export function ResearchPage() {
                         currentRun?.run_id === run.run_id && "bg-muted",
                       )}
                     >
-                      <span className="block font-medium">
+                      <span className="block font-medium tabular-nums">
                         {run.symbol} · {run.result.total_return_pct.toFixed(2)}%
                       </span>
                       <span className="mt-1 block text-xs text-muted-foreground">
                         {run.strategy_snapshot.definition.name} ·{" "}
                         {run.evidence_stage === "sample_demo" ? "示例" : "探索性回测"}
+                        {parseTimestampMs(run.created_at) !== null
+                          ? ` · ${new Date(run.created_at).toLocaleDateString("zh-CN")}`
+                          : ""}
                       </span>
                     </button>
                   ))}

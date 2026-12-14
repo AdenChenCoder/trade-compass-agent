@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { BotFollowupReplay } from './BotFollowupReplay';
+import { sortByRecency } from './recency';
 import { SuspensionNotice } from './BotWhyPanel';
 import {
   attentionAnchor,
@@ -958,7 +959,7 @@ export function BotAttentionCard({
 }
 
 export function LabSummary({ lab }: { lab: Lab }) {
-  const trades = lab.recent_trades ?? [];
+  const trades = sortByRecency(lab.recent_trades ?? [], trade => trade.timestamp, { tieBreak: 'reverse-index' });
   const returnTone = lab.total_return_pct > 0 ? 'market-up' : lab.total_return_pct < 0 ? 'market-down' : '';
   return (
     <div className="bot-lab-summary">

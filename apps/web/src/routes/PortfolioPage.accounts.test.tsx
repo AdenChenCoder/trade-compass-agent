@@ -163,4 +163,45 @@ describe("trade form account selection and submission", () => {
       price: 1550,
     });
   });
+
+  it("orders open positions and realized trades newest-to-oldest", async () => {
+    vi.mocked(fetchAccounts).mockResolvedValue([
+      { id: "acct-short", kind: "short_stock", name: "短线股票", description: "", capital: 300_000, used: 50_000, utilization_pct: 16.7, created_at: "2026-01-01T00:00:00Z" },
+    ]);
+    vi.mocked(fetchPortfolio).mockResolvedValue({
+      accounts: [],
+      positions_by_account: {
+        short_stock: [
+          { symbol: "000001", name: "平安银行", account: "short_stock", quantity: 1000, avg_cost: 10, last_price: 10.5, market_value: 10500, unrealized_pnl: 500, opened_at: "2026-10-01T09:35:00Z" },
+          { symbol: "300750", name: "宁德时代", account: "short_stock", quantity: 100, avg_cost: 210, last_price: 220, market_value: 22000, unrealized_pnl: 1000, opened_at: "2026-12-06T09:45:00Z" },
+        ],
+        etf_rotation: [],
+        mid_term: [],
+        long_term: [],
+        mixed: [],
+      },
+      trades: [],
+      realized_trades: [
+        { account: "short_stock", symbol: "600036", quantity: 500, entry_price: 32, exit_price: 34, pnl: 980, fees: 20, opened_at: "2026-10-01T09:30:00Z", closed_at: "2026-10-10T14:50:00Z" },
+        { account: "short_stock", symbol: "600519", quantity: 100, entry_price: 1500, exit_price: 1560, pnl: 5900, fees: 100, opened_at: "2026-12-01T09:30:00Z", closed_at: "2026-12-06T14:50:00Z" },
+      ],
+      costs: { commission_rate: 0.00025, min_commission: 5, stamp_duty_rate: 0.0005, transfer_fee_rate: 0.00001, slippage_bps: 2, min_lot_size: 100, price_limit_pct: 0.1, st_price_limit_pct: 0.05 },
+    } satisfies PortfolioResponse);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(<QueryClientProvider client={queryClient}><PortfolioPage /></QueryClientProvider>);
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
+
+    const tables = container.querySelectorAll("table");
+    const positionSymbols = Array.from(tables[0].querySelectorAll("tbody tr td:nth-child(2) .font-mono")).map(el => el.textContent);
+    expect(positionSymbols).toEqual(["300750", "000001"]);
+
+    const realizedSymbols = Array.from(tables[1].querySelectorAll("tbody tr td:nth-child(2)")).map(el => el.textContent);
+    expect(realizedSymbols).toEqual(["600519", "600036"]);
+  });
 });

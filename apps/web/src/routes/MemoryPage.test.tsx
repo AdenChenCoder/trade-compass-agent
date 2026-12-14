@@ -158,3 +158,26 @@ it.each([
   expect(container.textContent).not.toContain("经 AI 审查后合并");
   expect(container.textContent).not.toContain("待复评");
 });
+
+it("orders active memory entries newest-to-oldest by creation timestamp", async () => {
+  const base = { confidence: 0.9, access_count: 1, source: "user_pin", status: "active", version: 1, reason: "admitted", evidence: [], pinned: true, needs_review: false };
+  read.mockResolvedValue({
+    chars_used: 20,
+    char_limit: 3000,
+    entries: [
+      { ...base, index: 0, entry_id: "m-old", text: "十月记录的旧纪律", created_at: "2026-10-05T08:00:00Z" },
+      { ...base, index: 1, entry_id: "m-new", text: "十二月新增的最新纪律", created_at: "2026-12-06T09:30:00Z" },
+      { ...base, index: 2, entry_id: "m-mid", text: "十一月补充的中期纪律", created_at: "2026-11-12T09:30:00Z" },
+    ],
+  });
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  await act(async () => root.render(<QueryClientProvider client={client}><MemoryPage /></QueryClientProvider>));
+  for (let i = 0; i < 10 && !container.textContent?.includes("十二月新增的最新纪律"); i++) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+  }
+  const texts = [...container.querySelectorAll(".memory-entry p.leading-relaxed")].map((el) => el.textContent);
+  expect(texts).toEqual(["十二月新增的最新纪律", "十一月补充的中期纪律", "十月记录的旧纪律"]);
+});
