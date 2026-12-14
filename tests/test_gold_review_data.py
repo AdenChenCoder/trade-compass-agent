@@ -332,7 +332,7 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
             assert packet["草稿"] == model_draft
             assert packet["数据回执"] == [receipt]
             assert packet["日期引用"] == {"{{日期:1}}": FIRST.isoformat(), "{{日期:2}}": LAST.isoformat()}
-            return ChatCompletion(reviewed)
+            return ChatCompletion(packet["程序收盘栏"] + "\n\n" + reviewed)
 
     model = Model()
     monkeypatch.setattr(gold_review, "tool_gold_etf_review_data", lambda *a, **kw: json.dumps(receipt))
@@ -341,7 +341,7 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
     BotExecutor(config, service).execute(claim)
     replies = [m for m in service.snapshot(bot_id)["messages"] if m["role"] == "assistant"]
     assert len(replies) == 1
-    assert "2026-12-04 · 7.428 元/份" in replies[0]["content"]
+    assert replies[0]["content"].count("2026-12-04 · 7.428 元/份") == 1
     body = replies[0]["content"]
     assert "**复盘区间** · 2026-11-04 至 2026-12-04" in body
     assert "起点 2026-11-04，终点 2026-12-04" in body and "12 月 10 日 CPI" in body

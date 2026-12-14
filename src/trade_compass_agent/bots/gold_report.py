@@ -161,6 +161,9 @@ def finish_gold_review(draft, evidence, call, check_active):
         logger.warning("Gold review writing did not complete (%s)", type(exc).__name__)
         revised = ""
     if revised:
+        # The model sees the authoritative line and may echo it verbatim.
+        revised = "\n".join(line for line in revised.splitlines() if line.strip() != closing_line).strip()
+    if revised:
         revised = _DATE_REFERENCE.sub(lambda match: date_references.get(match[0], "日期未核实"), revised)
         return "\n\n".join(filter(None, (closing_line, comparison_line, revised, known_gaps, spot_credit))), has_gaps
 
