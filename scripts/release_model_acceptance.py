@@ -140,7 +140,8 @@ _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|�
 _DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?|价差|上涨|上升)\s*$")
 _PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:(?:上涨|上升)\s*)?(?:({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*)?")
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
-_REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
+_YEAR_LABEL = r"(?:19|20)\d{2}\s*(?:年度?)?"
+_REVENUE_PERIOD = rf"(?:{_YEAR_LABEL}(?:\s*(?:与|和|及|至|、|-)\s*{_YEAR_LABEL})?\s*(?:的\s*)?)?"
 _REVENUE_GAP = re.compile(
     rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|(?:未能?|无法)(?:(?:取得|获取)到?|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
     rf"|{_REVENUE_SOURCE}\s*(?:在(?:行情|日)?(?:K线)?回执中)?(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可(?:用|得)|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
@@ -238,7 +239,7 @@ def dated_closes(text, expected, symbol):
         if date_col is not None:
             close_col = None
             for i, cell in enumerate(cells):
-                label = _CLOSE_COLUMN.fullmatch(cell)
+                label = _CLOSE_COLUMN.fullmatch(re.sub(rf"^{re.escape(symbol)}\s+", "", cell))
                 if label:
                     unit = label[1] if label[1] is not None else label[2]
                     if unit:

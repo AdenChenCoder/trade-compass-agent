@@ -1013,3 +1013,20 @@ def test_dated_comparison_with_quoted_base_and_annual_gap(baseline, extra, error
             MODEL["check_report"](detail, artifact, receipt, missing=True)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("column", "suffix", "error"), [
+    ("002415 收盘价", "", None),
+    ("000005 收盘价", "", "another instrument"),
+    ("002415 开盘价", "", "closing prices"),
+    ("002415 收盘价", "，营收为002415万元", "revenue"),
+])
+def test_symbol_scope_in_price_header_and_missing_annual_pair(column, suffix, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    body = detail["analysis"].replace("| 收盘价 |", f"| {column} |")
+    set_report_body(detail, artifact, body + f"\n未获取到 002415 2024 年度及 2025 年度的全年营收数值{suffix}。")
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
