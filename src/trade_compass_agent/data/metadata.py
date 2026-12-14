@@ -1,9 +1,41 @@
 """Describe observations separately from the time an API/tool returns them."""
 
 from datetime import datetime, timezone
+from enum import Enum
 from zoneinfo import ZoneInfo
 
 from trade_compass_agent.domain import Bar
+
+
+class EvidenceStatus(str, Enum):
+    AVAILABLE = "available"
+    SAMPLE = "sample"
+    SYNTHETIC = "synthetic"
+    UNAVAILABLE = "unavailable"
+
+
+def evidence_status(record: dict) -> EvidenceStatus:
+    """Normalize producer metadata before any extraction or interpretation.
+
+    These are protocol fields, never words searched in a report or source text.
+    A parent that is ineligible cannot be rehabilitated by a nested payload.
+    Absence of a negative marker preserves legacy producers; it does not certify
+    that their observations or an interpretation of them are true.
+    """
+    meta = record.get("_meta")
+    layers = (record, meta) if isinstance(meta, dict) else (record,)
+    tags = {layer[key] for layer in layers
+            for key in ("source", "provider", "data_status", "status")
+            if isinstance(layer.get(key), str)}
+    if "sample" in tags or any(layer.get("is_sample") for layer in layers):
+        return EvidenceStatus.SAMPLE
+    if "synthetic" in tags or any(layer.get("is_synthetic") or layer.get("synthetic") for layer in layers):
+        return EvidenceStatus.SYNTHETIC
+    if (tags & {"disabled", "unavailable"}
+            or any(layer.get("error") or layer.get("unavailable")
+                   or layer.get("has_real_fundamentals") is False for layer in layers)):
+        return EvidenceStatus.UNAVAILABLE
+    return EvidenceStatus.AVAILABLE
 
 
 def bars_metadata(bars: list[Bar], provider: str, timeframe: str) -> dict:

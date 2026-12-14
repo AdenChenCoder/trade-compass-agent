@@ -17,6 +17,8 @@ class DataQuality:
     degraded: bool = False
     execution_warnings: list[str] = field(default_factory=list)
     findings: list[dict] = field(default_factory=list)
+    failed_news_queries: dict[str, str] = field(default_factory=dict)
+    empty_news_queries: dict[str, str] = field(default_factory=dict)
 
     def reject(self, code, message, tool, scope=""):
         self.degraded = True
@@ -31,7 +33,7 @@ _LABELS = {"analyze_portfolio": "持仓行情", "get_bars": "K线", "batch_get_b
            "get_market_constraints": "交易约束", "get_fund_flow": "资金流", "get_chip_distribution": "筹码数据"}
 _LABELS.update({"compute_ma": "均线", "compute_rsi": "RSI", "compute_macd": "MACD",
                 "compute_bollinger": "布林带", "compute_volume_ratio": "量比", "get_fundamentals": "基本面",
-                "search_stock_news": "个股新闻", "search_announcements": "公告",
+                "search_stock_news": "个股新闻", "batch_search_news": "批量个股新闻", "search_announcements": "公告",
                 "search_market_flash": "市场快讯", "search_hot_stocks": "热门股数据"})
 
 
@@ -128,6 +130,12 @@ def _quality_queries(name, data):
             timeframe = f"error:{data.get('content_hash', '')}"
         # Fact-check repairs retain the existing same-bucket correction contract;
         # runtime/invalid-bucket failures need the stronger receipt correlation.
+    if name == "batch_search_news" and isinstance(data.get("results"), dict):
+        for symbol, items in data["results"].items():
+            yield (name, symbol, timeframe), {"news": items}
+        for symbol, error in data.get("errors", {}).items():
+            yield (name, symbol, timeframe), {"error": error}
+        return
     if name == "sina_realtime_quote" or name == "batch_get_bars":
         results = ({row["symbol"]: row for row in data.get("quotes", []) if isinstance(row, dict) and row.get("symbol")}
                    if name == "sina_realtime_quote" else data.get("results", {}))
@@ -157,9 +165,15 @@ def assess_data_quality(
     auxiliary_memory_scopes: set[str] | frozenset[str] = frozenset(),
 ) -> DataQuality:
     """Keep per-query failures; a later successful retry can resolve that query."""
+    from trade_compass_agent.runtime.tool_dispatch_guard import is_duplicate_receipt
+
     latest = {}
     result = DataQuality()
     for name, data in payloads(tool_results):
+        # A rejected repeat has no new source result. Keep the original receipt
+        # for quality assessment and leave both calls in the session history.
+        if is_duplicate_receipt(name, data):
+            continue
         if name == "place_paper_trade":
             if data.get("trade_rejected") is True and data.get("error"):
                 result.execution_warnings.append(str(data["error"]))
@@ -192,9 +206,14 @@ def assess_data_quality(
                 continue
             reason = "查询参数有误，未取得对应数据" if data.get("error_type") == "invalid_arguments" else "暂不可用"
             result.warnings.append(f"{label}{'（' + scope + '）' if scope else ''}{reason}")
+            if name == "batch_search_news":
+                result.failed_news_queries[scope] = result.warnings[-1]
             if name in _CORE_DATA:
                 result.reject("invalid_arguments" if data.get("error_type") == "invalid_arguments" else "source_unavailable",
                               result.warnings[-1], name, scope)
+        if name == "batch_search_news" and data.get("news") == []:
+            result.warnings.append(f"{label}（{scope}）返回 0 条")
+            result.empty_news_queries[scope] = result.warnings[-1]
         if isinstance(data.get("unavailable"), list) and data["unavailable"]:
             result.warnings.append(f"{label}部分数据未取得：{', '.join(data['unavailable'])}")
         if data.get("errors"):

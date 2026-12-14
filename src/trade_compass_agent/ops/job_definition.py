@@ -88,6 +88,10 @@ class StepContext:
     report_appendix: str = ""
     review_period: ReviewPeriod | None = None
     review_replay: ReviewReplay | None = None
+    report_task: str | None = None
+    premarket_report: bool = False
+    workflow_assignments: dict[str, Any] = field(default_factory=dict)
+    weekly_strategy_report: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +123,7 @@ class JobRegistry:
 
         s = config.scheduler
         overrides = BuiltinJobDeliveryStore(config.data_dir / "scheduler.db").all()
-        builtin = _builtin_jobs(s, overrides)
+        builtin = builtin_job_definitions(s, overrides)
         from trade_compass_agent.ops.autonomous_trading import JOB_ID
         from trade_compass_agent.portfolio.trading_policy import AutonomousTradingStore
         for job in builtin:
@@ -139,7 +143,7 @@ def _delivery(
     return DeliveryConfig(channels=channels, silent_on_success=silent_on_success)
 
 
-def _builtin_jobs(s, overrides: dict[str, tuple[str, ...]] | None = None) -> list[JobDefinition]:
+def builtin_job_definitions(s, overrides: dict[str, tuple[str, ...]] | None = None) -> list[JobDefinition]:
     """Construct built-in JobDefinitions."""
     from trade_compass_agent.ops.autonomous_trading import JOB_ID, SCHEDULE
     o = overrides or {}
@@ -208,3 +212,7 @@ def _builtin_jobs(s, overrides: dict[str, tuple[str, ...]] | None = None) -> lis
             delivery=_delivery("weekly", ("web_log", "feishu", "wecom", "weixin"), o),
         ),
     ]
+
+
+# Keep the existing build-time asset check compatible.
+_builtin_jobs = builtin_job_definitions

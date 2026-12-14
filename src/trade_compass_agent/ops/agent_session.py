@@ -40,7 +40,9 @@ SCHEDULER_OUTPUT_RULES = (
     "- 工具没有返回的日期、数值、单位或事件细节不能补写为确定事实；公告标题不证明分红日期或金额。"
     "新闻按原始事件日期标注，旧新闻不能写成今日行情；数值换算须保留原始单位并核算。"
     "任务失败只能证明相应检查或报告未完成，不能据此断言没有任何成交或风控执行\n"
-    "- 最终答复必须是一份完整报告，先写最终结论，再写依据、执行结果与数据缺口；工具调用前的中间稿仅保留在过程记录中\n"
+    "- 最终答复必须是一份完整报告，先写最终结论，再写依据与数据缺口。"
+    "只读查询的结果就是任务要求的数据和分析，不另列执行日志。涉及交易或写入时，按回执说明实际结果；"
+    "失败和未确认状态必须如实保留。工具调用前的中间稿仅保留在过程记录中\n"
     "- 完成工具调用后，将仍有效的分析和后续更正整合进最终答复，删除已撤回的结论，不要仅回复「已记录」「已完成」\n"
     "- 遵守本轮模拟交易权限：允许自主交易且作出买卖决策时，调用交易工具执行，不停留在建议或等待用户确认\n"
     "- 未执行的建议才用「建议…」「计划…」「关注…」；已成交须依据工具回执，失败与继续持有须说明原因\n"
@@ -211,7 +213,9 @@ class ScheduledAgentSession:
                         store._commit_guard = guard_execution
                 turn_options = {"is_cancelled": cancelled}
                 dated_prompt = (f"本次任务日期：{self.run_date.isoformat()}（{self.config.scheduler.timezone}）。"
-                                "本任务的今天及本周均以此日期为基准，工具取回时间不改变归档日。\n\n" + prompt)
+                                "本任务的今天及本周均以此日期为基准，工具取回时间不改变归档日。"
+                                + (f"本次独立执行标识：{self.run_id}。历史运行的工具结果不能替代本次取数。"
+                                   if self.run_id else "") + "\n\n" + prompt)
                 replay = self.review_period is not None and self.review_period.replay_sources is not None
                 request = dated_prompt if replay else wrap_scheduler_prompt(dated_prompt)
                 response = agent.run_turn(request, session_id=self.session_id,

@@ -25,6 +25,8 @@ def declare_status(body, *, missing_data=(), unfinished=()):
     ("unlabeled_metric", "partial", "required_content_missing"),
     ("silent", "unknown", "completion_unconfirmed"),
     ("malformed", "unknown", "completion_unconfirmed"),
+    ("detached", "unknown", "completion_unconfirmed"),
+    ("business_json", "unknown", "completion_unconfirmed"),
 ])
 def test_job_delivers_business_answer_without_a_publication_review(tmp_path, monkeypatch, case, report, code):
     task = "列出原始收盘价，计算价格变动并说明方向。"
@@ -39,11 +41,15 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
         body = "价格由6.60元/股升至7.46元/股。价格上涨13.03%。"
     if case in {"missing", "optional", "silent", "malformed"}:
         body += "营收资料未取得，暂不能比较。"
+    if case == "business_json":
+        body += '\n{"missing_data":[],"unfinished":[]}'
     responses = {
         "missing": declare_status(body, missing_data=["缺少营收资料，无法比较。"]),
         "unfinished": declare_status(body, unfinished=["尚未交付任务所需的对照表。"]),
         "unlabeled_metric": declare_status(body, unfinished=["正文未标明两笔价格是收盘价。"]),
         "silent": body,
+        "business_json": body,
+        "detached": body + '\n</task-report-status>\n{"missing_data":[],"unfinished":[]}',
         "malformed": body + '\n<task-report-status>{"missing_data":[]}</task-report-status>',
     }
     response = responses.get(case, declare_status(body))
@@ -85,7 +91,10 @@ def test_job_delivers_business_answer_without_a_publication_review(tmp_path, mon
     assert calls == ["get_bars"]
     assert publication_tasks == []
     assert any(SCHEDULER_OUTPUT_RULES in p and task in p for p in execution_prompts)
-    required_guidance = ("数字对应的对象、指标和单位", "按最终正文逐项核对",
+    required_guidance = ("每个来源标签必须逐字采用本轮返回该数据的工具名", "每轮都必须在报告末尾单独声明本轮状态",
+                         "正文不得引用状态行、标签或字段名", "数据依据也只列这些日期和指标", "标题、正文、表格和来源说明均只写指定对象", "保留任务要求的对照对象",
+                         "数字对应的对象、指标和单位", "按最终正文逐项核对", "每个报告对象的证券代码",
+                         "在相关数字旁用 [工具名] 标注来源", "达到次数上限后不再请求该工具", "改动查询参数也算再次调用",
                          "即使正文已经说明缺口，也必须将对应项目写入 missing_data")
     assert all(all(rule in p for rule in required_guidance) for p in execution_prompts if task in p)
 
@@ -273,3 +282,50 @@ def test_revenue_source_failure_survives_in_report_and_job_api(tmp_path, monkeyp
     assert verification["execution"] == "completed" and verification["data"] == "insufficient"
     assert any(finding["code"] == "source_unavailable" and finding["tool"] == "web_search"
                and finding["scope"] == query for finding in verification["findings"])
+
+
+def test_batch_scope_guidance_is_only_in_the_model_request(tmp_path, monkeypatch):
+    task = "查询000001、000005、002415，只比较002415和000005。"
+    raw = json.dumps({"results": {s: {"bars": [{"C": 50}]} for s in ("000001", "000005", "002415")}})
+    body = "002415 与 000005 的收盘价均为50元/股。"
+    seen = []
+
+    class Client:
+        name = model = "mock"
+
+        def stream_complete(self, messages, **kwargs):
+            seen.append(list(messages))
+            if len(seen) == 1:
+                return ChatCompletion(content="", tool_calls=[ToolCall(
+                    "batch", "batch_get_bars", '{"symbols":"000001,000005,002415"}')])
+            return ChatCompletion(content=declare_status(body))
+
+        complete = stream_complete
+
+    config = AppConfig(data_dir=tmp_path/"data", memory_dir=tmp_path/"memory",
+                       data_provider="sample", agent=AgentConfig(learning_enabled=False))
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Client())
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.registry.ToolRegistry.execute", lambda *_: raw)
+    monkeypatch.setattr("trade_compass_agent.ops.delivery.DeliveryRouter.deliver", lambda *_: None)
+    job = PromptJobStore(config.data_dir/"scheduler.db").create(
+        name="对照", prompt=task, schedule="sat 23:59", delivery_channels=())
+    runs = SqliteRunStore(config.data_dir/"scheduler.db")
+    PromptJobExecutor(config, runs).execute(job)
+    run = runs.recent_runs(job_id="custom:" + job.id)[0]
+    assert run.status == "completed" and len(seen) == 2
+    assert task in seen[0][-1].content
+    assert seen[1][-2].role == "tool" and seen[1][-2].content == raw
+    instruction = seen[1][-1].content
+    assert "批量回执" in instruction and "对照" in instruction
+    monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
+    monkeypatch.setattr("trade_compass_agent.web.agent_api.load_app_config", lambda: config)
+    from trade_compass_agent.web.app import create_app
+    api = TestClient(create_app())
+    detail = api.get("/api/jobs/runs/" + run.id).json()
+    data = detail["step_runs"][0]["data"]
+    history = api.get("/api/agent/sessions/" + data["session_id"]).json()["messages"]
+    assert all(instruction not in m["content"] for m in history)
+    assert history[-1]["content"] == detail["analysis"]
+    assert body in detail["analysis"] and "000001" not in detail["analysis"]
+    artifact = json.loads((config.data_dir/"report_artifacts"/(data["verification"]["artifact_id"]+".json")).read_text())
+    assert artifact["receipts"][0]["result"] == raw

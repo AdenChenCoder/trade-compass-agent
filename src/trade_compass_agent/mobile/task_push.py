@@ -13,6 +13,9 @@ from trade_compass_agent.config import load_app_config
 from trade_compass_agent.ops.notifications import JsonNotificationStore
 
 logger = logging.getLogger(__name__)
+_ATTENTION_EVENT = "bot-attention:"
+_ANNOUNCEMENT_EVENT = "bot-announcement:"
+_SUSPENSION_EVENT = "bot-suspension:"
 
 
 class TaskPushQueue:
@@ -67,7 +70,7 @@ class TaskPushQueue:
                 for event in events:
                     created = event.get('created_at')
                     event_id = event.get('event_id')
-                    if (not isinstance(event_id, str) or not event_id.startswith('job-run:')
+                    if (not isinstance(event_id, str) or not event_id.startswith(('job-run:', 'research-check:', 'bot-update:', _ATTENTION_EVENT, _ANNOUNCEMENT_EVENT, _SUSPENSION_EVENT))
                             or not isinstance(created, (float, int)) or not math.isfinite(created)
                             or not max(recipient['enabled_since'], now - 86400) <= created <= now):
                         continue
@@ -80,7 +83,7 @@ class TaskPushQueue:
             # Source events older than 24h are never re-enqueued, so old tombstones can be removed.
             conn.execute("DELETE FROM task_outbox WHERE created_at<?", (now - 7 * 86400,))
 
-    def dispatch_one(self, devices):
+    def dispatch_one(self, devices, *, attention_deadline=None, announcement_deadline=None, suspension_deadline=None):
         now = time.time()
         with closing(self.push.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -92,28 +95,81 @@ class TaskPushQueue:
             attempt = item['attempts'] + 1
             conn.execute("UPDATE task_outbox SET status='sending', attempts=?, next_at=? WHERE id=?",
                          (attempt, now + 60, item['id']))
-            subscription = conn.execute("SELECT s.subscription FROM subscriptions s "
+            subscribed = conn.execute("SELECT s.subscription FROM subscriptions s "
                 "JOIN task_preferences p USING(device_id) WHERE device_id=?", (item['device_id'],)).fetchone()
+            subscription = subscribed['subscription'] if subscribed else None
         approved = any(d['device_id'] == item['device_id'] and d['status'] == 'approved'
                        for d in devices.list_devices())
-        invalid_subscription = False
+        expired_endpoint = None
+        attention = item["event_id"].startswith(_ATTENTION_EVENT)
+        announcement = item["event_id"].startswith(_ANNOUNCEMENT_EVENT)
+        suspension = item["event_id"].startswith(_SUSPENSION_EVENT)
+        check_deadline = announcement_deadline if announcement else suspension_deadline if suspension else None
+        cutoff = item["created_at"] + 86400
+        if subscription and approved:
+            if attention:
+                attention_id, _, message_id = item["event_id"].removeprefix(_ATTENTION_EVENT).partition(":")
+                cutoff = attention_deadline(attention_id, message_id, cutoff) if attention_deadline and attention_id and message_id else None
+            elif announcement or suspension:
+                cutoff = check_deadline(item["event_id"].split(":", 1)[1]) if check_deadline else None
+        if subscription and approved and cutoff is not None:
+            # The source check may wait on application state while the user or another worker changes this attempt.
+            approved = any(d['device_id'] == item['device_id'] and d['status'] == 'approved'
+                           for d in devices.list_devices())
+            with closing(self.push.connect()) as conn:
+                current = conn.execute(
+                    "SELECT s.subscription FROM task_outbox o LEFT JOIN task_preferences p ON p.device_id=o.device_id "
+                    "LEFT JOIN subscriptions s ON s.device_id=p.device_id "
+                    "WHERE o.id=? AND o.status='sending' AND o.attempts=? AND o.next_at>?",
+                    (item['id'], attempt, time.time()),
+                ).fetchone()
+            if current is None:
+                return True
+            subscription = current['subscription']
+        remaining = int(cutoff - time.time()) if cutoff is not None else 0
         if not subscription or not approved:
             result = 'cancelled'
-        elif now - item['created_at'] >= 86400 or attempt > 24:
+        elif cutoff is None:
+            result = 'cancelled'
+        elif remaining < 1 or attempt > 24:
             result = 'expired'
         else:
-            value = json.loads(subscription['subscription'])
-            payload = json.dumps({'id': item['id'], 'kind': 'task', 'title': '交易罗盘任务消息',
-                'body': '电脑有一条新的任务结果。打开交易罗盘查看。'}, ensure_ascii=False)
-            result = self.push.send_payload(value, payload, ttl=min(3600, int(item['created_at'] + 86400 - now)),
+            value = json.loads(subscription)
+            is_bot = attention or announcement or suspension
+            payload = json.dumps({
+                'id': item['id'],
+                'kind': 'bot_attention' if is_bot else 'task',
+                'title': '交易罗盘 Bot 消息' if is_bot else '交易罗盘任务消息',
+                'body': '投资幕僚有一条新消息。打开交易罗盘查看。' if is_bot else '电脑有一条新的任务结果。打开交易罗盘查看。',
+            }, ensure_ascii=False)
+            result = self.push.send_payload(value, payload, ttl=min(3600, remaining),
                                             topic=item['id'])
-            invalid_subscription = result == 'expired'
+            if result == 'expired':
+                expired_endpoint = value['endpoint']
         with closing(self.push.connect()) as conn, conn:
-            conn.execute("UPDATE task_outbox SET status=?, next_at=? WHERE id=? AND status='sending' AND attempts=?",
-                         (result, time.time() + min(3600, 30 * 2 ** min(attempt - 1, 7)), item['id'], attempt))
-        if invalid_subscription:
-            self.push.unsubscribe(item['device_id'], endpoint=json.loads(subscription['subscription'])['endpoint'])
+            settled = conn.execute("UPDATE task_outbox SET status=?, next_at=? WHERE id=? AND status='sending' AND attempts=?",
+                                   (result, time.time() + min(3600, 30 * 2 ** min(attempt - 1, 7)), item['id'], attempt)).rowcount
+        if expired_endpoint and settled:
+            self.push.unsubscribe(item['device_id'], endpoint=expired_endpoint)
         return True
+
+    def attention_for_delivery(self, device_id: str, delivery_id: str) -> str | None:
+        target = self.bot_target_for_delivery(device_id, delivery_id)
+        return target[1] if target and target[0] == "attention_target" else None
+
+    def bot_target_for_delivery(self, device_id: str, delivery_id: str) -> tuple[str, str] | None:
+        with closing(self.push.connect()) as conn:
+            row = conn.execute(
+                "SELECT event_id FROM task_outbox WHERE id=? AND device_id=?",
+                (delivery_id, device_id),
+            ).fetchone()
+        if row and row["event_id"].startswith(_ATTENTION_EVENT):
+            return "attention_target", row["event_id"].split(":", 2)[1]
+        if row and row["event_id"].startswith(_ANNOUNCEMENT_EVENT):
+            return "announcement_target", row["event_id"].removeprefix(_ANNOUNCEMENT_EVENT)
+        if row and row["event_id"].startswith(_SUSPENSION_EVENT):
+            return "suspension_target", row["event_id"].removeprefix(_SUSPENSION_EVENT)
+        return None
 
     def received(self, device_id, delivery_id):
         with closing(self.push.connect()) as conn, conn:
@@ -122,14 +178,31 @@ class TaskPushQueue:
 
 
 async def run_task_push(push, devices, config, stop):
+    from trade_compass_agent.bots.announcement_alerts import deadline
+    from trade_compass_agent.bots.store import BotService
+    from trade_compass_agent.bots.suspension_alerts import deadline as suspension_deadline
+
     source = JsonNotificationStore(config.data_dir / 'notifications.jsonl', config.notifications.max_records)
+
+    def attention_validity(attention_id, message_id, cutoff):
+        service = BotService(config.data_dir, config.memory_dir)
+        return service.attention_reminder_deadline(attention_id, message_id, cutoff)
+
+    def validity(review_id):
+        return deadline(BotService(config.data_dir, config.memory_dir), review_id)
+
+    def suspension_validity(event_id):
+        return suspension_deadline(BotService(config.data_dir, config.memory_dir), event_id)
+
     while not stop.is_set():
         try:
             current = load_app_config()
             if current.data_dir == config.data_dir and current.notifications.enabled:
                 await asyncio.to_thread(push.tasks.reconcile, source.events(source.max_records), devices)
                 if not stop.is_set():
-                    await asyncio.to_thread(push.tasks.dispatch_one, devices)
+                    await asyncio.to_thread(push.tasks.dispatch_one, devices, attention_deadline=attention_validity,
+                                            announcement_deadline=validity,
+                                            suspension_deadline=suspension_validity)
         except Exception:
             # Keep the worker alive; never log subscription endpoints or private result content.
             logger.warning('Task notification delivery paused after a local error; will retry')

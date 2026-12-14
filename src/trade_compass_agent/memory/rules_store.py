@@ -41,6 +41,7 @@ class RulesStore:
         self._migration_backup_file = self._dir / ".rules-migration-v1.json"
         self._lock_file = self._dir / ".rules.lock"
         self._char_limit = char_limit
+        self._approval_receipts: dict[str, dict[str, str]] = {}
         self._dir.mkdir(parents=True, exist_ok=True)
 
     def transaction(self):
@@ -77,6 +78,7 @@ class RulesStore:
         *,
         actor: str,
         expected_version: str | None = None,
+        approval: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         self._require_human(actor)
         cleaned = text.strip()
@@ -102,7 +104,7 @@ class RulesStore:
                     content_hash=_content_hash(cleaned),
                 ),
             ]
-            return self._commit_entries(revision, candidate)
+            return self._commit_entries(revision, candidate, approval=approval)
 
     def replace(
         self,
@@ -111,6 +113,7 @@ class RulesStore:
         *,
         actor: str,
         expected_version: str | None = None,
+        approval: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         self._require_human(actor)
         cleaned = text.strip()
@@ -133,7 +136,7 @@ class RulesStore:
                         updated_at=_now(),
                         content_hash=_content_hash(cleaned),
                     )
-                    return self._commit_entries(revision, updated)
+                    return self._commit_entries(revision, updated, approval=approval)
             return {"ok": False, "code": "not_found", "error": f"Rule not found: {entry_id}"}
 
     def set_enabled(
@@ -199,6 +202,7 @@ class RulesStore:
         entries: list[RuleEntry],
         *,
         check_limit: bool = True,
+        approval: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         used = _entries_char_count(entries)
         if check_limit and used > self._char_limit:
@@ -208,6 +212,9 @@ class RulesStore:
                 "error": f"Would exceed rules limit ({used}/{self._char_limit} chars).",
             }
         next_revision = previous_revision + 1
+        if approval:
+            owner, token = approval
+            self._approval_receipts[owner] = {"token": token, "version": _compute_version(next_revision, entries)}
         self._write_ledger(next_revision, entries)
         return {
             "ok": True,
@@ -244,6 +251,9 @@ class RulesStore:
         revision = payload.get("revision", 0)
         if type(revision) is not int or revision < 0:
             raise ValueError("Rules ledger has an invalid revision")
+        self._approval_receipts = payload.get("approval_receipts", {})
+        if not isinstance(self._approval_receipts, dict):
+            raise ValueError("Invalid rules approval receipts")
         raw_entries = payload.get("entries")
         if not isinstance(raw_entries, list):
             raise ValueError("Rules ledger entries must be a list")
@@ -386,11 +396,18 @@ class RulesStore:
             return list(raw["entries"])
         raise ValueError("Legacy rules metadata has an unsupported structure")
 
+    def approval_receipt(self, owner: str, token: str) -> str | None:
+        with self.transaction():
+            self._load_state()
+            receipt = self._approval_receipts.get(owner)
+            return receipt["version"] if receipt and receipt["token"] == token else None
+
     def _write_ledger(self, revision: int, entries: list[RuleEntry]) -> None:
         payload = {
             "schema_version": RULES_SCHEMA_VERSION,
             "revision": revision,
             "entries": [asdict(entry) for entry in entries],
+            **({"approval_receipts": self._approval_receipts} if self._approval_receipts else {}),
         }
         self._atomic_write(
             self._rules_file,

@@ -38,6 +38,8 @@ def test_scheduled_prompt_cites_evidence_within_the_requested_report_scope() -> 
     assert "批量取数的其他代码、代码区间和入参保留在工具记录中" in prompt
     assert "正文的依据和注释只写任务要求交付的对象" in prompt
     assert "用户要求的对照对象一并报告" in prompt
+    assert "只读查询的结果就是任务要求的数据和分析，不另列执行日志" in prompt
+    assert "按回执说明实际结果" in prompt and "失败和未确认状态必须如实保留" in prompt
     assert prompt.endswith(task)
 
 

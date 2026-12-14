@@ -18,6 +18,14 @@ export const router = createBrowserRouter([
     element: <AppLayout />,
     errorElement: <WorkspaceError />,
     children: [
+      { path: "/jobs/:jobId/workspace", lazy: async () => {
+        const { TaskWorkspacePage } = await import("@/routes/tasks/TaskWorkspacePage");
+        return { Component: TaskWorkspacePage };
+      } },
+      { path: "/bots/:botId?", lazy: async () => {
+        const { BotsPage } = await import("@/routes/bots/BotsPage");
+        return { Component: BotsPage };
+      } },
       { index: true, element: <Navigate to="/agent" replace /> },
       { path: "/agent", element: <AgentPage /> },
       {

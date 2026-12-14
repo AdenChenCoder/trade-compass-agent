@@ -481,7 +481,7 @@ def test_interrupted_first_round_keeps_partial_review_at_user_boundaries(
     symbols = ["603312", "600520", "000716", "300579", "002371", "300750", "300308",
                "002384", "603986", "600584", "300755", "300925"]
     _freeze_intraday_candidates(config, monkeypatch, now, dict.fromkeys(symbols, 10), plan="用当轮行情核验入场条件。")
-    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda: True)
+    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda day=None: True)
     monkeypatch.setattr("trade_compass_agent.ops.run_store.datetime", RunClock)
     monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
 
@@ -557,7 +557,7 @@ def test_finalized_rejection_survives_an_older_candidate_journal(config, client,
     now = datetime(2026, 12, 3, 9, 35)
     day = now.date()
     _freeze_intraday_candidates(config, monkeypatch, now, {"000716": 5.92}, plan="核验实时入场条件。")
-    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda: True)
+    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda day=None: True)
     monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
 
     async def run_agent(ctx, *_args, **_kwargs):
@@ -599,7 +599,7 @@ def test_run_details_render_reconciled_trade_while_preserving_archived_report(co
     now = datetime(2026, 12, 3, 9, 35)
     day = now.date()
     _freeze_intraday_candidates(config, monkeypatch, now, {"000716": 5.92, "600520": 9.36}, plan="核验实时入场条件。")
-    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda: True)
+    monkeypatch.setattr("trade_compass_agent.ops.job_executor._is_trading_day", lambda day=None: True)
     monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
     monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
 

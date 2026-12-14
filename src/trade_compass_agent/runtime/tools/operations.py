@@ -15,6 +15,7 @@ workflow_report_evidence: ContextVar[tuple] = ContextVar("workflow_report_eviden
 workflow_report_findings: ContextVar[tuple] = ContextVar("workflow_report_findings", default=())
 
 _OPERATIONS: dict[str, str] = {
+    "builtin.agent_research_check": "agent_research_check",
     "builtin.agent_autonomous_trading": "agent_autonomous_trading",
     "builtin.scan_portfolio_exits": "scan_portfolio_exits",
     "builtin.reconcile_portfolio_memory": "reconcile_portfolio_memory",
