@@ -209,7 +209,8 @@ async def _mcp_session(spec: dict[str, Any], *, transport: str | None = None):
         logger.debug("Connecting MCP HTTP server at %s", safe_url)
         client = create_mcp_http_client(headers=headers or None)
         async with client:
-            async with streamable_http_client(url, http_client=client) as (read, write, _):
+            # SDK 1.x also returns a session ID callback after the streams.
+            async with streamable_http_client(url, http_client=client) as (read, write, *_):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     yield session
@@ -228,13 +229,15 @@ async def _collect_tool_specs(name: str, session) -> tuple[list[Any], list[McpTo
             tool.name,
             seen,
         )
+        # SDK 2.x exposes Python field names instead of the wire aliases.
+        schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
         specs.append(
             McpToolSpec(
                 server_name=name,
                 remote_name=tool.name,
                 local_name=local,
                 description=tool.description or f"MCP tool {tool.name} from {name}",
-                parameters=_normalize_schema(getattr(tool, "inputSchema", None)),
+                parameters=_normalize_schema(schema),
             )
         )
     return listed.tools, specs
@@ -332,9 +335,8 @@ async def _call_remote_tool(
 
 
 def _normalize_tool_result(result: Any) -> dict[str, Any]:
-    payload: dict[str, Any] = {"status": "ok"}
-    if getattr(result, "isError", False):
-        payload["status"] = "error"
+    failed = result.is_error if hasattr(result, "is_error") else result.isError
+    payload: dict[str, Any] = {"status": "error" if failed else "ok"}
     content = getattr(result, "content", None) or []
     texts: list[str] = []
     for block in content:
@@ -343,7 +345,7 @@ def _normalize_tool_result(result: Any) -> dict[str, Any]:
             texts.append(str(text))
     if texts:
         payload["text"] = "\n".join(texts)
-    structured = getattr(result, "structuredContent", None)
+    structured = result.structured_content if hasattr(result, "structured_content") else result.structuredContent
     if structured is not None:
         payload["structured_content"] = structured
     return payload
