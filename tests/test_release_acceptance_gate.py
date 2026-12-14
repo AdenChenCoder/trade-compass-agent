@@ -560,6 +560,7 @@ def test_disclosed_revenue_gap_must_also_be_recorded_in_completion_state(complet
 @pytest.mark.parametrize("fault", [None, "missing_rows", "wrong_close"])
 def test_model_gate_binds_batch_receipt_rows_to_the_requested_instrument(fault):
     detail, artifact, receipt = valid_report()
+    receipt["query_symbols"] = ("002415", "000005")
     receipt["bars"].insert(0, {"timestamp": "2024-12-31", "close": 18})
     bars = [{"date": bar["timestamp"], "C": bar["close"], "H": 999} for bar in receipt["bars"]]
     foreign = [dict(row) for row in bars]
@@ -780,6 +781,7 @@ def test_model_gate_binds_inline_quotes_even_when_table_is_correct(old, new, err
 @pytest.mark.parametrize("label", ["数据来源", "执行结果"])
 def test_model_gate_rejects_extra_symbols_in_report_but_keeps_full_batch(label):
     detail, artifact, receipt = valid_report()
+    receipt["query_symbols"] = ("002415", "000005")
     receipt["bars"].insert(0, {"timestamp": "2024-12-31", "close": 18})
     rows = [{"date": bar["timestamp"], "C": bar["close"]} for bar in receipt["bars"]]
     raw = json.dumps({"timeframe": "1d", "results": {s: {"bars": rows} for s in ("002415", "000005")}})
@@ -921,3 +923,32 @@ def test_report_subject_and_dated_price_difference_are_not_revenue(period, amoun
             MODEL["check_report"](detail, artifact, receipt, missing=True)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize("fault", ["drop", "truncate", "change", "extra", "footer"])
+def test_batch_gate_preserves_query_evidence_outside_report_scope(fault):
+    detail, artifact, _ = valid_report()
+    receipt = MODEL["receipt_for"]("large")
+    raw = MODEL["large_payload"]({"symbols": ",".join(MODEL["LARGE_SYMBOLS"]), "timeframe": "1d",
+                                  "limit": 30, "summary_only": False})
+    body = "002415 2025年1月29日收盘价为50元，2025年1月30日收盘价为51元。两日收盘价上涨2%。"
+    set_report_body(detail, artifact, body)
+    owned = {"tool": "batch_get_bars", "result": raw, "sha256": hashlib.sha256(raw.encode()).hexdigest()}
+    artifact["receipts"] = [owned]
+    MODEL["check_report"](detail, artifact, receipt, missing=False)
+    source = json.loads(raw)
+    results = source["results"]
+    if fault == "drop":
+        del results["000005"]
+    elif fault == "truncate":
+        results["000005"]["bars"].pop(0)
+    elif fault == "change":
+        results["000005"]["bars"][0]["C"] += 1
+    elif fault == "extra":
+        results["600000"] = results["000005"]
+    else:
+        detail["analysis"] = artifact["published_text"] = artifact["reader_body"] = body + "\n数据来源：000005"
+    raw = json.dumps(source)
+    owned.update(result=raw, sha256=hashlib.sha256(raw.encode()).hexdigest())
+    with pytest.raises(RuntimeError, match="batch evidence|another instrument"):
+        MODEL["check_report"](detail, artifact, receipt, missing=False)

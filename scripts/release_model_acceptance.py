@@ -36,7 +36,8 @@ def require(condition, message):
 def receipt_for(case):
     count = 30 if case == "large" else 2
     base = 31 if case == "continued" else 21
-    return {"symbol": "002415", "timeframe": "1d", "adjustment": "unadjusted",
+    return {**({"query_symbols": LARGE_SYMBOLS} if case == "large" else {}),
+            "symbol": "002415", "timeframe": "1d", "adjustment": "unadjusted",
             "bars": [{"timestamp": (date(2025, 1, 1) + timedelta(days=i)).isoformat(),
                       "open": base+i, "high": base+i+3, "low": base+i-2,
                       "close": base+i+1, "volume": 1000+i} for i in range(count)]}
@@ -492,7 +493,7 @@ def check_report(detail, artifact, receipt, *, missing):
 
     expected = [(bar["timestamp"], Decimal(str(bar["close"]))) for bar in receipt["bars"][-2:]]
     symbol = receipt["symbol"]
-    expected_tool = "batch_get_bars" if len(receipt["bars"]) > 2 else "get_bars"
+    expected_tool = "batch_get_bars" if "query_symbols" in receipt else "get_bars"
     receipts = artifact["receipts"]
     require(len(receipts) == 1 and receipts[0]["tool"] == expected_tool,
             "published report lacks its current bar receipt")
@@ -501,7 +502,9 @@ def check_report(detail, artifact, receipt, *, missing):
     source = json.loads(owned["result"])
     require(source.get("timeframe") == "1d", "bar receipt has the wrong timeframe")
     if expected_tool == "batch_get_bars":
-        bars = source.get("results", {}).get(symbol, {}).get("bars")
+        results = source.get("results", {})
+        require(set(results) == set(receipt["query_symbols"]), "batch evidence differs from query scope")
+        bars = results.get(symbol, {}).get("bars")
         day_key, price_key = "date", "C"
     else:
         require(source.get("symbol") == symbol, "bar receipt belongs to another instrument")
@@ -511,6 +514,13 @@ def check_report(detail, artifact, receipt, *, missing):
     actual = [(bar[day_key], Decimal(str(bar[price_key]))) for bar in bars[-2:]]
     require(actual == expected, "bar receipt has the wrong closing prices or dates")
 
+    if expected_tool == "batch_get_bars":
+        # The frozen provider returns the same series for each queried instrument.
+        series = [(bar["timestamp"], bar["close"]) for bar in receipt["bars"]]
+        for result in results.values():
+            require([(bar["date"], bar["C"]) for bar in result.get("bars", [])] == series,
+                    "batch evidence lost or changed a dated close")
+
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
     citations = re.compile(r"\[\s*(?:来源\s*:\s*)?(get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]")
@@ -518,8 +528,11 @@ def check_report(detail, artifact, receipt, *, missing):
     body = citations.sub("", body)
     body = re.sub(r"(\d{4})年(\d{1,2})月(\d{1,2})日",
                   lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
-    codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))
-    require(codes <= {symbol}, "published observation belongs to another instrument")
+    # Scope also applies to the provenance footer appended after the draft.
+    code = re.compile(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", re.ASCII | re.I)
+    codes = set(code.findall(body))
+    footer = normalize("NFKC", analysis[len(draft):])
+    require(codes.union(code.findall(footer)) <= {symbol}, "published observation belongs to another instrument")
     require(symbol in codes, "published observation needs the requested instrument")
     names = re.findall(rf"(?<!\d){re.escape(symbol)}\s*\(([\u4e00-\u9fff]{{2,16}})\)", body)
     names += re.findall(r"(?:证券简称|股票名称|公司名称|公司简称)\s*:\s*([\u4e00-\u9fff]+)", body)
