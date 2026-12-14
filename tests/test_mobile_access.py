@@ -552,3 +552,41 @@ def test_session_cursor_keeps_all_history_accessible_after_head_changes(access):
     assert set(ids) == {f"history-{index:03d}" for index in range(205)}
     assert mobile.get("/mobile/v1/sessions", params={"cursor": "not-a-cursor"}, headers=headers).status_code == 422
     assert mobile.get("/mobile/v1/sessions", params={"cursor": first["next_cursor"]}).status_code == 401
+
+
+
+def test_paired_mobile_continues_bot_and_revocation_blocks_it(access):
+    from trade_compass_agent.bots.models import Action, CreateBot, MessageInput, ResolveAttentionInput
+    from trade_compass_agent.bots.store import BotService
+    from uuid import uuid4
+    config, _, _, mobile, local = access
+    service = BotService(config.data_dir, config.memory_dir)
+    bot = service.create(CreateBot(request_id=uuid4().hex, name="研究员", instructions="研究笔记"))
+    service.send(bot['id'], MessageInput(request_id=uuid4().hex, content="电脑交代的研究"))
+    service.finish(service.claim("coordinate"), Action(kind="create_responsibility", responsibility={
+        "objective": "观察平安银行公告", "trigger": {"kind": "announcement", "symbol": "000001"},
+    }))
+    card, = service.snapshot(bot["id"])["attentions"]
+    service.resolve(bot["id"], card["id"], ResolveAttentionInput(
+        request_id=uuid4().hex, expected_revision=card["revision"], decision="approve",
+    ), actor="web")
+    duty, = service.snapshot(bot["id"])["responsibilities"]
+    timeline = f"/mobile/v1/bots/{bot['id']}/why?responsibility={duty['id']}"
+    secret, claim = pair(mobile, local)
+    headers = {"Authorization": f"Bearer {secret}"}
+    assert mobile.get('/mobile/v1/bots', headers=headers).status_code == 403
+    assert mobile.get(timeline, headers=headers).status_code == 403
+    approve(local, claim)
+    response = mobile.get(f"/mobile/v1/bots/{bot['id']}", headers=headers)
+    assert response.status_code == 200
+    assert response.json()['messages'][0]['content'] == '电脑交代的研究'
+    replay = mobile.get(timeline, headers=headers)
+    assert replay.status_code == 200
+    assert [rule["id"] for rule in replay.json()["rules"]] == [duty["id"]]
+    assert replay.json()["records"] == []
+    body = {"request_id": uuid4().hex, "content": "手机补充的要求"}
+    assert mobile.post(f"/mobile/v1/bots/{bot['id']}/messages", json=body, headers=headers).status_code == 202
+    assert service.snapshot(bot['id'])['messages'][-1]['content'] == '手机补充的要求'
+    local.delete(f"/api/mobile/devices/{claim['device_id']}")
+    assert mobile.get(f"/mobile/v1/bots/{bot['id']}", headers=headers).status_code == 401
+    assert mobile.get(timeline, headers=headers).status_code == 401

@@ -10,6 +10,8 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from trade_compass_agent.runtime.report_metrics import reported_metric_facts, research_metric_issues, volume_basis_facts
+
 
 @dataclass
 class DataQuality:
@@ -45,6 +47,16 @@ def payloads(tool_results):
             continue
         if isinstance(value, dict):
             yield name, value
+            if name == "dispatch_specialists":
+                from trade_compass_agent.runtime.specialists.multi_agent.evidence import nested_research_receipts
+
+                for tool, result in nested_research_receipts(value):
+                    try:
+                        receipt = json.loads(result)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(receipt, dict):
+                        yield tool, receipt
 
 
 def review_report_evidence(text, task, tool_results, llm_call) -> list[str]:
@@ -246,8 +258,9 @@ def assess_data_quality(
 
 def report_facts(tool_results) -> dict:
     """Small evidence snapshot for a read-only report correction."""
+    observations = list(payloads(tool_results))
     facts = {}
-    for name, data in payloads(tool_results):
+    for name, data in observations:
         if data.get("error"):
             continue
         for row in data.get("quotes", []) if name == "sina_realtime_quote" else []:
@@ -276,6 +289,10 @@ def report_facts(tool_results) -> dict:
                         fact["price"] = row.get("last_price")
         if data.get("symbol") and name == "compute_ma":
             facts.setdefault(data["symbol"], {})["ma"] = data.get("ma", {})
+    for row in reported_metric_facts(observations):
+        facts.setdefault(row["symbol"], {}).setdefault("reported_metrics", []).append(row)
+    for row in volume_basis_facts(observations):
+        facts.setdefault(row["symbol"], {}).setdefault("volume_basis", []).append(row)
     return facts
 
 
@@ -759,6 +776,7 @@ def report_issues(text: str, tool_results, *, reference_date=None) -> list[str]:
     plain = re.sub(r"\*{2,}|`", "", text)
     issues.extend(_fund_flow_issues(plain, tool_results, reference_date))
     issues.extend(_market_open_issues(plain, tool_results, reference_date))
+    issues.extend(research_metric_issues(plain, payloads(tool_results), reference_date))
     tool_names = {name for name, _ in tool_results} | _LABELS.keys()
     heading_dates = []
     identity_columns = []

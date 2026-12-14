@@ -350,6 +350,8 @@ class AgentLoop:
     planning_reference_date: str | None = None
     initial_portfolio: dict | None = None
     verify_report_grounding: bool = False
+    output_issues: Callable[[str], list[str]] | None = None
+    structured_result: str | None = field(default=None, init=False)
     capture_task_report_completion: bool = False
     report_task: str | None = None
     initial_tool_messages: list[ChatMessage] = field(default_factory=list)
@@ -1431,6 +1433,30 @@ class AgentLoop:
                                   f"{period_finding.message} 本次保留已核对的账本结果。")
             if health is not None:
                 health.enter("publication")
+            # Only the scoped research workflow supplies a schema validator.
+            # Correct the draft once without tools, never replaying a mutation.
+            if self.output_issues and not incomplete_reason:
+                issues = self.output_issues(final_text)
+                if issues:
+                    final_text = read_only_report_call(
+                        "只修正结构化研究结果的格式与引用，保留真实资料缺口，不补造证据。",
+                        json.dumps({"task": message, "document": final_text, "issues": issues,
+                                    "receipts": tool_calls_log}, ensure_ascii=False),
+                    )
+                # Save the JSON separately. Session history still needs execution
+                # receipts and data warnings, which are not part of the schema.
+                self.structured_result = final_text
+            gold_has_gaps = False
+            if self.bot_context and not incomplete_reason and (
+                self.bot_context.action is None or self.bot_context.action.kind in {"reply", "finish_work"}
+            ):
+                from trade_compass_agent.bots.gold_report import finish_gold_review
+
+                rendered, gold_has_gaps = finish_gold_review(
+                    final_text, [*self.initial_evidence, *tool_calls_log], read_only_report_call, publication_active,
+                )
+                self.bot_context.gold_review_delivered = rendered != final_text
+                final_text = rendered
             bot_work = self.bot_context is not None and self.bot_context.claim["purpose"] == "work"
             if bot_work:
                 from trade_compass_agent.runtime.bot_report_publication import portfolio_account_labels, publish_report
@@ -1477,6 +1503,7 @@ class AgentLoop:
                 auxiliary_memory_scopes=aux_scopes,
             )
             data_warnings = list(quality.warnings)
+            quality.degraded |= gold_has_gaps
             stock_findings = []
             if stock_review is not None:
                 stock_section, stock_findings = stock_review.report_section()

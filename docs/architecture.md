@@ -14,6 +14,14 @@ flowchart LR
     Scheduler["Scheduled jobs"] --> Agent
 ```
 
+## Bot runtime
+
+[Bot work and approvals](bots.md) extend the existing execution ledger. The
+computer owns durable work, observation history and approval decisions.
+SessionStore retains user transcripts. Web and paired mobile clients use the
+same records. Installed built-in Skills are read-only package assets. Runtime
+Skills and private memory belong in the writable memory vault.
+
 ## Repository map
 
 | Path | Responsibility |

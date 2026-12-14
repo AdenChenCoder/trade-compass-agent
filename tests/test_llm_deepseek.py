@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import sys
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock
@@ -10,6 +11,7 @@ import pytest
 import trade_compass_agent.runtime.intake  # noqa: F401 — prime import graph
 from trade_compass_agent.config import AgentConfig, AppConfig, LLMConfig
 from trade_compass_agent.llm.providers import (
+    ChatMessage,
     DEEPSEEK_BASE_URL,
     OpenAIChatClient,
     create_chat_client,
@@ -72,6 +74,69 @@ def test_create_llm_provider_deepseek(monkeypatch, mock_openai_client: MagicMock
     mock_openai_client.assert_called_once_with(api_key="test-key", base_url=DEEPSEEK_BASE_URL)
     assert provider.name == "deepseek"
     assert provider.model == "deepseek-chat"
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+def test_deepseek_resumes_saved_tool_result_without_reasoning_history(
+    thinking, deepseek_config, monkeypatch, mock_openai_client,
+):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    config = replace(deepseek_config, llm=replace(deepseek_config.llm, model="deepseek-flash", thinking=thinking))
+    api = mock_openai_client.return_value
+
+    def respond(**request):
+        assert request["extra_body"]["thinking"] == {"type": "disabled"}
+        assert "reasoning_content" not in request["messages"][1]
+        assert request["messages"][2]["tool_call_id"] == "recorded-call"
+        delta = SimpleNamespace(content="已读取回执", tool_calls=None)
+        return iter([SimpleNamespace(choices=[SimpleNamespace(delta=delta)])])
+
+    api.chat.completions.create.side_effect = respond
+    client = create_chat_client(config)
+    messages = [
+        ChatMessage(role="user", content="用已保存的回执完成核对"),
+        ChatMessage(role="assistant", tool_calls=[{
+            "id": "recorded-call", "type": "function",
+            "function": {"name": "read_note", "arguments": "{}"},
+        }]),
+        ChatMessage(role="tool", tool_call_id="recorded-call", content="已核对"),
+    ]
+    assert client.stream_complete(messages).content == "已读取回执"
+
+
+@pytest.mark.parametrize("tool_setup", ["fresh", "prior_reply", "live_tool", "none"])
+def test_deepseek_thinking_applies_to_independent_requests(tool_setup, mock_openai_client):
+    client = OpenAIChatClient(model="deepseek-flash", api_key="test-key", name="deepseek", thinking=True)
+    api = mock_openai_client.return_value
+    delta = SimpleNamespace(content="完成核对", tool_calls=None)
+    api.chat.completions.create.return_value = iter([SimpleNamespace(choices=[SimpleNamespace(delta=delta)])])
+    tools = None if tool_setup == "none" else [{"type": "function", "function": {"name": "read_note"}}]
+    messages = [ChatMessage(role="user", content="核对回执支持的结论")]
+    if tool_setup in {"prior_reply", "none"}:
+        messages.append(ChatMessage(role="assistant", content="已有答复"))
+    if tool_setup == "live_tool":
+        messages.extend([
+            ChatMessage(role="assistant", reasoning_content="transient", tool_calls=[{
+                "id": "live-call", "type": "function", "function": {"name": "read_note", "arguments": "{}"},
+            }]),
+            ChatMessage(role="tool", content="回执", tool_call_id="live-call"),
+        ])
+    assert client.stream_complete(messages, tools=tools).content == "完成核对"
+    request = api.chat.completions.create.call_args.kwargs
+    mode = request["extra_body"]["thinking"]["type"]
+    assert mode == ("disabled" if tool_setup == "prior_reply" else "enabled")
+    if tool_setup == "live_tool":
+        assert request["messages"][1]["reasoning_content"] == "transient"
+
+
+def test_deepseek_does_not_return_unfinished_private_reasoning(mock_openai_client):
+    client = OpenAIChatClient(model="deepseek-flash", api_key="test-key", name="deepseek", thinking=True)
+    api = mock_openai_client.return_value
+    message = SimpleNamespace(content=None, tool_calls=None, reasoning_content="private")
+    api.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    result = client.complete([ChatMessage(role="user", content="审核原文")])
+    assert result.content is None
+    assert not result.reasoning_content
 
 
 def test_deepseek_flash_is_vision_capable() -> None:

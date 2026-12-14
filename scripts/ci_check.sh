@@ -11,6 +11,14 @@ fi
 
 "$PYTHON" scripts/check_assets.py
 "$PYTHON" -m ruff check \
+  src/trade_compass_agent/runtime/report_audit.py \
+  src/trade_compass_agent/runtime/report_coverage.py \
+  tests/test_pdf_research_evidence.py \
+  src/trade_compass_agent/runtime/specialists/multi_agent/assessment.py \
+  src/trade_compass_agent/runtime/pdf_evidence.py \
+  src/trade_compass_agent/runtime/pdf_metrics.py \
+  src/trade_compass_agent/runtime/report_metrics.py \
+  src/trade_compass_agent/evaluation/agent_research.py \
   scripts/check_assets.py \
   scripts/check_dist.py \
   scripts/release_acceptance.py \

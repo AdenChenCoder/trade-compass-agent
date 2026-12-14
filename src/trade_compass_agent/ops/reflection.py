@@ -228,8 +228,21 @@ class JobReflection:
             entry = f"[{r['run_date']}] {prefix}{lesson}"
             if r.get("predictions"):
                 entry += f" | 预测: {json.dumps(r['predictions'], ensure_ascii=False)}"
-            if r.get("actuals"):
-                entry += f" | 实际: {json.dumps(r['actuals'], ensure_ascii=False)}"
+            actuals = dict(r.get("actuals") or {})
+            proposals = list(actuals.pop("advisory_outcomes", []) or [])
+            if isinstance(actuals.get("outcomes"), list):
+                observed = []
+                for item in actuals.pop("outcomes"):
+                    if isinstance(item, dict) and item.get("advisor_source") == "llm":
+                        proposals.append(item)
+                    else:
+                        observed.append(item)
+                if observed:
+                    actuals["outcomes"] = observed
+            if actuals:
+                entry += f" | 实际: {json.dumps(actuals, ensure_ascii=False)}"
+            if proposals:
+                entry += f" | 模型建议（未核实）: {json.dumps(proposals, ensure_ascii=False)}"
             parts.append(entry)
 
         return "\n".join(parts) + (

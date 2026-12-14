@@ -318,7 +318,7 @@ it('opens only the issuer document recorded by the scheduled briefing', async ()
   }
 });
 
-it('shows the recorded price source in observation replay when it is known', async () => {
+it.each(['active', 'ended'])('keeps price observation history for a %s duty with the correct controls', async state => {
   const bot = { id: 'bot', is_primary: true, spec: { name: '研究伙伴', instructions: '' }, lifecycle: 'active' };
   const condition = { kind: 'price_condition', symbol: '000001', comparison: 'price_above', threshold: 1 };
   const evidence = { condition, actual_wake_at: '2026-12-03T05:16:07Z', price: 12.13, price_as_of: '2026-12-03T05:16:00Z' };
@@ -335,7 +335,7 @@ it('shows the recorded price source in observation replay when it is known', asy
       rules: [], window_days: 7, next_before: null,
     };
     return { bot, artifacts: [], messages: [], attentions: [], labs: [], decisions: [], work: [],
-      responsibilities: [{ id: 'rule', state: 'active', spec: { objective: '观察平安银行价格', trigger: condition } }] };
+      responsibilities: [{ id: 'rule', state, spec: { objective: '观察平安银行价格', trigger: condition } }] };
   });
   const host = document.createElement('div');
   document.body.append(host);
@@ -343,6 +343,12 @@ it('shows the recorded price source in observation replay when it is known', asy
   try {
     await act(async () => root.render(<Bots computerId="isolated-computer" />));
     for (const label of ['工作与设置', '查看观察记录']) {
+      if (label === '查看观察记录') {
+        const duties = host.querySelector('[aria-label="长期职责"]')!;
+        expect(duties.textContent).toContain('观察平安银行价格');
+        expect(duties.textContent?.includes('结束观察')).toBe(state === 'active');
+        expect(duties.textContent?.includes('已结束')).toBe(state === 'ended');
+      }
       const button = [...host.querySelectorAll('button')].find(item => item.textContent === label);
       expect(button).toBeDefined();
       await act(async () => button!.click());

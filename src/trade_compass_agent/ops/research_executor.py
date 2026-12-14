@@ -41,8 +41,8 @@ def run_research_agent(config, check, *, timeout):
 
     session = ScheduledAgentSession(config, job_id=f"research:{check['task_id']}", run_date=day,
         run_id=check["run_id"], session_id=check["session_id"], tool_whitelist=READ_TOOLS,
-        memory_actor="research", verify_report_grounding=True, allowed_symbols=frozenset(spec["symbols"]),
-        structured_output=True, output_issues=output_issues)
+        memory_actor="research", allowed_symbols=frozenset(spec["symbols"]),
+        output_issues=output_issues)
     prompt = (instructions + "\n本轮研究要求：\n" + json.dumps(spec, ensure_ascii=False)
               + "\n历史基线（不是本轮证据）：\n" + json.dumps(check.get("baseline"), ensure_ascii=False)
               + "\n最终输出必须是以下 schema 的纯 JSON（不得使用 Markdown 围栏）：\n"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -84,6 +85,9 @@ class ScheduledAgentSession:
         short_stock_review: ShortStockReview | None = None,
         report_appendix: str = "",
         review_period: ReviewPeriod | None = None,
+        session_id: str | None = None,
+        allowed_symbols: frozenset[str] | None = None,
+        output_issues: Callable[[str], list[str]] | None = None,
     ) -> None:
         self.config = replace(
             config,
@@ -109,12 +113,16 @@ class ScheduledAgentSession:
         self.short_stock_review = short_stock_review
         self.report_appendix = report_appendix
         self.review_period = review_period
+        self._allowed_symbols = allowed_symbols
+        self._output_issues = output_issues
         self._verify_report_grounding = job_id in {"close", "eod_review", "postmarket", "weekly"} or (
             job_id == "premarket" and str(step_id or "").startswith("agent_briefing")
         )
         self.run_date = run_date or date.today()
         d = self.run_date.isoformat()
-        if step_id:
+        if session_id is not None:
+            self.session_id = session_id
+        elif step_id:
             self.session_id = f"scheduler-{job_id}-{step_id}-{d}"
         else:
             self.session_id = f"scheduler-{job_id}-{d}"
@@ -179,6 +187,10 @@ class ScheduledAgentSession:
                     memory_actor=self._memory_actor,
                     skill_actor=self._skill_actor,
                 )
+                agent.output_issues = self._output_issues
+                if self._allowed_symbols is not None:
+                    agent._tools.allowed_symbols = self._allowed_symbols
+                    agent._tools.allowed_tools = frozenset(self._tool_whitelist or ())
                 agent.report_date = self.run_date.isoformat()
                 agent.verify_report_grounding = self._verify_report_grounding
                 agent.capture_task_report_completion = self.job_id.startswith("prompt-")
@@ -233,6 +245,10 @@ class ScheduledAgentSession:
                     if expired():
                         raise TimeoutError(f"Scheduled agent {self.job_id} deadline reached")
                     raise AgentUnavailableError(f"Agent interrupted for job {self.job_id}")
+                if self._output_issues:
+                    if not agent.structured_result:
+                        raise AgentUnavailableError(f"Missing structured result for job {self.job_id}")
+                    return agent.structured_result
                 text = _select_scheduler_response_text(
                     response.summary,
                     self.config.data_dir / "agent_sessions" / f"{self.session_id}.jsonl",
