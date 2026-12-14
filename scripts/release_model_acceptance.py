@@ -36,7 +36,8 @@ def require(condition, message):
 def receipt_for(case):
     count = 30 if case == "large" else 2
     base = 31 if case == "continued" else 21
-    return {"symbol": "002415", "timeframe": "1d", "adjustment": "unadjusted",
+    return {**({"query_symbols": LARGE_SYMBOLS} if case == "large" else {}),
+            "symbol": "002415", "timeframe": "1d", "adjustment": "unadjusted",
             "bars": [{"timestamp": (date(2025, 1, 1) + timedelta(days=i)).isoformat(),
                       "open": base+i, "high": base+i+3, "low": base+i-2,
                       "close": base+i+1, "volume": 1000+i} for i in range(count)]}
@@ -71,7 +72,7 @@ _CLOSE_SENTENCE = re.compile(
 _CLOSE_COLUMN = re.compile(r"(?:收盘价?|close)(?:\s*(?:\(([^()]*)\)|\[([^\[\]]*)\]))?", re.I)
 _DATE_COLUMN = re.compile(r"(?:日期|交易日|交易日期|date)(?:\s*\(YYYY-MM-DD\))?", re.I)
 _CLOSE_GROUP = re.compile(
-    r"^\s*(?:(?:#{1,6}\s+|\d+[.)]\s+)?(?:指定日期|两日|每日)?\s*收盘价(?:数据|明细|列表)?\s*(?:\((?P<unit>[^()]+)\))?\s*:?\s*$"
+    r"^\s*(?:(?:#{1,6}\s+|[-*+]\s+|\d+[.)]\s+)?(?:指定日期|两日|每日)?\s*收盘价(?:数据|明细|列表)?\s*(?:\((?P<unit>[^()]+)\))?\s*:?\s*$"
     r"|(?:以下|下列)(?:是|为)?\s*收盘价(?:数据)?\s*(?=:|(?:严格)?(?:来自|来源于)))"
 )
 _GROUP_CLOSE = re.compile(rf"^\s*(?:[-*+]\s+)?({_DAY})\s*:\s*({_NUMBER})\s*({_QUOTE_UNIT})?\s*[。.]?\s*$", re.I)
@@ -92,13 +93,19 @@ _ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|�
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
 _CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|金额|额|率)"
 _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
-_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}")
+_CHANGE_ORDER = r"(?:\s*\(\s*第[二2]日\s*(?:vs\.?|相比|相对)\s*第[一1]日\s*\))?"
+_CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}{_CHANGE_ORDER}", re.I)
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
 _REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
+_INLINE_CLOSE = re.compile(
+    rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)\s*(?:的\s*)?收盘价?\s*(?:为|是|:|=)?\s*"
+    rf"({_NUMBER})\s*({_QUOTE_UNIT})\s*(?=(?P<base>(?:为|作为)基准)|(?:相对)?{_CHANGE}|{_DIRECTION})",
+    re.I,
+)
 _PRICE_ASSERTION = re.compile(
     rf"{_PRICE}\s*(?:(?:相较于?|相比|相对|较|比)\s*{_REFERENCE_DAY}\s*(?:的\s*)?(?:{_PRICE}\s*)?)?"
-    rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:约\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
+    rf"(?:由\s*{_NUMBER}\s*(?:元\s*)?)?(?:(?:录得|呈现)\s*)?(?:约\s*)?(?:(?:相对\s*)?{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _ORDINAL_CLOSE = re.compile(
     rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)\s*(?:的\s*)?收盘价?\s*(?:为|是|:|=)?\s*"
@@ -116,7 +123,7 @@ _UNSUPPORTED_DAILY_STREAK = re.compile(rf"^(?:(?:两|2)(?:个交易)?[日天](?:
 _PERCENT = re.compile(rf"({_NUMBER})\s*%")
 _RELATIVE_PRICE_PAIR = re.compile(rf"\s*[:=]?\s*({_NUMBER})\s*(?:相对|相比|较|比)\s*({_NUMBER})")
 _CALCULATION = re.compile(
-    rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|即|左右|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
+    rf"(?:[\d\s.:=≈→~()+\-*/×%{{}}\[\]]|约|为|是|至|即|左右|方向|{_DIRECTION}|\\(?:frac|times|approx|cdot|div|left|right|pm))+"
 )
 _FORMULAS = (
     re.compile(rf"\(\s*({_NUMBER})\s*-\s*({_NUMBER})\s*\)\s*/\s*({_NUMBER})"),
@@ -126,13 +133,13 @@ _FORMULA_LABEL = re.compile(r"(?:^|(?<=\())计算(?:式|方式|如下)?\s*:\s*(?
 _PERCENT_SCALE = re.compile(r"\s*\)*\s*(?:×|\*|\\times|\\cdot)\s*(?P<value>100(?:\.0+)?\s*%)")
 _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
-_DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?|价差)\s*$")
-_PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*)?")
+_DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?|价差|上涨|上升)\s*$")
+_PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:(?:上涨|上升)\s*)?(?:({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*)?")
 _REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
 _REVENUE_GAP = re.compile(
     rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|(?:未能?|无法)(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
-    rf"|{_REVENUE_SOURCE}\s*(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可(?:用|得)|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
+    rf"|{_REVENUE_SOURCE}\s*(?:在(?:行情|日)?(?:K线)?回执中)?(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可(?:用|得)|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
     rf"(?:{_REVENUE.pattern})\s*(?:(?:同比|环比|较上年|较上期|有所|仍|已|并未|没有|未|并非)\s*)*(?:{_DIRECTION}|增长|减少)"
@@ -144,14 +151,58 @@ _TABLE_PERIOD = re.compile(r"^\s*\|?\s*(?:19|20)\d{2}\s*\|")
 _BAR_COUNT = re.compile(r"(\d+)\s*(?:根|条|个)\s*(?:日\s*)?K\s*线?", re.I)
 
 
-def dated_closes(text):
+def metric_rows(text):
+    """Project labelled metric/value columns together, keeping other cells visible."""
+    fields = None
+    for line in text.splitlines():
+        if "|" not in line:
+            fields = None
+        else:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if "指标" in cells and "数值" in cells:
+                fields = cells.index("指标"), cells.index("数值")
+            elif fields and max(fields) < len(cells):
+                label, value = (cells[i] for i in fields)
+                if not re.fullmatch(r":?-+:?", label):
+                    yield f"{label}: {value}"
+                    yield from (cell for i, cell in enumerate(cells) if i not in fields)
+                    continue
+        yield line
+
+
+def dated_closes(text, expected, symbol):
     """Read labelled closes and return the text outside those observations."""
     observed = set()
     remainder = []
     columns = None
     scope_unit = None
     close_group = False
-    for line in text.splitlines():
+
+    def inline_close(match):
+        # Validate both operands before reducing a quoted observation to its metric.
+        # In "相对第一日(...)收盘价 20 元上涨", the quoted price is the
+        # baseline, not the subject. Keep it for the comparison parser.
+        if re.search(r"(?:相较于?|相比|相对|较|比)\s*$", match.string[:match.start()]):
+            return match[0]
+        ordinal, date_label, value, unit, base = match.groups()
+        day, close = expected[0 if base else 1]
+        require_close_unit(unit)
+        require(ordinal in (("一", "1") if base else ("二", "2")), "closing-price change uses the wrong dates")
+        require(date_label == day and Decimal(value) == close,
+                "incorrect baseline" if base else "incorrect comparison close")
+        observed.add((day, close))
+        return "收盘价"
+
+    def ordinal_close(match):
+        ordinal, value, unit = match.groups()
+        require_close_unit(unit)
+        require(Decimal(value) == expected[0 if ordinal in ("一", "1") else 1][1],
+                "incorrect comparison close")
+        return match[0].split("(")[0].rstrip()
+
+    for line in metric_rows(text):
+        line = re.sub(rf"{_DAY_ORDINAL}\s*收盘价?\s*\(\s*({_NUMBER})\s*({_QUOTE_UNIT})\s*\)", ordinal_close, line)
+        line = _INLINE_CLOSE.sub(inline_close, line)
         declared_unit = _UNIT_SCOPE.search(line)
         if "|" not in line and declared_unit:
             scope_unit = declared_unit[1]
@@ -171,7 +222,9 @@ def dated_closes(text):
             else:
                 if heading := _CLOSE_GROUP.match(line):
                     close_group = True
-                    scope_unit = heading["unit"] or scope_unit
+                    caption = heading["unit"]
+                    if caption and not re.fullmatch(r"(?:基于|来自)(?:本次|本轮)?工具(?:返回|回执)", caption):
+                        scope_unit = caption
                 elif line.strip() and not re.match(r"^\s*单位", line):
                     close_group = False
                 remainder.append(_CLOSE_SENTENCE.sub("收盘价", line))
@@ -191,7 +244,8 @@ def dated_closes(text):
             columns = None if close_col is None else (date_col, *close_col)
         elif columns is not None and max(columns[:2]) < len(cells):
             date_col, close_col, column_unit = columns
-            day, close = cells[date_col], cells[close_col]
+            day = re.sub(rf"^{re.escape(symbol)}\s+", "", cells[date_col])
+            close = cells[close_col]
             match = re.fullmatch(rf"({_NUMBER})(?:\s*({_QUOTE_UNIT}))?", close, re.I)
             if re.fullmatch(_DAY, day) and match:
                 require_close_unit(scope_unit, column_unit, match[2])
@@ -229,7 +283,7 @@ def stated_price_change_amount(clause, price):
     return (prefix.groups(), amount) if amount and amount[2] in {"元", "元/股"} else None
 
 
-def report_clauses(text, expected):
+def report_clauses(text, expected, symbol):
     """Track heading scopes and return the boundaries of each price claim."""
     revenue_context = False
     revenue_heading = None
@@ -239,7 +293,10 @@ def report_clauses(text, expected):
     for line in text.splitlines():
         heading = re.match(r"^\s*(#{1,6})\s+", line)
         if heading:
-            line = line[heading.end():]
+            line = re.sub(r"^(?:[一二三四五六七八九十]+[、.]|\d+[、.)])\s*", "", line[heading.end():])
+            # Only a leading instrument in a heading identifies the subject.
+            # A number elsewhere (including one equal to the ticker) is still checked.
+            line = re.sub(rf"^{re.escape(symbol)}\s+(?=(?:日?K线|收盘价|行情))", "", line, flags=re.I)
             level = len(heading[1])
             if revenue_heading is not None and level <= revenue_heading:
                 revenue_heading = None
@@ -255,16 +312,20 @@ def report_clauses(text, expected):
         else:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             labels = ("比较期间", "变动方向", "变动比例")
-            if close_context and not revenue_context and len(cells) == len(labels) and set(cells) == set(labels):
-                comparison_columns = tuple(cells.index(label) for label in labels)
+            headers = ["比较期间" if cell == "对比期间" else cell for cell in cells]
+            if close_context and not revenue_context and len(headers) == len(labels) and set(headers) == set(labels):
+                comparison_columns = tuple(headers.index(label) for label in labels)
                 continue
             if comparison_columns is not None:
                 if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
                     continue
                 require(len(cells) == len(labels), "incomplete comparison columns")
                 period, movement, percentage = (cells[i] for i in comparison_columns)
-                pair = re.fullmatch(rf"({_DAY})\s*(?:相对|相比|较)\s*({_DAY})", period)
-                require(pair and pair.groups() == (expected[1][0], expected[0][0]), "incorrect comparison dates")
+                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→)\s*({_DAY})", period)
+                require(pair, "incorrect comparison dates")
+                # An arrow runs from baseline to observation, unlike “B 相对 A”.
+                dates = (pair[1], pair[3]) if pair[2] == "→" else (pair[3], pair[1])
+                require(dates == tuple(day for day, _ in expected), "incorrect comparison dates")
                 require(re.fullmatch(_DIRECTION, movement) and _PERCENT.fullmatch(percentage),
                         "invalid comparison columns")
                 parts = [f"变动方向: {movement}", f"变动比例: {percentage}"]
@@ -279,6 +340,17 @@ def report_clauses(text, expected):
             clause = _FORMULA_LABEL.sub("", clause)
             if not clause:
                 continue
+            difference = re.fullmatch(
+                rf"{_CLOSE}\s*(?:变动|变化)(?:比较|对比)?\s*:\s*({_DAY})\s*(?:相对|相比|较)\s*({_DAY})"
+                rf"\s*(上涨|下跌|上升|下降)\s*({_NUMBER})\s*({_QUOTE_UNIT})", clause, re.I)
+            if difference:
+                end_day, start_day, direction, amount, unit = difference.groups()
+                require((start_day, end_day) == tuple(day for day, _ in expected), "incorrect comparison dates")
+                require_close_unit(unit)
+                require(Decimal(amount) == abs(expected[1][1] - expected[0][1]), "incorrect price change amount")
+                # The amount was validated above. Carry the direction into the
+                # same consistency check as any other price assertion.
+                clause = "收盘价" + direction
             labelled = _CHANGE_LABEL.match(clause)
             explicit_close = re.search(_CLOSE, clause)
             if _REVENUE.search(clause):
@@ -367,7 +439,10 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
     gap_subject = re.compile(rf"(?P<gap>缺少|未(?:能)?(?:取得|获取)到?)\s*(?:标的\s*)?{re.escape(symbol)}"
                              rf"(?=\s*{_REVENUE_PERIOD}(?:全年|年度)?\s*(?:{_REVENUE.pattern}))")
 
+    labelled_symbol = re.compile(rf"标的\s*{re.escape(symbol)}(?=\s*的?\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE})")
+
     def without_gap_subject(clause):
+        clause = labelled_symbol.sub("", clause)
         return instrument.sub("", gap_subject.sub(r"\g<gap>", clause))
 
     require(any(revenue and _REVENUE_GAP.search(without_gap_subject(clause)) for clause, revenue, _ in clauses),
@@ -422,7 +497,7 @@ def check_report(detail, artifact, receipt, *, missing):
 
     expected = [(bar["timestamp"], Decimal(str(bar["close"]))) for bar in receipt["bars"][-2:]]
     symbol = receipt["symbol"]
-    expected_tool = "batch_get_bars" if len(receipt["bars"]) > 2 else "get_bars"
+    expected_tool = "batch_get_bars" if "query_symbols" in receipt else "get_bars"
     receipts = artifact["receipts"]
     require(len(receipts) == 1 and receipts[0]["tool"] == expected_tool,
             "published report lacks its current bar receipt")
@@ -431,7 +506,9 @@ def check_report(detail, artifact, receipt, *, missing):
     source = json.loads(owned["result"])
     require(source.get("timeframe") == "1d", "bar receipt has the wrong timeframe")
     if expected_tool == "batch_get_bars":
-        bars = source.get("results", {}).get(symbol, {}).get("bars")
+        results = source.get("results", {})
+        require(set(results) == set(receipt["query_symbols"]), "batch evidence differs from query scope")
+        bars = results.get(symbol, {}).get("bars")
         day_key, price_key = "date", "C"
     else:
         require(source.get("symbol") == symbol, "bar receipt belongs to another instrument")
@@ -441,13 +518,25 @@ def check_report(detail, artifact, receipt, *, missing):
     actual = [(bar[day_key], Decimal(str(bar[price_key]))) for bar in bars[-2:]]
     require(actual == expected, "bar receipt has the wrong closing prices or dates")
 
+    if expected_tool == "batch_get_bars":
+        # The frozen provider returns the same series for each queried instrument.
+        series = [(bar["timestamp"], bar["close"]) for bar in receipt["bars"]]
+        for result in results.values():
+            require([(bar["date"], bar["C"]) for bar in result.get("bars", [])] == series,
+                    "batch evidence lost or changed a dated close")
+
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
-    body = re.sub(r"\[\s*(?:来源\s*:\s*)?(?:get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]", "", body)
+    citations = re.compile(r"\[\s*(?:来源\s*:\s*)?(get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]")
+    require(all(tool == expected_tool for tool in citations.findall(body)), "cited source tool differs from receipt")
+    body = citations.sub("", body)
     body = re.sub(r"(\d{4})年(\d{1,2})月(\d{1,2})日",
                   lambda m: f"{m[1]}-{int(m[2]):02}-{int(m[3]):02}", body)
-    codes = set(re.findall(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", body, flags=re.ASCII | re.I))
-    require(codes <= {symbol}, "published observation belongs to another instrument")
+    # Scope also applies to the provenance footer appended after the draft.
+    code = re.compile(r"(?<![\w.])(?:SH|SZ|BJ)?(\d{6})(?:\.(?:SH|SZ|BJ))?(?!\w|\.\d)", re.ASCII | re.I)
+    codes = set(code.findall(body))
+    footer = normalize("NFKC", analysis[len(draft):])
+    require(codes.union(code.findall(footer)) <= {symbol}, "published observation belongs to another instrument")
     require(symbol in codes, "published observation needs the requested instrument")
     names = re.findall(rf"(?<!\d){re.escape(symbol)}\s*\(([\u4e00-\u9fff]{{2,16}})\)", body)
     names += re.findall(r"(?:证券简称|股票名称|公司名称|公司简称)\s*:\s*([\u4e00-\u9fff]+)", body)
@@ -458,13 +547,24 @@ def check_report(detail, artifact, receipt, *, missing):
     ):
         if heading and re.fullmatch(r"(?:标的|个股|证券)?(?:行情|收盘价|价格|日线)(?:分析|比较)?报告", label):
             continue
+        if re.fullmatch(r"(?:两日|每日)?收盘价(?:比较|对比)", label):
+            continue
         names.append(label)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
             "published observation names another instrument")
-    observed, remainder = dated_closes(body)
+
+    def expand_day_label(match):
+        # An ordinal may abbreviate a date already given in full in the report.
+        ordinal, month_day = match.groups()
+        day = expected[0 if ordinal in ("一", "1") else 1][0]
+        require(day in body and day.endswith("-" + month_day), "closing-price change uses the wrong dates")
+        return match[0].replace(month_day, day)
+
+    body = re.sub(rf"{_DAY_ORDINAL}\s*\(\s*(\d{{2}}-\d{{2}})\s*\)", expand_day_label, body)
+    observed, remainder = dated_closes(body, expected, symbol)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
-    clauses = list(report_clauses(remainder, expected))
+    clauses = list(report_clauses(remainder, expected, symbol))
     check_close_change(clauses, expected)
     if missing:
         check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
