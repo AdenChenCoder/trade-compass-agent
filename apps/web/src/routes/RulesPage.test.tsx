@@ -266,4 +266,48 @@ describe("RulesPage per-entry management and 412 conflict recovery", () => {
     });
     expect(view.textContent).not.toContain("原规则已被其他会话删除");
   });
+
+  it("displays rule entries newest-to-oldest so newly added or updated rules appear first", async () => {
+    api.fetchRules.mockResolvedValue({
+      content: "第一条 § 第二条 § 第三条",
+      entries: [
+        {
+          id: "rule_oldest",
+          text: "最早添加的仓位约束",
+          enabled: true,
+          updated_by: "web",
+          created_at: "2026-10-01T00:00:00Z",
+          updated_at: "2026-10-01T00:00:00Z",
+          content_hash: "h1",
+        },
+        {
+          id: "rule_latest",
+          text: "刚刚新增的止损纪律",
+          enabled: true,
+          updated_by: "web",
+          created_at: "2026-12-06T08:00:00Z",
+          updated_at: "2026-12-06T08:00:00Z",
+          content_hash: "h2",
+        },
+        {
+          id: "rule_middle",
+          text: "十一月修订的追高限制",
+          enabled: true,
+          updated_by: "web",
+          created_at: "2026-10-15T00:00:00Z",
+          updated_at: "2026-11-20T12:00:00Z",
+          content_hash: "h3",
+        },
+      ],
+      chars_used: 30,
+      limit: 4000,
+      version: "r1",
+    });
+
+    const view = await renderRulesPage();
+    const values = Array.from(view.querySelectorAll<HTMLTextAreaElement>(".rule-entry textarea")).map(
+      (el) => el.value,
+    );
+    expect(values).toEqual(["刚刚新增的止损纪律", "十一月修订的追高限制", "最早添加的仓位约束"]);
+  });
 });

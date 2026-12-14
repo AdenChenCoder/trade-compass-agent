@@ -2,6 +2,7 @@ import { ApiError } from "@/lib/agent-api";
 import { ConfirmButton } from "@/components/ui/ConfirmButton";
 import { getPnlClassName, positivePrefix } from "@/lib/market-presentation";
 import { accountKindLabel, ACCOUNT_KIND_OPTIONS } from "@/lib/account-labels";
+import { latestTimestampMs, sortByRecency } from "@/lib/recency";
 import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { PageHeading } from "@/components/layout/PageHeading";
 import { useEffect, useState } from "react";
@@ -260,12 +261,23 @@ export function PortfolioPage() {
       )
     : [];
 
-  const filteredPositions = selectedAccountId
-    ? allPositions.filter((p) => {
-        const acct = accounts.find((a) => a.id === selectedAccountId);
-        return acct && p.account === acct.kind;
-      })
-    : allPositions;
+  const filteredPositions = sortByRecency(
+    selectedAccountId
+      ? allPositions.filter((p) => {
+          const acct = accounts.find((a) => a.id === selectedAccountId);
+          return acct && p.account === acct.kind;
+        })
+      : allPositions,
+    (pos) => pos.opened_at,
+    { tieBreak: "reverse-index" },
+  );
+  const realizedTrades = data
+    ? sortByRecency(
+        data.realized_trades,
+        (trade) => latestTimestampMs(trade.closed_at, trade.opened_at),
+        { tieBreak: "reverse-index" },
+      )
+    : [];
 
   return (
     <div className="workspace-page portfolio-page">
@@ -591,10 +603,10 @@ export function PortfolioPage() {
             <Card>
               <CardHeader>
                 <CardTitle className="text-base">已实现交易</CardTitle>
-                <CardDescription>平仓记录（FIFO 匹配）</CardDescription>
+                <CardDescription>平仓记录（最新平仓在前 · FIFO 匹配）</CardDescription>
               </CardHeader>
               <CardContent>
-                {data.realized_trades.length === 0 ? (
+                {realizedTrades.length === 0 ? (
                   <EmptyState icon={Briefcase} title="暂无已实现交易" description="平仓后可在这里查看收益与费用。" />
                 ) : (
                   <div className="-mx-6 overflow-x-auto px-6">
@@ -612,7 +624,7 @@ export function PortfolioPage() {
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {data.realized_trades.map((trade, index) => (
+                        {realizedTrades.map((trade, index) => (
                           <TableRow key={`${trade.account}-${trade.symbol}-${trade.closed_at}-${index}`}>
                             <TableCell>
                               <Badge variant="outline">{accountLabel(trade.account)}</Badge>

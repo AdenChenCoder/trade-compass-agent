@@ -1,5 +1,6 @@
 import type { RulesResponse } from "@/lib/types";
 import { ApiError } from "@/lib/agent-api";
+import { latestTimestampMs, parseTimestampMs, sortByRecency } from "@/lib/recency";
 import { isImeEvent } from "@/components/ui/ComposerTextarea";
 import { ConfirmButton } from "@/components/ui/ConfirmButton";
 import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
@@ -33,6 +34,18 @@ interface EntryDraft {
   conflicted?: boolean;
 }
 
+function formatRuleTime(iso?: string): string | null {
+  const ms = parseTimestampMs(iso);
+  if (ms === null) return null;
+  return new Date(ms).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export function RulesPage() {
   const queryClient = useQueryClient();
   const [newRule, setNewRule] = useState("");
@@ -45,7 +58,12 @@ export function RulesPage() {
   });
 
   const saved = rulesQuery.data;
-  const entries = Array.isArray(saved?.entries) ? saved.entries : [];
+  const rawEntries = Array.isArray(saved?.entries) ? saved.entries : [];
+  const entries = sortByRecency(
+    rawEntries,
+    (entry) => latestTimestampMs(entry.updated_at, entry.created_at),
+    { tieBreak: "reverse-index" },
+  );
   const enabledCount = entries.filter((entry) => entry.enabled).length;
   const chars = saved?.chars_used ?? 0;
   const limit = saved?.limit ?? 4000;
@@ -338,6 +356,11 @@ export function RulesPage() {
                               {entry.enabled ? "已启用" : "已停用"}
                             </Button>
                             <NewBadge createdAt={entry.created_at} />
+                            {formatRuleTime(entry.updated_at || entry.created_at) ? (
+                              <span className="text-[11px] tabular-nums text-muted-foreground">
+                                {formatRuleTime(entry.updated_at || entry.created_at)}
+                              </span>
+                            ) : null}
                           </div>
                           <ConfirmButton
                             size="icon"

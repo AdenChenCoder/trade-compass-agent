@@ -1,3 +1,4 @@
+import { sendSkillMessage } from "../../../shared/skill-message";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -126,4 +127,111 @@ it("moves focus to a selected skill on narrow screens and offers a return to the
     Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
     HTMLElement.prototype.scrollIntoView = originalScroll;
   }
+});
+
+it("orders skills pinned-first then newest-to-oldest, strips YAML frontmatter from rendered prose, and keeps raw SKILL.md intact", async () => {
+  const unordered: Skill[] = [
+    { ...common, name: "builtin-alpha", description: "内置基础技能", created_by: null, created_at: null, last_used_at: null, pinned: false },
+    { ...common, name: "older-learned", description: "较早提炼的技能", created_by: "agent", created_at: "2026-11-01T09:00:00Z", last_used_at: null, pinned: false },
+    { ...common, name: "recent-used", description: "刚刚调用过的技能", created_by: "agent", created_at: "2026-10-01T09:00:00Z", last_used_at: "2026-12-06T10:30:00Z", pinned: false },
+    { ...common, name: "pinned-core", description: "用户置顶的核心技能", created_by: null, created_at: null, last_used_at: null, pinned: true },
+  ];
+  const rawDoc = [
+    "---",
+    "name: recent-used",
+    "description: 刚刚调用过的技能",
+    "category: trading",
+    "metadata:",
+    '  version: "1.2"',
+    "---",
+    "",
+    "# 盘中量价纪律",
+    "",
+    "1. 调用 `analyze_portfolio` 检查仓位。",
+    "2. 参考 [风险边界](references/risk.md) 完成复核。",
+  ].join("\n");
+  vi.mocked(api.fetchSkills).mockResolvedValue({ skills: unordered, total: unordered.length });
+  vi.mocked(api.fetchSkillDetail).mockResolvedValue({ ...unordered[2], content: rawDoc });
+  await render("skills");
+
+  const titles = [...view.querySelectorAll(".skill-library-list .skill-row-title strong")].map(node => node.textContent);
+  expect(titles).toEqual(["pinned-core", "recent-used", "older-learned", "builtin-alpha"]);
+
+  await click(".skill-library-list > li:nth-child(2) .skill-open");
+  const detailPane = view.querySelector("#skill-detail")!;
+  expect(detailPane.querySelector(".detail-title")?.textContent).toBe("盘中量价纪律");
+  expect(detailPane.querySelector(".skill-command-code")?.textContent).toBe("/skill recent-used");
+  expect(detailPane.textContent).toContain("v1.2");
+  expect(detailPane.querySelector(".skill-document")?.textContent).not.toContain("category: trading");
+  expect(detailPane.querySelector(".skill-document")?.textContent).toContain("analyze_portfolio");
+  expect(detailPane.querySelector('.skill-document a[href="references/risk.md"]')).toBeNull();
+  expect(detailPane.querySelector(".document-source pre")?.textContent).toBe(rawDoc);
+});
+
+it("sorts audit events newest-to-oldest and renders clean headlines with trigger prompt context", async () => {
+  const older = {
+    id: "audit-older",
+    event_type: "review",
+    timestamp: "2026-12-01T08:00:00Z",
+    summary: "旧的规则复查记录",
+    payload: { check: "passed" },
+  };
+  const newer = {
+    id: "audit-newer",
+    event_type: "agent_turn",
+    timestamp: "2026-12-06T14:20:00Z",
+    summary: "# 「放量突破」推演\n\n## 一、触发条件\n\n- **首板放量**：换手充分",
+    payload: { user_message: "请推演放量突破的确认与失效条件", session_id: "sess-1" },
+  };
+  vi.mocked(api.fetchAudit).mockResolvedValue([older, newer]);
+  vi.mocked(api.fetchAuditEvent).mockResolvedValue(newer);
+  await render("audit");
+
+  const headlines = [...view.querySelectorAll(".audit-row-headline")].map(el => el.textContent);
+  expect(headlines).toEqual(["「放量突破」推演", "旧的规则复查记录"]);
+  expect(view.querySelector(".audit-row-headline")?.textContent).not.toContain("#");
+
+  await click(".audit-event-open");
+  const detail = view.querySelector('[aria-label="事件详情"]')!;
+  expect(detail.textContent).toContain("请推演放量突破的确认与失效条件");
+  expect(detail.querySelector(".skill-document h2")?.textContent).toBe("一、触发条件");
+});
+
+it("copies a command that addresses the exact skill even with a trailing dot", async () => {
+  const skill = { ...common, name: "learned.review.", description: "复核" };
+  vi.mocked(api.fetchSkills).mockResolvedValue({ skills: [skill], total: 1 });
+  vi.mocked(api.fetchSkillDetail).mockResolvedValue({ ...skill, content: "复核" });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  try {
+    await render("skills");
+    await click(".skill-open");
+    await click(".skill-command-bar button");
+    const command = view.querySelector(".skill-command-code")!.textContent!;
+    expect(writeText).toHaveBeenCalledWith(command);
+    expect(sendSkillMessage(command)).toBe("请加载并使用 learned.review. 技能");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("replays Markdown without fetching images from the audit record", async () => {
+  const event = { id: "a", event_type: "review", timestamp: "2026-12-01T08:00:00Z",
+    summary: "# 复查\n\n![趋势图](https://example.invalid/chart.png)", payload: {} };
+  vi.mocked(api.fetchAudit).mockResolvedValue([event]);
+  vi.mocked(api.fetchAuditEvent).mockResolvedValue(event);
+  await render("audit");
+  await click(".audit-event-open");
+  expect(view.querySelector("#audit-detail img")).toBeNull();
+  expect(view.querySelector("#audit-detail .skill-document")?.textContent).toContain("趋势图");
+});
+
+it("preserves the complete single-line audit summary in the detail", async () => {
+  const event = { id: "review-1", event_type: "review", timestamp: "2026-12-01T08:00:00Z",
+    summary: "1. 复查 [来源](https://example.invalid/report)", payload: {} };
+  vi.mocked(api.fetchAudit).mockResolvedValue([event]);
+  vi.mocked(api.fetchAuditEvent).mockResolvedValue(event);
+  await render("audit");
+  await click(".audit-event-open");
+  expect(view.querySelector("#audit-detail .detail-title")?.textContent).toBe(event.summary);
 });

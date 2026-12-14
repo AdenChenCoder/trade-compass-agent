@@ -17,6 +17,7 @@ import { BotObservationReplay, isBotObservationTrigger } from '../../shared/BotO
 import { BotWhyPanel, type WhySelection } from '../../shared/BotWhyPanel';
 import { BotModelCooldown } from '../../shared/BotModelCooldown';
 import { BotDecisions } from '../../shared/BotDecisions';
+import { latestTimestampMs, sortByRecency } from '../../shared/recency';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments } from '../../shared/bot-attachments';
 import {
   attentionAnchor,
@@ -1094,8 +1095,8 @@ function MobileBot({
                   />
 
                   {view.work.length ? (
-                    view.work.map(work => {
-                      const artifact = view.artifacts.find(item => item.work_id === work.id);
+                    sortByRecency(view.work, work => latestTimestampMs(work.updated_at, work.created_at)).map(work => {
+                      const artifact = sortByRecency(view.artifacts, item => item.created_at).find(item => item.work_id === work.id);
                       const labs = [...availableLabs, ...unavailableLabs].filter(item => item.work_id === work.id);
                       const duty = responsibilities.find(item => item.id === work.responsibility_id && isBotObservationTrigger(item.spec.trigger.kind));
                       return (
@@ -1289,7 +1290,7 @@ function MobileBot({
                   </article>
                 ) : view.artifacts.length ? (
                   <div className="mobile-bot-file-list">
-                    {view.artifacts.map(item => (
+                    {sortByRecency(view.artifacts, item => item.created_at).map(item => (
                       <button className="mobile-bot-file" key={item.id} onClick={() => setArtifactId(item.id)}>
                         <span className="session-icon" aria-hidden="true">
                           <Icon name="chat" />

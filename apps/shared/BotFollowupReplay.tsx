@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { shanghaiTime, type BotRequest } from './bot-attention';
+import { latestTimestampMs, sortByRecency } from './recency';
 
 type Followup = {
   id: string;
@@ -38,8 +39,20 @@ export function BotFollowupReplay({ workId, request }: { workId: string; request
     }
   }
 
-  const attempts = events?.filter(event => event.kind === 'work_wakeup' || event.kind === 'cascade_stopped');
   const releases = new Map(events?.filter(event => event.kind === 'work_wakeup_released').map(event => [event.parent_event_id, event]));
+  const attempts = events
+    ? sortByRecency(
+        events.filter(event => event.kind === 'work_wakeup' || event.kind === 'cascade_stopped'),
+        event =>
+          latestTimestampMs(
+            releases.get(event.id)?.actual_wake_at,
+            event.actual_wake_at,
+            event.scheduled_for,
+            event.created_at,
+          ),
+        { tieBreak: 'reverse-index' },
+      )
+    : undefined;
 
   return (
     <details
@@ -83,7 +96,11 @@ export function BotFollowupReplay({ workId, request }: { workId: string; request
                       {release ? (
                         release.executions?.length ? (
                           <ul className="bot-subtimeline-list">
-                            {release.executions.map((execution, index) => (
+                            {sortByRecency(
+                              release.executions.map((execution, index) => ({ execution, index })),
+                              item => item.execution.started_at,
+                              { tieBreak: 'reverse-index' },
+                            ).map(({ execution, index }) => (
                               <li key={execution.run_id}>
                                 {index === 0 ? '开始执行' : '再次执行'} {shanghaiTime(execution.started_at)}
                                 {phases[execution.market_phase] ? ` · ${phases[execution.market_phase]}` : ''}

@@ -70,6 +70,7 @@ import { BotObservationReplay, isBotObservationTrigger } from '../../../../share
 import { BotWhyPanel, type WhySelection } from '../../../../shared/BotWhyPanel';
 import { BotModelCooldown } from '../../../../shared/BotModelCooldown';
 import { BotDecisions } from '../../../../shared/BotDecisions';
+import { latestTimestampMs, sortByRecency } from '../../../../shared/recency';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments, type BotAttachment } from '../../../../shared/bot-attachments';
 import {
   focusAttention,
@@ -554,7 +555,12 @@ function BotStation({
   const overviewWork = !drawer && !hudFolded ? recentOverviewWork(view) : [];
   const historyWork = whySelection?.kind === 'work' ? view.work.find(work => work.id === whySelection.value) : undefined;
   const bot = view.bot;
-  const sources = view.sources.filter(source => source.collection !== 'conversation');
+  const orderedWork = sortByRecency(view.work, work => latestTimestampMs(work.updated_at, work.created_at));
+  const orderedArtifacts = sortByRecency(view.artifacts, artifact => artifact.created_at);
+  const sources = sortByRecency(
+    view.sources.filter(source => source.collection !== 'conversation'),
+    source => source.created_at,
+  );
   const pending = view.attentions.filter(card => card.state === 'open' && !card.deadline_reached && !isConversationAttention(card.kind));
   const entries = timeline(view.messages, view.attentions);
   function openObservationDuty(duty: { id: string; spec: { objective: string } }) {
@@ -1063,8 +1069,8 @@ function BotStation({
                   </div>
                 ) : (
                   <div className="bot-card-stack">
-                    {view.work.map(work => {
-                      const artifact = view.artifacts.find(item => item.work_id === work.id);
+                    {orderedWork.map(work => {
+                      const artifact = orderedArtifacts.find(item => item.work_id === work.id);
                       const labs = [...view.labs, ...unavailableLabs].filter(item => item.work_id === work.id);
                       const duty = view.responsibilities.find(item => item.id === work.responsibility_id && isBotObservationTrigger(item.spec.trigger.kind));
                       const canStopOrSteer = !['completed', 'cancelled'].includes(work.state) && (!work.delegation_state || work.delegation_state === 'pending');
@@ -1329,7 +1335,7 @@ function BotStation({
                   </div>
                 ) : (
                   <div className="bot-file-stack">
-                    {view.artifacts.map((artifact: Artifact) => (
+                    {orderedArtifacts.map((artifact: Artifact) => (
                       <button
                         className="bot-file-row"
                         key={artifact.id}
