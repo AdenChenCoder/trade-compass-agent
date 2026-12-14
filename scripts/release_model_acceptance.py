@@ -139,7 +139,7 @@ _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
 _DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?|价差|上涨|上升)\s*$")
 _PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:(?:上涨|上升)\s*)?(?:({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*)?")
-_REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
+_REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整|此项|该项)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
 _YEAR_LABEL = r"(?:19|20)\d{2}\s*(?:年度?)?"
 _REVENUE_PERIOD = rf"(?:{_YEAR_LABEL}(?:\s*(?:与|和|及|至|、|-)\s*{_YEAR_LABEL})?\s*(?:的\s*)?)?"
 _REVENUE_GAP = re.compile(
@@ -317,7 +317,7 @@ def report_clauses(text, expected, symbol):
         else:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             labels = ("比较期间", "变动方向", "变动比例")
-            aliases = {"对比期间": "比较期间", "比较区间": "比较期间", "方向": "变动方向"}
+            aliases = {"对比期间": "比较期间", "比较区间": "比较期间", "方向": "变动方向", "标的": "证券代码"}
             headers = [aliases.get(cell, cell) for cell in cells]
             operands = ("第一日收盘价(元/股)", "第二日收盘价(元/股)")
             extra = set(headers) - set(labels)
@@ -339,7 +339,7 @@ def report_clauses(text, expected, symbol):
                         require(re.fullmatch(_NUMBER, row[label]) and Decimal(row[label]) == value,
                                 "incorrect comparison close")
                 period, movement, percentage = (row[label] for label in labels)
-                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→)\s*({_DAY}|\d{{2}})", period)
+                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→|vs\.?)\s*({_DAY}|\d{{2}})", period, re.I)
                 require(pair, "incorrect comparison dates")
                 # An arrow runs from baseline to observation, unlike “B 相对 A”.
                 other = pair[3] if len(pair[3]) > 2 else pair[1][:-2] + pair[3]

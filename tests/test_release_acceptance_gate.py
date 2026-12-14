@@ -1048,3 +1048,22 @@ def test_ticker_in_close_caption_and_comparison_subject(label, extra, error):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+@pytest.mark.parametrize(("period", "gap", "error"), [
+    ("2025-01-02 vs 2025-01-01", "未包含此项数据", None),
+    ("2025-01-01 vs 2025-01-02", "未包含此项数据", "dates"),
+    ("2025-01-02 vs 2025-01-01", "包含此项数据", "missing revenue"),
+    ("2025-01-02 vs 2025-01-01", "未包含此项数据，营收为200万元", "revenue"),
+])
+def test_scoped_comparison_and_revenue_reference(period, gap, error):
+    detail, artifact, receipt = valid_report(missing=True)
+    prefix = detail["analysis"].partition("变动比例")[0]
+    body = (prefix + "第二日相对第一日变动\n| 标的 | 对比期间 | 变动比例 | 方向 |\n|---|---|---|---|\n"
+            f"|002415|{period}|+10%|上涨|\n### 营收数据缺口\n须比较全年营收，但当前回执{gap}。")
+    set_report_body(detail, artifact, body)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            MODEL["check_report"](detail, artifact, receipt, missing=True)
+    else:
+        MODEL["check_report"](detail, artifact, receipt, missing=True)
