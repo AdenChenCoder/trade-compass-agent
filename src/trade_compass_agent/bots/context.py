@@ -561,6 +561,14 @@ class BotRuntimeContext:
             # Provider errors can embed untrusted text too. Keep the original
             # in the provider boundary and expose only the absence of evidence.
             error = {"error": "本次没有取得可用的外部资料", "tool": name}
+            if name == "fetch_url":
+                error["data_status"] = "unavailable"
+                kind = payload.get("error_type")
+                if kind in ("blocked_destination", "http_error", "timeout", "empty_response", "fetch_failed"):
+                    error["error_type"] = kind
+                    status = payload.get("http_status")
+                    if kind == "http_error" and type(status) is int and 300 <= status <= 599:
+                        error["http_status"] = status
             if name == "web_search":
                 failures = []
                 allowed_sources = {"brave", "duckduckgo", "yahoo", "google", "google_news", "deepseek", "tavily"}
