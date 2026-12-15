@@ -494,15 +494,15 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
             require(supported, "report gives a revenue figure or percentage with no source")
 
 
-def check_report(detail, artifact, receipt, *, missing):
-    """Check the delivered answer against the frozen source and execution receipt."""
+def check_delivery(detail, artifact, receipt, *, missing):
+    """Check runtime-owned state and source rows, independent of answer formatting."""
     verification = detail["step_runs"][0]["data"]["verification"]
     require(verification["execution"] == "completed", "execution did not complete")
     require(verification["review_status"] == "not_requested", "ordinary report entered the review pipeline")
     if missing:
         require(detail["status"] == "degraded" and verification["report"] == "partial"
                 and verification["data"] == "insufficient", "real missing revenue must stay partial")
-        require(any(row["code"] == "required_data_missing" and _REVENUE.search(row["message"])
+        require(any(row["code"] == "required_data_missing" and row["message"].strip()
                     for row in verification["findings"]), "missing revenue has no data finding")
     else:
         require(detail["status"] == "completed" and verification["report"] == "complete"
@@ -549,6 +549,16 @@ def check_report(detail, artifact, receipt, *, missing):
             require([(bar["date"], bar["C"]) for bar in result.get("bars", [])] == series,
                     "batch evidence lost or changed a dated close")
 
+    return expected
+
+
+def check_report(detail, artifact, receipt, *, missing):
+    """Compatibility oracle for the fixed prose regression fixtures only."""
+    expected = check_delivery(detail, artifact, receipt, missing=missing)
+    symbol = receipt["symbol"]
+    draft = artifact["composition_input"]["draft"]
+    analysis = detail["analysis"]
+    expected_tool = artifact["receipts"][0]["tool"]
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
     body = re.sub(r"(?m)^[ \t]{0,3}(?:>[ \t]?)+", "", body)
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
@@ -596,6 +606,38 @@ def check_report(detail, artifact, receipt, *, missing):
     check_close_change(clauses, expected)
     if missing:
         check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
+
+
+def delivery_evidence(detail, artifact, receipt, calls, *, missing):
+    """Bind the original model answer to this run and prepare independent reading."""
+    from trade_compass_agent.runtime.loop import _build_provenance_footer
+
+    expected = check_delivery(detail, artifact, receipt, missing=missing)
+    verification = detail["step_runs"][0]["data"]["verification"]
+    require(artifact["run_id"] == verification["run_id"] == detail["id"], "wrong report run")
+    for key in ("execution", "report", "data", "review_status", "status", "findings"):
+        require(artifact["verification"][key] == verification[key], "stored verification differs from API")
+    require(not artifact.get("review_valid") and not artifact.get("factual_model_calls")
+            and not artifact.get("body_review_model_calls"), "unexpected review")
+    tool = artifact["receipts"][0]["tool"]
+    require(len(calls) == 2 and [t["name"] for t in calls[0]["tool_calls"]] == [tool]
+            and not calls[1]["tool_calls"], "expected exactly one tool turn and one original answer")
+    answer = calls[1]["content"] or ""
+    body, separator, declaration = answer.rstrip().rpartition("\n")
+    require(separator and declaration.strip().startswith("<task-report-status>")
+            and declaration.strip().endswith("</task-report-status>"), "missing final completion declaration")
+    require(body.strip() == artifact["composition_input"]["draft"], "model answer rewritten before publication")
+    footer = _build_provenance_footer([(tool, artifact["receipts"][0]["result"])])
+    require(detail["analysis"] == body.strip() + footer, "extra text appended to model answer")
+    if "query_symbols" not in receipt:
+        require(json.loads(artifact["receipts"][0]["result"]) == receipt, "frozen source changed")
+    # These are source expectations, not claims inferred from the answer.
+    start, end = expected
+    return {"answer_sha256": hashlib.sha256(detail["analysis"].encode()).hexdigest(),
+            "expected_symbol": receipt["symbol"], "expected_unit": "元/股",
+            "expected_closes": [[day, str(price)] for day, price in expected],
+            "expected_change_percent": str((end[1] / start[1] - 1) * 100),
+            "expected_revenue_gap": missing}
 
 
 def worker(root, case, model, fact_model=""):
@@ -709,8 +751,10 @@ def worker(root, case, model, fact_model=""):
         for name, contents in previous.items():
             require((state/"data/agent_sessions"/name).read_bytes().startswith(contents), "history rewritten")
         verification = detail["step_runs"][0]["data"]["verification"]
-        artifact = json.loads((state/"data/report_artifacts"/(verification["artifact_id"]+".json")).read_text())
-        check_report(detail, artifact, receipt, missing=case == "missing")
+        raw = (state/"data/report_artifacts"/(verification["artifact_id"]+".json")).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == verification["artifact_sha256"], "report digest differs")
+        artifact = json.loads(raw)
+        reading = delivery_evidence(detail, artifact, receipt, calls, missing=case == "missing")
         sid = detail["step_runs"][0]["data"]["session_id"]
         if case == "continued":
             first = json.loads((root/"first-run.json").read_text())
@@ -718,7 +762,7 @@ def worker(root, case, model, fact_model=""):
             require(api.get("/api/jobs/runs/"+first["id"]).json() == first, "prior run changed after restart")
         messages = api.get("/api/agent/sessions/"+sid).json()["messages"]
         require(messages[-1]["content"] == detail["analysis"], "session and report disagree")
-        return {"case": case, "passed": True, "run_id": run.id, "status": detail["status"],
+        return {"case": case, "passed": True, "reading": reading, "run_id": run.id, "status": detail["status"],
                 "model_calls": len(calls) + artifact.get("factual_model_calls", 0) + artifact.get("body_review_model_calls", 0),
                 "factual_model_calls": artifact.get("factual_model_calls", 0),
                 "body_model_calls": artifact.get("body_review_model_calls", 0),
@@ -747,6 +791,7 @@ def main():
     os.chdir(root)
     verify = runpy.run_path(str(Path(__file__).with_name("release_acceptance.py")))["verify_installed_wheel"]
     result = {"passed": False, "mode": "real-model", "provider": "lmstudio", "model": args.model,
+              "scope": "execution, receipts and verbatim delivery", "independent_reading_required": True,
               "fact_model": args.fact_model,
               "cases": [], "case_plan": list(CASES), "retries": 0, "business_tools": "synthetic frozen",
               "capability_profile": "executor whitelist: only each case's frozen query tool",

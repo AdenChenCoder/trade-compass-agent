@@ -142,13 +142,12 @@ def test_public_gold_and_fund_returns_preserve_attribution_gaps(tmp_path, monkey
     assert metrics["fund_tracking_difference"]["value"] is None
     assert metrics["fx_contribution_to_cny_gold"]["value"] is None
 
-    from trade_compass_agent.bots.gold_report import finish_gold_review
+    from trade_compass_agent.bots.gold_report import gold_data_status
 
-    report, gaps = finish_gold_review("", [(gold_review.TOOL, raw)], lambda *_: "", lambda: None)
-    assert gaps and "基金区间总回报" in report
-    assert "汇率归因 · 缺少 15:30 国际现货金价" in report
-    assert "已核实的 518880 总回报输入" in report and "华安正式基准" in report
-    assert "Data by Standard Bullion" in report
+    assert gold_data_status([(gold_review.TOOL, raw)]) == "insufficient"
+    assert "缺少 15:30 国际现货金价" in metrics["fx_contribution_to_cny_gold"]["reason"]
+    assert "华安正式基准" in metrics["fund_tracking_difference"]["reason"]
+    assert gold_review.INTERNATIONAL_SPOT_DOCS in raw
 
     spot["metal"] = "XAG"
     chart[1]["data"].pop()
@@ -256,39 +255,8 @@ def test_cfets_rate_is_1500_and_never_an_approximate_1530_benchmark(monkeypatch)
         gold_review.read_cfets_reference(FIRST, LAST)
 
 
-def test_bot_research_composition_uses_null_receipt_and_keeps_supported_values():
-    from trade_compass_agent.bots.gold_report import finish_gold_review
-
-    receipt = {
-        "symbol": "SH:518880", "start_date": FIRST.isoformat(), "end_date": LAST.isoformat(),
-        "calculations": [
-            {"metric": "fx_contribution_to_cny_gold", "unit": "pp", "data_status": "unavailable", "value": None},
-            {"metric": "latest_confirmed_close_premium", "unit": "%", "data_status": "available", "value": -0.25,
-             "operands": [[{"date": LAST.isoformat(), "source_url": SOURCE, "value": 10}]]},
-        ],
-    }
-    evidence = [(gold_review.TOOL, json.dumps(receipt))]
-    draft = "纽约参考汇率只到11月23日，整月最多解释 2%。12月4日折价0.25%。"
-
-    def correct(system, user):
-        assert "上限" in system
-        packet = json.loads(user)
-        assert packet["草稿"] == draft
-        assert receipt["calculations"][0]["value"] is None
-        assert "fx_contribution_to_cny_gold" not in user and "null" not in user
-        assert len(packet["核实数据"]) == 1 and float(packet["核实数据"][0]["数值"]) == -0.25
-        assert "汇率归因" in packet["缺项"][0]
-        return "12月4日折价0.25%。汇率归因缺少同时点数据。"
-
-    revised, gaps = finish_gold_review(draft, evidence, correct, lambda: None)
-    assert gaps and "0.25%" in revised and "2%" not in revised
-    assert "汇率归因缺少可核实的输入" in revised
-    fallback, gaps = finish_gold_review(draft, evidence, lambda *_: "", lambda: None)
-    assert gaps and "-0.2500%" in fallback and "2%" not in fallback
-    assert "汇率归因缺少可核实的输入" in fallback
-
-
-def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_bot_delivers_gold_analysis_verbatim_with_receipt_status(tmp_path, monkeypatch, partial):
     from uuid import uuid4
 
     from trade_compass_agent.bots.models import MessageInput
@@ -297,8 +265,9 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
     from trade_compass_agent.config import AppConfig
     from trade_compass_agent.llm.providers import ChatCompletion, ToolCall
 
-    model_draft = "15:04 至 12-04，收在 7.417 元。整段汇率贡献至多 2%。"
-    reviewed = "起点 {{日期:1}}，终点 {{日期:2}}。上方收盘数据可用于趋势分析。汇率归因缺项。关注 12 月 10 日 CPI。"
+    model_draft = "我判断主要受境内金价影响。12月4日收盘7.428元，15:04 的提醒保留。" + (
+        "汇率贡献缺少数据。" if partial else "汇率贡献为 0.25 个百分点。"
+    )
     receipt = {
         "symbol": "SH:518880", "start_date": FIRST.isoformat(), "end_date": "2026-12-06",
         "series": {"etf_close_cny_per_share": {
@@ -311,6 +280,9 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
                            {"date": LAST.isoformat(), "source_url": SOURCE, "value": 7.428}]]},
         ],
     }
+    if not partial:
+        receipt["data_status"] = "available"
+        receipt["calculations"][0].update(data_status="available", value=0.25)
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
     service = BotService(config.data_dir, config.memory_dir)
     bot_id = service.ensure_primary_bot()
@@ -327,17 +299,9 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
                 return ChatCompletion(None, tool_calls=[ToolCall("data", gold_review.TOOL, json.dumps(
                     {"symbol": "518880", "start_date": FIRST.isoformat(), "end_date": LAST.isoformat()},
                 ))])
-            if self.calls == 2:
-                return ChatCompletion(model_draft)
-            assert self.calls == 3
-            assert tools is None and "上限" in messages[0].content
-            packet = json.loads(messages[-1].content)
-            assert packet["草稿"] == model_draft.replace("15:04", "未核实的时点")
-            assert len(packet["核实数据"]) == 1 and float(packet["核实数据"][0]["数值"]) == -7.15
-            assert "汇率归因" in packet["缺项"][0]
-            assert "fx_contribution_to_cny_gold" not in messages[-1].content
-            assert packet["日期引用"] == {"{{日期:1}}": FIRST.isoformat(), "{{日期:2}}": LAST.isoformat()}
-            return ChatCompletion(packet["程序收盘栏"] + "\n\n" + reviewed)
+            assert self.calls == 2
+            assert any(m.role == "tool" and "fx_contribution_to_cny_gold" in m.content for m in messages)
+            return ChatCompletion(model_draft)
 
     model = Model()
     monkeypatch.setattr(gold_review, "tool_gold_etf_review_data", lambda *a, **kw: json.dumps(receipt))
@@ -346,32 +310,25 @@ def test_bot_publishes_revised_gold_answer_in_original_conversation(tmp_path, mo
     BotExecutor(config, service).execute(claim)
     replies = [m for m in service.snapshot(bot_id)["messages"] if m["role"] == "assistant"]
     assert len(replies) == 1
-    assert replies[0]["content"].count("2026-12-04 · 7.428 元/份") == 1
-    body = replies[0]["content"]
-    assert "**复盘区间** · 2026-11-04 至 2026-12-04" in body
-    assert "起点 2026-11-04，终点 2026-12-04" in body and "12 月 10 日 CPI" in body
-    assert "2026-11-04 至 2026-12-04 · 汇率归因" in body
-    assert all(fragment not in body for fragment in ("7.417", "15:04", "{{日期", "2026-12-06"))
+    assert replies[0]["content"] == model_draft
+    reopened = BotService(config.data_dir, config.memory_dir)
+    assert reopened.snapshot(bot_id)["messages"][-1]["content"] == model_draft
     with service.connect() as db:
         state = db.execute("SELECT status FROM job_runs WHERE id=?", (claim["run_id"],)).fetchone()[0]
-    assert state == "degraded"
-    assert model.calls == 3
+    assert state == ("degraded" if partial else "completed")
+    assert model.calls == 2
 
 
-@pytest.mark.parametrize(("mode", "expected"), [
-    ("available", "2026-12-04 · 7.428 元/份"),
-    ("missing", "缺项，本次未取得"),
-    ("conflict", "同日未复权收盘回执不一致"),
-])
-def test_gold_close_is_program_owned_and_low_is_not_a_fallback(mode, expected):
-    from trade_compass_agent.bots.gold_report import finish_gold_review
+@pytest.mark.parametrize("mode", ["available", "missing", "conflict"])
+def test_gold_close_is_program_owned_and_low_is_not_a_fallback(mode):
+    from trade_compass_agent.bots.gold_report import gold_data_status
 
     series = {"data_status": "available", "last": {"date": LAST.isoformat(), "value": 7.428}}
     if mode == "missing":
         series = {"data_status": "unavailable"}
     receipt = {
         "symbol": "SH:518880", "start_date": FIRST.isoformat(), "end_date": LAST.isoformat(),
-        "series": {"etf_close_cny_per_share": series}, "calculations": [],
+        "series": {"etf_close_cny_per_share": series}, "calculations": [], "data_status": "available",
     }
     evidence = [
         (gold_review.TOOL, json.dumps(receipt)),
@@ -384,16 +341,8 @@ def test_gold_close_is_program_owned_and_low_is_not_a_fallback(mode, expected):
         }}
         evidence.append((gold_review.TOOL, json.dumps(alternate)))
 
-    def compose(system, payload):
-        assert "最低价" in system
-        assert expected in json.loads(payload)["程序收盘栏"]
-        return "低点 7.417 元，收盘见上方数据。"
-
-    body, insufficient = finish_gold_review("收盘是 7.417 元。", evidence, compose, lambda: None)
-    assert expected in body and "低点 7.417 元" in body
-    assert "收盘是 7.417 元" not in body
-    assert insufficient is (mode != "available")
-    assert body.count("7.428") == (1 if mode == "available" else 0)
+    assert gold_data_status(evidence) == ("available" if mode == "available" else "insufficient")
+    assert gold_data_status(evidence[1:2]) is None
 
 
 @pytest.mark.parametrize("mismatch", [None, "future_gold", "offshore_fx", "mixed_benchmark"])
@@ -489,11 +438,3 @@ def test_attribution_automatically_reads_authorized_feeds(tmp_path, monkeypatch,
         assert "benchmarkIndexCode=VERIFIED" in first["source_url"]
         assert "fundCode=518880" in first["supporting_source_urls"][0]
     assert "fixture-secret" not in json.dumps(result) and "fixture-token" not in json.dumps(result)
-
-def test_gold_draft_times_need_task_context_or_receipts():
-    from trade_compass_agent.bots.gold_report import _review_draft
-
-    draft = "提醒 09:31，参考价 15:00，报价 14:22。"
-    evidence = [("quote", json.dumps({"as_of": "2026-12-04T15:00:00"}))]
-    assert _review_draft(draft, "请在9：31提醒", evidence) == draft.replace("14:22", "未核实的时点")
-    assert _review_draft(draft, "提醒 09:31 和 14:22", evidence) == draft

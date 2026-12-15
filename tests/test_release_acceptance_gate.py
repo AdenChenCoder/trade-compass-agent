@@ -1067,3 +1067,46 @@ def test_scoped_comparison_and_revenue_reference(period, gap, error):
             MODEL["check_report"](detail, artifact, receipt, missing=True)
     else:
         MODEL["check_report"](detail, artifact, receipt, missing=True)
+
+
+def delivery_fixture():
+    detail, artifact, receipt = valid_report()
+    detail["id"] = artifact["run_id"] = "fixture"
+    detail["step_runs"][0]["data"]["verification"]["run_id"] = "fixture"
+    body = ("### 标的收盘价及变动对照（002415）\n"
+            "|报告日期|收盘价（元/股）|\n|---|---|\n|2025-01-01|20|\n|2025-01-02|22|\n上涨10%")
+    set_report_body(detail, artifact, body)
+    detail["analysis"] = artifact["published_text"] = artifact["reader_body"] = body + "\n\n---\n工具：get_bars"
+    calls = [{"tool_calls": [{"name": "get_bars"}]}, {"tool_calls": [], "content": body +
+             '\n<task-report-status>{"missing_data":[],"unfinished":[]}</task-report-status>'}]
+    return detail, artifact, receipt, calls
+
+
+def test_delivery_binds_the_original_reply_without_interpreting_headings():
+    detail, artifact, receipt, calls = delivery_fixture()
+    reading = MODEL["delivery_evidence"](detail, artifact, receipt, calls, missing=False)
+    assert reading["expected_closes"] == [["2025-01-01", "20"], ["2025-01-02", "22"]]
+    assert reading["answer_sha256"] == hashlib.sha256(detail["analysis"].encode()).hexdigest()
+
+
+@pytest.mark.parametrize("fault", ["rewrite", "append", "extra_call", "stale", "source", "review", "wrong_session_status"])
+def test_delivery_rejects_changes_even_if_all_published_copies_agree(fault):
+    detail, artifact, receipt, calls = delivery_fixture()
+    if fault == "rewrite":
+        set_report_body(detail, artifact, detail["analysis"].replace("上涨", "下跌"))
+    elif fault == "append":
+        detail["analysis"] = artifact["published_text"] = artifact["reader_body"] = detail["analysis"] + "额外结论"
+    elif fault == "extra_call":
+        calls.append(calls[-1])
+    elif fault == "stale":
+        artifact["run_id"] = "previous"
+    elif fault == "source":
+        row = artifact["receipts"][0]
+        row["result"] = row["result"].replace("1d", "1m")
+        row["sha256"] = hashlib.sha256(row["result"].encode()).hexdigest()
+    elif fault == "review":
+        artifact["body_review_model_calls"] = 1
+    else:
+        artifact["verification"] = dict(artifact["verification"], data="insufficient")
+    with pytest.raises(RuntimeError):
+        MODEL["delivery_evidence"](detail, artifact, receipt, calls, missing=False)

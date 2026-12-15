@@ -58,7 +58,7 @@ class BotRuntimeContext:
     dispatched_use_tools: list[str] = field(default_factory=list)
     pending_experiment: ExperimentIntent | None = None
     close_receipts: list[tuple[str, str]] = field(default_factory=list)
-    gold_review_delivered: bool = False
+    has_gold_receipt: bool = False
 
     @property
     def conversation_input(self):
