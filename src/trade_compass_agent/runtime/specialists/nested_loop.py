@@ -72,10 +72,12 @@ def run_react_loop(
         return result
 
     if isinstance(client, NativeAgentClient):
-        check_execution_active()
+        if delivery is not None:
+            check_execution_active()
         completion = client.run_agent(messages, tools=tool_schemas, execute_tool=execute,
                                       on_tool_interrupted=finish_tool)
-        check_execution_active()
+        if delivery is not None:
+            check_execution_active()
         if completion.incomplete_reason:
             return json.dumps({
                 "error": completion.incomplete_reason,
@@ -87,8 +89,10 @@ def run_react_loop(
 
     if delivery_schema is not None:
         tool_schemas = [*tool_schemas, delivery_schema]
+    saved_draft = ""
     for round_index in count() if max_rounds is None else range(max_rounds):
-        check_execution_active()
+        if delivery is not None:
+            check_execution_active()
         try:
             is_last = max_rounds is not None and round_index == max_rounds - 1
             if final_schema is not None and is_last:
@@ -113,8 +117,9 @@ def run_react_loop(
                         with llm_maintenance_mode(max_tokens=8192, response_schema=final_schema):
                             completion = client.complete(final_messages)
             else:
-                with llm_tool_choice("none" if is_last else None):
-                    completion = client.complete(messages, tools=tool_schemas)
+                offered_tools = [delivery_schema] if saved_draft else tool_schemas
+                with llm_tool_choice("none" if is_last and not saved_draft else None):
+                    completion = client.complete(messages, tools=offered_tools)
         except TurnInterruptedError:
             raise
         except Exception as exc:
@@ -122,26 +127,46 @@ def run_react_loop(
             if delivery is not None:
                 if isinstance(exc, ModelRateLimited):
                     raise
-                return json.dumps({"incomplete_reason": f"子任务模型调用失败：{type(exc).__name__}"}, ensure_ascii=False)
+                return json.dumps({"incomplete_reason": f"子任务模型调用失败：{type(exc).__name__}",
+                                   "report_markdown": saved_draft}, ensure_ascii=False)
             return json.dumps(
                 {"error": f"LLM call failed: {type(exc).__name__}: {exc}"},
                 ensure_ascii=False,
             )
-        check_execution_active()
         if delivery is not None:
+            check_execution_active()
             if reason := getattr(completion, "incomplete_reason", None):
-                return json.dumps({"incomplete_reason": reason, "report_markdown": completion.content or ""},
+                return json.dumps({"incomplete_reason": reason, "report_markdown": saved_draft or completion.content or ""},
                                   ensure_ascii=False)
-            if len(completion.tool_calls) == 1 and completion.tool_calls[0].name == delivery["name"]:
-                from trade_compass_agent.runtime.schema_validator import validate_schema
+            from trade_compass_agent.runtime.schema_validator import validate_schema
 
+            text = (completion.content or "").strip()
+            args = None
+            if len(completion.tool_calls) == 1 and completion.tool_calls[0].name == delivery["name"]:
+                args = completion.tool_calls[0].arguments
+            elif not completion.tool_calls:
+                args = text
+            if args:
                 try:
-                    report = json.loads(completion.tool_calls[0].arguments)
+                    report = json.loads(args)
                     validate_schema(report, delivery["parameters"])
                 except (TypeError, ValueError):
                     pass
                 else:
                     return json.dumps(report, ensure_ascii=False)
+            if saved_draft:
+                return saved_draft
+            if text and not completion.tool_calls and not is_last:
+                saved_draft = text
+                messages.extend([
+                    ChatMessage(role="assistant", content=saved_draft,
+                                reasoning_content=getattr(completion, "reasoning_content", "") or ""),
+                    ChatMessage(role="user", content=(
+                        "请用 submit_subagent_result 提交上一条正文，并明确本子任务是否有阻碍结论的证据缺项。"
+                        "保留正文、证据范围与缺项。只补交结果，无需重新读取资料。"
+                    )),
+                ])
+                continue
         if completion.tool_calls and not is_last:
             assistant_tool_calls = [
                 {

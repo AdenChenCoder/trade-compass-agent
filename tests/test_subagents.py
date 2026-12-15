@@ -175,6 +175,36 @@ def test_child_cannot_escape_permission_or_claim_incomplete_is_finished(tmp_path
     assert not reads
 
 
+def test_child_can_submit_its_existing_draft_after_a_plain_response(tmp_path, monkeypatch):
+    cfg = config(tmp_path)
+    draft = "两条已有收盘记录足以完成比较。"
+    queries = []
+    receipt = '{"symbol":"600000"}'
+
+    class Child:
+        def complete(self, messages, *, tools=None):
+            if messages[-1].role == "user" and len(messages) == 2:
+                return call("get_bars", {"symbol": "600000"})
+            if messages[-1].role == "tool":
+                return ChatCompletion(content=draft)
+            assert tools[0]["function"]["name"] == "submit_subagent_result" and len(tools) == 1
+            assert [m.content for m in messages if m.role == "tool"] == [receipt]
+            assert messages[-2].content == draft
+            return call("submit_subagent_result", {"report_markdown": draft, "incomplete_reason": None})
+
+    def query(name, args):
+        queries.append((name, args))
+        return receipt
+
+    monkeypatch.setattr(asset_runner, "create_chat_client", lambda _: Child())
+    output = asset_runner.run_scoped_specialist(
+        subagents._profiles()["risk_advisor"], "核对两条日线", config=cfg,
+        schemas=[{"function": {"name": "get_bars"}}], execute_tool=query, max_rounds=3,
+    )
+    assert output["report_markdown"] == draft and not output["incomplete_reason"]
+    assert queries == [("get_bars", {"symbol": "600000"})]
+
+
 def test_late_child_completion_cannot_be_committed(tmp_path, monkeypatch):
     cfg = config(tmp_path)
     cancelled = False
