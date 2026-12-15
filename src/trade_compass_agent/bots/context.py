@@ -52,8 +52,6 @@ class BotRuntimeContext:
     service: BotService
     claim: dict
     action: Action | None = None
-    authorize_launch: Callable[[Action], Action] | None = None
-    launch_feedback: str = ""
     calls: int = 0
     stop_committed: bool = False
     receipts: list[dict] = field(default_factory=list)
@@ -61,6 +59,8 @@ class BotRuntimeContext:
     dispatched_use_tools: list[str] = field(default_factory=list)
     pending_experiment: ExperimentIntent | None = None
     close_receipts: list[tuple[str, str]] = field(default_factory=list)
+    authorize_launch: Callable[[Action], Action] | None = None
+    launch_feedback: str = ""
 
     @property
     def conversation_input(self):
