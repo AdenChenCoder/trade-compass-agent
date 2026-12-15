@@ -42,7 +42,6 @@ SUITES = (
     "test_report_scheduler_contract.py",
     "test_review_period.py",
     "test_report_delivery_policy.py",
-    "test_gold_review_data.py",
     "test_memory_write_policy.py",
     "test_report_batch_contract.py",
     "test_report_incident_annotations.py",

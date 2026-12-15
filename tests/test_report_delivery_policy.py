@@ -77,3 +77,48 @@ def test_scheduled_agent_saves_reply_without_follow_up_learning(tmp_path, monkey
     assert reopened.messages[-1].verification["artifact_id"] == scheduled.verification["artifact_id"]
     assert not (config.data_dir / "learning_reviews").exists()
     assert json.loads(tool_search_memory(config.memory_dir, original))["results"] == []
+
+
+def test_research_tools_take_the_requested_instrument_and_preserve_old_history(tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from trade_compass_agent.bots.context import MARKET_TOOLS
+    from trade_compass_agent.domain import Bar
+    from trade_compass_agent.runtime.bot_report_contract import EvidenceCatalog
+    from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    requests = []
+
+    def bars(symbol, *, timeframe, limit):
+        requests.append(symbol)
+        return [Bar(symbol=symbol, timestamp=datetime(2025, 1, 2), open=10, high=12, low=9,
+                    close=11, volume=1000, source="fixture")]
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    registry = ToolRegistry(SimpleNamespace(config=config, provider=SimpleNamespace(name="fixture", get_bars=bars)))
+    schemas = {row["function"]["name"]: row["function"] for row in registry.schemas}
+    for name, schema in schemas.items():
+        symbol = schema.get("parameters", {}).get("properties", {}).get("symbol", {})
+        assert "const" not in symbol and len(symbol.get("enum", [])) != 1, name
+
+    # An old receipt is still a user record, even after its producer is retired.
+    retired = "get_gold_etf_review_data"
+    raw = json.dumps({"symbol": "SH:518880", "calculations": []})
+    store = SessionStore(config.data_dir / "agent_sessions")
+    session = store.create()
+    store.append(session, SessionMessageRecord(role="tool", name=retired, content=raw))
+    store.append(session, SessionMessageRecord(role="assistant", content="已保存的历史报告"))
+    assert retired not in schemas and retired not in MARKET_TOOLS
+    assert "unknown tool" in json.loads(registry.execute(retired, {}))["error"]
+    assert not requests
+    history = SessionStore(store.path).load(session.session_id)
+    assert [m.content for m in history.messages] == [raw, "已保存的历史报告"]
+    assert EvidenceCatalog.build([(retired, raw)], run_scope="old").receipts[0]["result"] == raw
+
+    assert "get_bars" in schemas and "get_bars" in MARKET_TOOLS
+    for symbol in ["518880", "000001", "600519"]:
+        result = json.loads(registry.execute("get_bars", {"symbol": symbol}))
+        assert result["symbol"] == symbol and result["bars"][0]["close"] == 11
+    assert requests == ["518880", "000001", "600519"]

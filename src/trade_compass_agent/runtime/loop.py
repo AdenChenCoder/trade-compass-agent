@@ -1446,14 +1446,6 @@ class AgentLoop:
                 # Save the JSON separately. Session history still needs execution
                 # receipts and data warnings, which are not part of the schema.
                 self.structured_result = final_text
-            gold_status = None
-            if self.bot_context and not incomplete_reason and (
-                self.bot_context.action is None or self.bot_context.action.kind in {"reply", "finish_work"}
-            ):
-                from trade_compass_agent.bots.gold_report import gold_data_status
-
-                gold_status = gold_data_status([*self.initial_evidence, *tool_calls_log])
-                self.bot_context.has_gold_receipt = gold_status is not None
             bot_work = self.bot_context is not None and self.bot_context.claim["purpose"] == "work"
             if bot_work:
                 from trade_compass_agent.runtime.bot_report_publication import portfolio_account_labels, publish_report
@@ -1500,7 +1492,6 @@ class AgentLoop:
                 auxiliary_memory_scopes=aux_scopes,
             )
             data_warnings = list(quality.warnings)
-            quality.degraded |= gold_status == "insufficient"
             stock_findings = []
             if stock_review is not None:
                 stock_section, stock_findings = stock_review.report_section()

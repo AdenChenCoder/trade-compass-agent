@@ -683,11 +683,6 @@ class BotExecutor:
                         loop.report_task = encode(self.service.work_input(claim["bot"]["id"], claim["work"]["id"]))
                     if claim.get("close_review"):
                         context.close_receipts.extend(loop.initial_evidence)
-                if claim["purpose"] == "coordinate":
-                    loop.initial_evidence = [
-                        (name, raw) for name, raw in checkpoint.get("evidence", [])
-                        if name == "get_gold_etf_review_data"
-                    ]
                 loop.report_run_id = claim["run_id"]
                 source_ids = []
                 if claim["work"] and not claim.get("delegation"):
@@ -812,7 +807,7 @@ class BotExecutor:
                     caps.get("market_data") and context.action is None and event and event["kind"] == "user_message"
                     and (action.text.lstrip().startswith("<tool_call>") or _PRICE_REVIEW_CUE.search(event["payload"]["content"]))
                 )
-                if not context.has_gold_receipt and (caps.get("portfolio_readonly") or price_review):
+                if caps.get("portfolio_readonly") or price_review:
                     with llm_request_deadline(deadline, is_cancelled=cancelled), llm_usage_context(
                         job_id=f"bot:{claim['bot']['id']}", run_id=claim["run_id"], session_id=claim["session_id"],
                     ):
