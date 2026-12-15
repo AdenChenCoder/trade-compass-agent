@@ -1015,7 +1015,7 @@ class BotService:
                 "retry_after": retry,
                 "limited_until": limited,
                 "model_probe": model_probe_status(db, self._model_scope(config), stamp) if limited else None,
-                "budget_exhausted": used >= bot["spec"]["budget"]["runs_per_day"],
+                "budget_exhausted": False,  # Compatibility for older clients.
             }
             result["cursor"] = db.execute("SELECT COALESCE(MAX(seq),0) FROM bot_events WHERE bot_id=?", (bot_id,)).fetchone()[0]
         result["decisions"] = self.decisions.list_records()
@@ -2549,12 +2549,6 @@ class BotService:
                     continue
                 if db.execute("SELECT 1 FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.bot_id=? AND r.purpose=? AND j.status='running'", (bot["id"], purpose)).fetchone():
                     continue
-                spent = db.execute(
-                    "SELECT COUNT(*) FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.bot_id=? AND j.created_at>=? AND j.status!='model_limited'",
-                    (bot["id"], self._budget_day()[0]),
-                ).fetchone()[0]
-                if spent >= bot["spec"]["budget"]["runs_per_day"]:
-                    continue
                 work = self._owned(db, "bot_work_items", bot["id"], candidate["work_id"]) if candidate["work_id"] else None
                 assignment = for_child(db, work["id"]) if work else None
                 if assignment and not eligible(self, db, assignment, stamp):
@@ -2869,9 +2863,6 @@ class BotService:
             db.execute("UPDATE bot_runs SET checkpoint=? WHERE run_id=?", (encode(checkpoint), claim["run_id"]))
 
     def checkpoint(self, claim, evidence, action=None, *, experiment=None, publication=None):
-        from trade_compass_agent.bots.delegation import reconcile
-        from trade_compass_agent.bots.work_events import run_batch
-
         with self.connect(write=True) as db:
             if not self._valid(db, claim) or not claim["work"]:
                 raise BotError("stale_run", "执行要求已改变，旧结果不发布")
@@ -2879,7 +2870,7 @@ class BotService:
                 self.require_internal_authority(db, claim)
             work = self._owned(db, "bot_work_items", claim["bot"]["id"], claim["work"]["id"])
             count = work["continuation_count"] + 1
-            state = self._queue_state(db, work["id"]) if count <= claim["bot"]["spec"]["budget"]["continuation_limit"] else "paused"
+            state = self._queue_state(db, work["id"])
             if experiment and action:
                 raise BotError("invalid_checkpoint", "实验提案与最终决定不能同时提交")
             checkpoint = {
@@ -2895,27 +2886,8 @@ class BotService:
                     raise BotError("invalid_checkpoint", "报告进度需要关联研究原稿")
                 checkpoint["publication"] = publication
             db.execute("UPDATE bot_runs SET checkpoint=?,publication_state='checkpoint' WHERE run_id=?", (encode(checkpoint), claim["run_id"]))
-            db.execute("UPDATE job_runs SET status='completed',finished_at=?,message=? WHERE id=?", (now(), "研究进展已保存" if state != "paused" else "已达到连续执行上限，进展已保存", claim["run_id"]))
+            db.execute("UPDATE job_runs SET status='completed',finished_at=?,message=? WHERE id=?", (now(), "研究进展已保存", claim["run_id"]))
             db.execute("UPDATE bot_work_items SET state=?,continuation_count=?,updated_at=? WHERE id=?", (state, count, now(), work["id"]))
-            if state == "paused":
-                message = "这项工作已达到连续执行上限，已有进展已保存。可以在工作中继续。"
-                if claim.get("close_review"):
-                    from trade_compass_agent.runtime.bot_report_contract import Finding, verification_result
-
-                    message = "本轮收盘复查达到执行上限，未完成核验，已有判断保留。"
-                    verification = verification_result(
-                        [Finding("report", "close_continuation_limit", message)], report="partial",
-                    )
-                    db.execute("UPDATE bot_close_checks SET state='incomplete',result_run_id=?,verification=? WHERE work_id=?",
-                               (claim["run_id"], encode(verification), work["id"]))
-                    db.execute("UPDATE bot_work_items SET state='failed',outcome=? WHERE id=?", (message, work["id"]))
-                    db.execute("UPDATE job_runs SET status='degraded',message=? WHERE id=?", (message, claim["run_id"]))
-                elif claim.get("delegation"):
-                    reconcile(self, db, now())
-                elif run_batch(db, claim["run_id"]):
-                    db.execute("UPDATE bot_work_items SET outcome=? WHERE id=?", (message, work["id"]))
-                else:
-                    self._publish(db, claim["bot"], f"checkpoint:{claim['run_id']}", "assistant", message, work_id=work["id"])
 
     def _model_scope(self, config):
         llm = config.for_bot().llm
@@ -3633,9 +3605,6 @@ class BotService:
                     raise BotError("work_required", "操作需要关联工作")
                 state = {"finish_work": "completed", "continue_work": "queued", "wait": "waiting_source", "publish_finding": "queued"}[action.kind]
                 count = work["continuation_count"] + 1
-                if state == "queued" and count > bot["spec"]["budget"]["continuation_limit"]:
-                    state = "paused"
-                    action.text += "\n\n这项工作已达到本轮连续执行上限，已有进展已保存。"
                 review_complete = bool(
                     verification
                     and verification.get("report") in {"complete", "partial"}

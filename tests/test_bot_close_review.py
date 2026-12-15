@@ -247,7 +247,8 @@ def test_repeated_unavailable_receipts_end_in_incomplete_without_a_message(scene
     for _ in range(claim["bot"]["spec"]["budget"]["continuation_limit"] + 1):
         service.checkpoint(claim, evidence)
         claim = service.claim("work")
-    assert claim is None
+        assert claim is not None
+    service.checkpoint(claim, evidence)
     at[0] = market("2026-11-30", 9, 0)
     reopened = BotService(config.data_dir, config.memory_dir)
     reopened.maintain(config=config)

@@ -609,7 +609,6 @@ function BotStation({
     bot.lifecycle === 'active' &&
     runtime.running &&
     runtime.model_configured &&
-    !view.execution?.budget_exhausted &&
     !view.execution?.limited_until &&
     !view.execution?.retry_after &&
     Number.isFinite(lastTurnTime) &&
@@ -755,20 +754,6 @@ function BotStation({
 
       <div className="bot-banners">
         <RuntimeNotice runtime={runtime} />
-        {view.execution?.budget_exhausted ? (
-          <p className="bot-notice">
-            <span>
-              今日运行次数已达上限（{view.execution.runs_used}/{view.execution.daily_limit}），{date(view.execution.reset_at)} 后恢复。
-            </span>
-            <button type="button" className="bot-text-link" onClick={() => setEditing(true)}>
-              调整上限
-            </button>
-          </p>
-        ) : view.execution?.retry_after ? (
-          <p className="bot-notice">
-            <span>上次执行中断，将于 {date(view.execution.retry_after)} 自动重试。</span>
-          </p>
-        ) : null}
         <ErrorMessage error={control.error} />
         {query.isError ? (
           <div className="bot-notice">
@@ -2172,17 +2157,6 @@ function BotEditor({
           ) : null}
           {bot ? (
           <div className="bot-editor-row">
-            <label>
-              每日自动运行上限（批次）
-              <input
-                type="number"
-                min={1}
-                max={200}
-                required
-                value={spec.budget.runs_per_day}
-                onChange={e => update({ budget: { ...spec.budget, runs_per_day: Number(e.target.value) } })}
-              />
-            </label>
             <label className="bot-checkbox-tile bot-autonomy-tile">
               <input
                 type="checkbox"

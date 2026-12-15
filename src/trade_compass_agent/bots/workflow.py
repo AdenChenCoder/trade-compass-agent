@@ -329,8 +329,6 @@ def execute_bot_stage(
             current = service.snapshot(bot["id"], config=config)
             if current["execution"]["limited_until"]:
                 raise BotError("model_limited", "模型额度暂时受限，本次任务的 Bot 研究尚未完成。")
-            if current["execution"]["budget_exhausted"]:
-                raise BotError("bot_budget", "这位 Bot 今天的处理预算已用完，研究未执行。")
             if current["bot"]["lifecycle"] != "active":
                 raise BotError("bot_unavailable", "这位 Bot 已暂停，研究尚未完成。")
             time.sleep(

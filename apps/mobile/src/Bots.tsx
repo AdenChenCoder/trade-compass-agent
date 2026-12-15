@@ -659,7 +659,6 @@ function MobileBot({
     !running &&
     !archived &&
     !paused &&
-    !view.execution?.budget_exhausted &&
     !view.execution?.limited_until &&
     !view.execution?.retry_after &&
     Number.isFinite(lastTurnTime) &&

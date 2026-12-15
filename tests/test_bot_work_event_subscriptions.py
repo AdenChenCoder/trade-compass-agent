@@ -237,7 +237,7 @@ def test_lab_scope_uses_actual_holdings_and_leaves_waiting_approval_alone(scene)
     assert not (config.data_dir / "paper_trades.jsonl").exists()
 
 
-def test_subscription_still_has_a_batch_after_quiet_budget_pause(scene):
+def test_subscription_keeps_the_same_batch_past_retired_limit(scene):
     service, bot_id, market, config = scene
     work_id, _ = work(service, bot_id)
     watch(service, bot_id)
@@ -255,16 +255,14 @@ def test_subscription_still_has_a_batch_after_quiet_budget_pause(scene):
         claim = service.claim("work")
         batch_ids.add(claim["event_batch"])
         service.checkpoint(claim, [("bot_read_work_events", '{"error":"固定测试读取失败"}')])
-    assert len(batch_ids) == 1 and service.claim("work") is None
+    assert len(batch_ids) == 1
     view = service.snapshot(bot_id)
     assert view["messages"] == messages
-    assert view["work"][0]["state"] == "paused" and "连续执行上限" in view["work"][0]["outcome"]
+    assert view["work"][0]["state"] == "queued"
     route = next(row["work_routes"][0] for row in service.why(bot_id)["records"] if row.get("work_routes"))
-    assert route["analyzed_at"] is None and route["work_state"] == "paused"
-    service.control(bot_id, ControlInput(action="resume_work", target_id=work_id, request_id=uuid4().hex,
-                                         expected_revision=service.get(bot_id)["revision"]))
+    assert route["analyzed_at"] is None and route["work_state"] == "queued"
     resumed = service.claim("work")
-    assert resumed["event_batch"] in batch_ids and not service.execution_checkpoint(resumed)
+    assert resumed["event_batch"] in batch_ids and service.execution_checkpoint(resumed)["stage"] == "tools"
     events = service.read_work_events(resumed)["events"]
     assert len(events) == 1 and events[0]["price"] == 10.5
     service.finish(resumed, Action(kind="finish_work", text="已核对本批价格。"), verification=verification_result([]))
