@@ -195,9 +195,6 @@ def finish_batch(service, db, claim, batch, action, *, verification, degraded):
     text = action.text
     if action.kind == "continue_work":
         state = "queued"
-        if count > claim["bot"]["spec"]["budget"]["continuation_limit"]:
-            state = "paused"
-            text += "\n\n已达到本次研究的连续执行上限，已有资料已保存。"
     elif not degraded and (verification or {}).get("status") == "complete" and db.execute(
         "SELECT 1 FROM bot_work_event_runs x JOIN bot_runs r ON r.run_id=x.run_id "
         "WHERE x.batch_id=? AND r.work_revision=? AND x.read_at IS NOT NULL", (batch["id"], work["revision"]),

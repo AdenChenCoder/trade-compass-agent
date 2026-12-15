@@ -251,33 +251,32 @@ def test_serialized_tool_proposal_reaches_durable_definition_stage(scene, monkey
     assert any(m.tool_calls and m.tool_calls[0]['function']['name'] == proposal.name for m in transcript.messages)
 
 
-@pytest.mark.parametrize('boundary', ['daily', 'continuation'])
-def test_definition_batch_keeps_existing_admission_limits(tmp_path, monkeypatch, boundary):
+def test_existing_bot_passes_retired_limits_across_restart(tmp_path):
     from trade_compass_agent.bots.models import Budget
+
     service = BotService(tmp_path / 'data', tmp_path / 'memory')
-    budget = Budget(runs_per_day=2 if boundary == 'daily' else 24, continuation_limit=1)
-    bot = service.create(CreateBot(request_id=key(), name='研究员', instructions='研究笔记', budget=budget))
-    sent = service.send(bot['id'], MessageInput(request_id=key(), content='研究明确给出的量价定义'))
+    budget = Budget(runs_per_day=1, tool_calls=1, continuation_limit=0, run_seconds=45)
+    request = CreateBot(request_id=key(), name='研究员', instructions='研究笔记', budget=budget)
+    bot = service.create(request)
+    service.send(bot['id'], MessageInput(request_id=key(), content='研究明确给出的量价定义'))
     service.finish(service.claim('coordinate'), Action(kind='start_work', title='研究', objective='研究'))
     claim = service.claim('work')
-    config = AppConfig(data_dir=service.data_dir, memory_dir=service.memory_dir, data_provider='sample')
-    request = dict(claim_id='c1', source_id=sent['source_ids'][0], method='event_statistics', symbol='600000',
-                   start_date='2024-01-01', end_date='2025-01-01')
-    if boundary == 'daily':
-        context = BotRuntimeContext(service, claim)
-        context.execute('bot_run_experiment', request, None)
-        service.checkpoint(claim, [], experiment=context.pending_experiment)
-        assert BotService(service.data_dir, service.memory_dir).claim('work') is None
-        assert service.snapshot(bot['id'])['work'][0]['state'] == 'queued'
-        return
-    mock_review(monkeypatch, dict(ready=True, reason='测试显式模拟定义审阅'))
-    monkeypatch.setattr('trade_compass_agent.bots.context.run_experiment', lambda *a: {'is_sample': True})
-    reopened, resumed = save_proposal(monkeypatch, service, claim, config, request)
-    BotExecutor(config, reopened).execute(resumed)
+    context = BotRuntimeContext(service, claim)
+    context.guard('get_bars', {})
+    context.guard('compute_ma', {})
+    service.checkpoint(claim, [("get_bars", "{}")])
+
+    reopened = BotService(service.data_dir, service.memory_dir)
+    assert reopened.create(request)['id'] == bot['id']
+    resumed = reopened.claim('work')
+    assert resumed["work"]["id"] == claim["work"]["id"]
+    assert resumed["bot"]["spec"]["budget"]["run_seconds"] == 45
+    assert reopened.execution_checkpoint(resumed)["evidence"] == [["get_bars", "{}"]]
+    reopened.finish(resumed, Action(kind="finish_work", text="研究结果"))
     view = reopened.snapshot(bot['id'])
-    assert view['work'][0]['state'] == 'paused' and view['work'][0]['continuation_count'] == 2
-    assert len(view['runs']) == 3 and reopened.claim('work') is None
-    assert '连续执行上限' in view['messages'][-1]['content']
+    assert view["work"][0]["state"] == "completed"
+    assert view["messages"][-1]["content"] == "研究结果"
+    assert view["execution"]["budget_exhausted"] is False
 
 
 @pytest.mark.parametrize('review', [dict(ready='false', reason='不完整', question='请补充'), dict(ready=False, reason='不完整')])

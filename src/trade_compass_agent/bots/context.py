@@ -51,7 +51,6 @@ class BotRuntimeContext:
     service: BotService
     claim: dict
     action: Action | None = None
-    calls: int = 0
     stop_committed: bool = False
     receipts: list[dict] = field(default_factory=list)
     discovered_tools: set[str] = field(default_factory=set)
@@ -397,9 +396,6 @@ class BotRuntimeContext:
             raise BotError("experiment_pending", "实验定义正在核对，完成后继续研究")
         if name not in self.allowed_tools:
             raise BotError("tool_denied", "这位 Bot 未获授权使用此工具", 403)
-        self.calls += 1
-        if self.calls > self.claim["bot"]["spec"]["budget"]["tool_calls"]:
-            raise BotError("tool_budget", "本轮工具调用次数已用完")
         # Never expose nested execution, session_search, global memory, arbitrary
         # filesystem, direct main-account trading or unadapted MCP tools.
 

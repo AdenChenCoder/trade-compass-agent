@@ -578,11 +578,11 @@ class BotExecutor:
                     context.discovered_tools.add(json.loads(raw)["function"]["name"])
                 except (ValueError, KeyError, TypeError):
                     pass
-        budget = claim["bot"]["spec"]["budget"]
+        timeout = claim["bot"]["spec"]["budget"]["run_seconds"]
         config = replace(
             bot_config,
-            llm=replace(bot_config.llm, timeout=budget["run_seconds"], max_retries=0),
-            agent=replace(bot_config.agent, learning_enabled=False, llm_session_titles=False, max_tool_rounds=min(bot_config.agent.max_tool_rounds, budget["tool_calls"])),
+            llm=replace(bot_config.llm, timeout=timeout, max_retries=0),
+            agent=replace(bot_config.agent, learning_enabled=False, llm_session_titles=False),
             allow_external_llm_memory=False,
         )
         deadline = time.monotonic() + max(0, (datetime.fromisoformat(claim["deadline"]) - datetime.now(timezone.utc)).total_seconds())
@@ -1353,8 +1353,7 @@ class BotExecutor:
 
     def _review_saved_followup(self, config, context, checkpoint, cancelled):
         claim = context.claim
-        if (checkpoint.get("stage") != "tools" or not claim.get("delayed_followup")
-                or claim["work"]["continuation_count"] < claim["bot"]["spec"]["budget"]["continuation_limit"]):
+        if checkpoint.get("stage") != "tools" or not claim.get("delayed_followup"):
             return False
         from trade_compass_agent.bots.cascades import publication_destination
         from trade_compass_agent.bots.followup_report import followup_document
