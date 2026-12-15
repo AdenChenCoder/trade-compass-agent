@@ -234,7 +234,9 @@ def test_api_create_send_and_conflict(client):
 
 
 def test_bot_tool_scope_and_human_rules(bots, monkeypatch):
-    from trade_compass_agent.bots.context import BotRuntimeContext
+    import json
+
+    from trade_compass_agent.bots.context import MARKET_TOOLS, WEB_TOOLS, BotRuntimeContext
     from trade_compass_agent.config import AppConfig
     from trade_compass_agent.runtime.loop import AgentLoop
     from trade_compass_agent.runtime.context import ContextBuilder
@@ -245,11 +247,17 @@ def test_bot_tool_scope_and_human_rules(bots, monkeypatch):
     context = BotRuntimeContext(bots, claim)
     config = AppConfig(data_dir=bots.data_dir, memory_dir=bots.memory_dir, data_provider='sample')
     loop = AgentLoop.from_config(config, bot_context=context, memory_actor='bot', skill_actor='bot')
-    assert {s['function']['name'] for s in loop._tools.schemas} == context.allowed_tools
+    visible = {s["function"]["name"]: s["function"]["parameters"] for s in loop._tools.schemas}
+    discoverable = (MARKET_TOOLS | WEB_TOOLS) & context.allowed_tools
+    assert set(visible) == context.allowed_tools - discoverable
+    for name in ("bot_tool_info", "bot_use_tool"):
+        assert set(visible[name]["properties"]["name"]["enum"]) == discoverable
+    bars = json.loads(loop._tools.execute("bot_tool_info", {"name": "get_bars"}))
+    assert bars["function"]["name"] == "get_bars"
     def forbidden(*args, **kwargs):
         raise AssertionError('Forbidden tool reached implementation')
     monkeypatch.setattr(loop._tools, '_execute', forbidden)
-    for name in ('place_paper_trade', 'dispatch_specialists', 'search_memory', 'session_search', 'write_knowledge', 'mcp_filesystem_read'):
+    for name in ('place_paper_trade', 'bot_trade_lab', 'bot_create_lab', 'dispatch_specialists', 'search_memory', 'session_search', 'write_knowledge', 'mcp_filesystem_read'):
         assert 'error' in loop._tools.execute(name, {})
     assert loop._memory_store is not None
     # Explicit private context does not relocate the authoritative human rules.

@@ -83,7 +83,8 @@ _CHART_REPLY_INSTRUCTION = (
 )
 _BATCH_REPORT_GUIDANCE = (
     "批量回执中的证券是取数范围。按原任务选择报告对象和指定的对照对象，保留各自代码。"
-    "简称只用任务或回执明确提供的内容。若已足够作答，只交付要求的结果、相关依据和必要缺口。"
+    "简称只用任务或回执明确提供的内容。若某个标的只有代码，就只写代码并省略该标的的简称。"
+    "若已足够作答，只交付要求的结果、相关依据和必要缺口。"
     "引用本次批量行情用 [batch_get_bars]。除非任务明确要求，不另附查询说明、取数代码列表或区间。"
     "最后按原约定单独写完整的 <task-report-status>...</task-report-status> 状态行。"
 )
@@ -1026,6 +1027,8 @@ class AgentLoop:
             if self.bot_context and self.bot_context.claim.get("delegation"):
                 self.bot_context.save_read_progress(tool_calls_log)
             record_tool_effects(tc.name, tc.arguments, result)
+            if self.bot_context and self.bot_context.conversation_input:
+                self.bot_context.save_read_progress(tool_calls_log)
             emit_legacy_section(tc.name, result)
 
         def native_tool(tc) -> str:
@@ -1473,9 +1476,12 @@ class AgentLoop:
                 )
             if period_status is not None:
                 publication.artifact["period_scope_review"] = {"status": period_status, "original_analysis": period_draft}
-            final_text = publication.text + self.report_appendix + _build_provenance_footer(
+            footer = _build_provenance_footer(
                 tool_calls_log, include_tool_names=not show_turn_activity and self.bot_context is None,
             )
+            final_text = publication.text + self.report_appendix
+            if not (self.bot_context and self.bot_context.conversation_input and final_text.rstrip().endswith(footer)):
+                final_text += footer
             verification = publication.verification
             initial_data = ([("analyze_portfolio", json.dumps(self.initial_portfolio))]
                             if self.initial_portfolio is not None else [])

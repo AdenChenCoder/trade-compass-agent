@@ -317,6 +317,7 @@ def test_batch_scope_guidance_is_only_in_the_model_request(tmp_path, monkeypatch
     assert seen[1][-2].role == "tool" and seen[1][-2].content == raw
     instruction = seen[1][-1].content
     assert "批量回执" in instruction and "对照" in instruction
+    assert "只有代码，就只写代码" in instruction
     monkeypatch.setattr("trade_compass_agent.web.api.load_app_config", lambda: config)
     monkeypatch.setattr("trade_compass_agent.web.agent_api.load_app_config", lambda: config)
     from trade_compass_agent.web.app import create_app

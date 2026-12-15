@@ -3301,6 +3301,8 @@ class BotService:
             if action.kind == "accept_follow_up":
                 if not accepted_follow_up or not offer or claim["purpose"] != "coordinate":
                     raise BotError("follow_up_scope", "需要明确接受原对话中的跟进建议", 403)
+                if not offer["sessions"]:
+                    raise BotError("follow_up_scope", "单次研究应在原对话完成", 409)
                 accepted_offer = offer
                 next_tracking = None
                 if offer["sessions"]:
@@ -3310,7 +3312,8 @@ class BotService:
                 action = Action(kind="start_work", title=offer["title"], objective=offer["plan"],
                                 related_inputs=offer["related_inputs"], tracking=next_tracking)
             elif offer and action.kind not in {"reply", "offer_follow_up"}:
-                raise BotError("follow_up_scope", "先明确是否接受这项只读研究", 403)
+                if not (claim.get("accepted_inline_offer") and not offer["sessions"] and action.kind == "ask_user"):
+                    raise BotError("follow_up_scope", "先明确是否接受这项只读研究", 403)
             if action.kind == "revise_work" and event and event["payload"].get("work_id") != action.work_id:
                 if not handoff.work_named_by_user(db, bot["id"], event, action.work_reference, action.work_id):
                     action = Action(kind="reply", text="你想调整的是哪一项工作？可以直接说它的名称。")
