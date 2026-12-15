@@ -428,7 +428,8 @@ def test_primary_coordinator_receives_history_without_research_figures(tmp_path)
     assert "更新当前持仓" in prompt
 
 
-def test_prose_coordination_draft_cannot_substitute_for_a_requested_order_card(tmp_path, monkeypatch):
+@pytest.mark.parametrize("structured_reply", [False, True])
+def test_coordination_reply_cannot_substitute_for_a_requested_order_card(tmp_path, monkeypatch, structured_reply):
     from types import SimpleNamespace
     from trade_compass_agent.bots.runtime import BotExecutor
     from trade_compass_agent.runtime.loop import AgentLoop
@@ -438,16 +439,24 @@ def test_prose_coordination_draft_cannot_substitute_for_a_requested_order_card(t
     service = BotService(config.data_dir, config.memory_dir)
     primary = service.ensure_primary_bot()
     service.send(primary, MessageInput(request_id=uuid4().hex, content="请拟定模拟账户订单卡"))
-    monkeypatch.setattr(AgentLoop, "from_config", lambda *args, **kwargs: SimpleNamespace(
-        run_turn=lambda *a, **kw: TurnResponse("stub", "已经出卡，请点击批红"),
-    ))
+    def coordinator(*args, bot_context, **kwargs):
+        def run_turn(*args, **kwargs):
+            text = "已经出卡，请确认"
+            if structured_reply:
+                bot_context.execute("bot_decide", {"kind": "reply", "text": text}, None)
+            return TurnResponse("stub", text)
+
+        return SimpleNamespace(run_turn=run_turn)
+
+    monkeypatch.setattr(AgentLoop, "from_config", coordinator)
     decisions = iter((
         {"kind": "start_work"},
-        {"kind": "once", "quote": "请拟定模拟账户订单卡"},
+        {"kind": "operation", "quote": "请拟定模拟账户订单卡"},
     ))
     monkeypatch.setattr(BotExecutor, "_review_user_request", staticmethod(lambda *_: next(decisions)))
     BotExecutor(config, service).execute(service.claim("coordinate"))
     snapshot = service.snapshot(primary)
     assert snapshot["attentions"] == []
-    assert snapshot["work"][0]["objective"] == "请拟定模拟账户订单卡"
+    work, = snapshot["work"]
+    assert work["objective"] == "请拟定模拟账户订单卡" and work["state"] == "queued"
     assert all("已经出卡" not in message["content"] for message in snapshot["messages"])

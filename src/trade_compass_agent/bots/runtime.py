@@ -812,7 +812,8 @@ class BotExecutor:
                     self.service.finish(claim, Action(kind="reply", text=reply), config=config)
                     return
             caps = claim["bot"]["spec"]["capabilities"]
-            if claim["purpose"] == "coordinate" and action.kind == "reply" and context.action is None and not claim.get("research_offer"):
+            if (claim["purpose"] == "coordinate" and action.kind == "reply"
+                    and not claim.get("research_offer") and not context.launch_feedback):
                 event = claim["event"]
                 price_review = (
                     caps.get("market_data") and context.action is None and event and event["kind"] == "user_message"

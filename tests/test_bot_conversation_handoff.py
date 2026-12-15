@@ -376,7 +376,10 @@ def test_one_off_research_uses_tool_receipts_in_chat_even_if_agent_proposes_a_jo
     monkeypatch.setattr(bots_api, "service", lambda: service)
     calls = []
     symbol = "600900" if "长江电力" in request_text else "600000"
-    monkeypatch.setattr(BotExecutor, "_review_user_request", staticmethod(lambda *_: {"kind": "inline"}))
+    def judge(_config, request, _instructions, _cancelled):
+        return {"kind": "inline" if isinstance(request, dict) else "reply"}
+
+    monkeypatch.setattr(BotExecutor, "_review_user_request", staticmethod(judge))
 
     def complete(messages, *, tools=None, **kwargs):
         calls.append(messages[-1])
