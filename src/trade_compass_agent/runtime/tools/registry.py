@@ -114,7 +114,8 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbol": {"type": "string", "description": "Exactly one instrument code, e.g. 600519. No lists."},
+                    "symbol": {"type": "string", "description": "One instrument code. Qualify indices with exchange prefix sh or sz; bare codes use the default market. No lists."},
+                    "asset_type": {"type": "string", "enum": ["stock", "etf", "index"], "description": "Expected instrument type. Set index when requesting index points."},
                     "timeframe": {"type": "string", "enum": sorted(ALL_TIMEFRAMES), "default": "1d"},
                     "limit": {"type": "integer", "default": 60},
                 },
@@ -913,7 +914,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "batch_get_bars",
-            "description": "Fetch OHLCV bars for multiple symbols in parallel. Returns compact summaries by default. Full mode returns at most the latest 30 bars per symbol; bars_count is the fetched total, returned_count and bars_truncated describe the returned window. volume uses _meta.volume_unit; unknown must not be relabeled as shares or lots. is_sample data cannot establish real market facts.",
+            "description": "Fetch OHLCV bars for multiple symbols in parallel. Use exchange-prefixed symbols for indices. Returns compact summaries by default. Full mode returns at most the latest 30 bars per symbol; bars_count is the fetched total, returned_count and bars_truncated describe the returned window. volume uses _meta.volume_unit; unknown must not be relabeled as shares or lots. is_sample data cannot establish real market facts.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1294,6 +1295,7 @@ class ToolRegistry:
         if name == "get_bars":
             return tool_get_bars(
                 self.stack,
+                asset_type=args.get("asset_type"),
                 symbol=str(args.get("symbol", "")),
                 timeframe=str(args.get("timeframe", "1d")),
                 limit=int(args.get("limit", 60)),
