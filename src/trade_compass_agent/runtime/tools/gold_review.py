@@ -50,6 +50,7 @@ SCHEMA = {
             "supported attribution input. Use for 518880, Au99.99, gold benchmark, CNY FX, ETF NAV and real "
             "yields before trying general web search. For a last-month comparison use a one-month window "
             "ending on the latest verified ETF trading day. Use a separate window if studying a longer period. "
+            "Use each measurement's label and unit. ETF exchange prices and fund NAV are distinct. "
             "Each unavailable calculation has its own reason. "
             "Use the results to form your own research judgment. Unavailable attribution has no measured "
             "size or direction; an unequal-time proxy or the residual between two observed returns cannot "
@@ -464,6 +465,19 @@ def _from_attribution_feed(acquire):
         raise ValueError("行情或基准数据回执结构异常") from exc
 
 
+_METRIC_LABELS = {
+    "etf_price_return": "ETF 场内未复权收盘价区间涨跌",
+    "domestic_gold_return": "Au99.99 收盘区间涨跌",
+    "international_gold_return": "国际金价区间涨跌",
+    "latest_confirmed_close_premium": "同日收盘折溢价",
+    "cfets_1500_fx_reference_return": "中国外汇交易中心 15:00 参考汇率涨跌",
+    "close_premium_change": "收盘折溢价区间变动",
+    "fund_total_return": "基金区间总回报",
+    "fund_tracking_difference": "含收益净值相对正式基准的区间偏离",
+    "fx_contribution_to_cny_gold": "汇率对人民币计价黄金收益的贡献（同一时点对齐）",
+}
+
+
 def _calculation(metric: str, unit: str, row_groups, dates, calc):
     if not dates or any(day not in series for day in dates for series in row_groups):
         return {"metric": metric, "unit": unit, "data_status": "unavailable", "value": None,
@@ -617,6 +631,8 @@ def tool_gold_etf_review_data(stack, *, symbol: str, start_date: str, end_date: 
         _calculation("fx_contribution_to_cny_gold", "pp",
                      [aligned_gold, fx, gold], endpoints, _aligned_fx_contribution),
     ]
+    for row in calculations:
+        row["label"] = _METRIC_LABELS[row["metric"]]
     _explain_missing_attribution(calculations, endpoints, aligned_gold, fx, gold, verified_fund, benchmark)
     series_receipts = {}
     for key, (rows, error) in loaded.items():
@@ -635,6 +651,7 @@ def tool_gold_etf_review_data(stack, *, symbol: str, start_date: str, end_date: 
         "coverage_notes": [
             "中国外汇交易中心 15:00 参考汇率只用于描述窗口内汇率背景。上金所日盘 15:30 收盘，二者时点不同。",
             "FRED DEXCHUS 为纽约中午参考汇率，独立展示，不能代替跨市场同一时刻的归因汇率。",
+            "场内价格涨跌按未复权收盘价计算，基金净值和基金总回报分别有独立的数据来源。汇率贡献衡量人民币计价黄金收益，不代表基金净值归因。",
             "盘中 IOPV 与日终基金净值不同。本工具只计算已核对同一交易日的收盘折溢价。",
             "Standard Bullion 日线是美元计价的批发现货参考，日标签不代表报价时刻，也不代表 LBMA 定盘价。",
             "授权的国际现货分钟线使用 15:30 已闭合的价格。在岸汇率取截至 15:30 的前一分钟内最后一笔买卖中点，回执保留实际报价时间。",
@@ -660,20 +677,9 @@ def report_facts(receipt: dict, receipt_id: str):
 
     if receipt.get("symbol") != f"SH:{SYMBOL}":
         return
-    labels = {
-        "etf_price_return": "场内未复权收盘区间涨跌",
-        "domestic_gold_return": "Au99.99 收盘区间涨跌",
-        "international_gold_return": "国际金价区间涨跌",
-        "latest_confirmed_close_premium": "同日收盘折溢价",
-        "cfets_1500_fx_reference_return": "中国外汇交易中心 15:00 参考汇率涨跌",
-        "close_premium_change": "收盘折溢价区间变动",
-        "fund_total_return": "基金区间总回报",
-        "fund_tracking_difference": "含收益净值相对正式基准的区间偏离",
-        "fx_contribution_to_cny_gold": "同一时点对齐的汇率贡献",
-    }
     for index, result in enumerate(receipt.get("calculations", [])):
         metric = result.get("metric")
-        if metric not in labels or result.get("data_status") != "available":
+        if metric not in _METRIC_LABELS or result.get("data_status") != "available":
             continue
         number = result.get("value")
         if type(number) not in {int, float} or not math.isfinite(number):
@@ -682,9 +688,9 @@ def report_facts(receipt: dict, receipt_id: str):
         from_return_chart = any(row["source_url"] == FUND_RETURN_CHART for group in operands for row in group)
         first, last = operands[0][0]["date"], operands[0][-1]["date"]
         if first != last:
-            label = f"{labels[metric]}（{first} 至 {last}）"
+            label = f"{_METRIC_LABELS[metric]}（{first} 至 {last}）"
         else:
-            label = labels[metric]
+            label = _METRIC_LABELS[metric]
         unit = "%" if result["unit"] == "%" else "个百分点"
         pointer = f"/calculations/{index}/value"
         fact_id = sha256((receipt_id + pointer).encode()).hexdigest()[:24]

@@ -56,6 +56,11 @@ def test_gold_receipt_reports_only_matched_inputs(tmp_path, monkeypatch, aligned
         start_date=FIRST.isoformat(), end_date=LAST.isoformat(),
     ))
     metrics = {entry["metric"]: entry for entry in result["calculations"]}
+    assert "场内未复权收盘价" in metrics["etf_price_return"]["label"]
+    assert metrics["etf_price_return"]["value"] == pytest.approx(10)
+    assert "基金区间总回报" == metrics["fund_total_return"]["label"]
+    assert metrics["fund_total_return"]["value"] == pytest.approx(11)
+    assert "人民币计价黄金" in metrics["fx_contribution_to_cny_gold"]["label"]
     assert result["data_status"] == ("available" if nav_complete and aligned else "partial")
     assert metrics["fund_tracking_difference"]["value"] == pytest.approx(1)
     assert metrics["latest_confirmed_close_premium"]["value"] == pytest.approx(10)
