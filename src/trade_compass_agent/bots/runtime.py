@@ -443,6 +443,17 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
             "artifacts": [{"id": a["id"], "title": a["title"]} for a in view["artifacts"][:10]],
             "completed_tool_receipts": receipt_refs,
         }
+        # A rejected decision is feedback for its author, never market evidence.
+        for name, raw in reversed((checkpoint or {}).get("evidence", [])):
+            if name != "bot_decide":
+                continue
+            try:
+                decision = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(decision, dict) and decision.get("execution") == "not_applied":
+                facts["proposal_feedback"] = decision
+            break
         if claim.get("work_plan"):
             facts["work_plan"] = claim["work_plan"]
         if claim.get("event_batch"):

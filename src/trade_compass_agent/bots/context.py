@@ -477,6 +477,23 @@ class BotRuntimeContext:
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)
+                from trade_compass_agent.bots.orders import validate_order_quantity
+
+                try:
+                    validate_order_quantity(stack, action.order)
+                except BotError:
+                    raise
+                except ValueError as exc:
+                    return encode({"code": "invalid_order_card", "error": str(exc), "quantity": action.order.quantity,
+                                   "execution": "not_applied", "tool": name})
+            if action.study and self.claim["purpose"] == "work" and not self.claim.get("lab_trade_review"):
+                try:
+                    with self.service.connect() as db:
+                        self.service.validate_study_references(db, self.claim["bot"]["id"], action.study)
+                except BotError as exc:
+                    if exc.code not in {"not_found", "invalid_evidence", "missing_experiment"}:
+                        raise
+                    return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if not action.text.strip():
                 action.text = {
                     "start_work": f"已接手「{action.title}」，核实后向你汇报或递交卡片。",

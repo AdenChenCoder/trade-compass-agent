@@ -261,3 +261,31 @@ def test_recovery_uses_only_an_owned_unchanged_completed_extraction(study_scene,
             assert recovered == document and state['scope'] == 'original-scope'
             assert state['calls_used'] == 1 and list(state['records']) == ['extraction']
     assert service.snapshot(bot['id']) == before
+
+
+def test_invalid_quote_returns_to_worker_without_filing_a_study(tmp_path):
+    from uuid import uuid4
+    from trade_compass_agent.bots.context import BotRuntimeContext
+    from trade_compass_agent.bots.models import Action, MessageInput
+    from trade_compass_agent.bots.runtime import build_prompt
+    from trade_compass_agent.bots.store import BotService
+
+    service = BotService(tmp_path / "data", tmp_path / "memory")
+    bot = service.ensure_primary_bot()
+    sent = service.send(bot, MessageInput(request_id=uuid4().hex, content="核对笔记：尚待验证。"))
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="笔记", objective="核对"))
+    claim = service.claim("work")
+    ctx = BotRuntimeContext(service, claim)
+    item = dict(id="c", statement="待验证", source_id=sent["source_ids"][0], quote="不存在的引文",
+                testability="source_check", assessment="insufficient", reason="缺少数据")
+    action = dict(kind="finish_work", text="证据不足", study=dict(title="笔记", claims=[item]))
+    raw = ctx.execute("bot_decide", action, None)
+    assert json.loads(raw)["code"] == "invalid_evidence" and ctx.action is None
+    service.checkpoint(claim, [("bot_decide", raw)])
+    service = BotService(tmp_path / "data", tmp_path / "memory")
+    claim = service.claim("work")
+    ctx = BotRuntimeContext(service, claim)
+    assert "invalid_evidence" in build_prompt(ctx, service.execution_checkpoint(claim))
+    assert not service.snapshot(bot)["artifacts"]
+    item["quote"] = "尚待验证。"
+    assert json.loads(ctx.execute("bot_decide", action, None))["state"] == "proposed"
