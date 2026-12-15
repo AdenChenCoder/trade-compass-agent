@@ -1110,3 +1110,14 @@ def test_delivery_rejects_changes_even_if_all_published_copies_agree(fault):
         artifact["verification"] = dict(artifact["verification"], data="insufficient")
     with pytest.raises(RuntimeError):
         MODEL["delivery_evidence"](detail, artifact, receipt, calls, missing=False)
+
+
+def test_frozen_stock_preserves_exchange_and_asset_type():
+    matches = MODEL["matches_frozen_stock"]
+    for code in ("002415", "000001"):
+        assert matches({"symbol": "sz" + code}, code)
+        assert matches({"symbol": code + ".SZ", "asset_type": "stock"}, code)
+        assert not matches({"symbol": "sh" + code}, code)
+        assert not matches({"symbol": code, "asset_type": "index"}, code)
+        assert not matches({"symbol": "600519"}, code)
+        assert not matches({"symbol": int(code)}, code)

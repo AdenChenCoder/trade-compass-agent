@@ -643,3 +643,35 @@ def test_card_and_paper_execution_share_price_limits(
         assert result["attention_state"] == "rejected_execution"
         assert "超过涨停价" in result["error"]
         assert not ledger(config)
+
+
+def test_lot_feedback_survives_restart_and_never_authorizes_an_order(scene):
+    import json
+    from trade_compass_agent.bots.runtime import build_prompt
+
+    service, config, bot, _ = scene
+    service.send(bot, MessageInput(request_id=uuid4().hex, content="拟一张买入100股的模拟订单"))
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="拟单", objective="核对数量"))
+    claim = service.claim("work")
+    context = BotRuntimeContext(service, claim)
+    proposal = {"kind": "propose_order", "order": {
+        "symbol": "000001", "side": "buy", "quantity": 99, "rationale": "数量检查",
+    }}
+    stack = MarketStack.from_config(config)
+    raw = context.execute("bot_decide", proposal, stack)
+    assert json.loads(raw)["execution"] == "not_applied" and context.action is None
+    assert not service.snapshot(bot)["attentions"] and not ledger(config)
+    service.checkpoint(claim, [("bot_decide", raw)])
+    reopened = BotService(config.data_dir, config.memory_dir)
+    resumed = reopened.claim("work")
+    context = BotRuntimeContext(reopened, resumed)
+    assert "invalid_order_card" in build_prompt(context, reopened.execution_checkpoint(resumed))
+    for change in ({"symbol": "600519"}, {"side": "sell"}, {"account": "mid_term"}):
+        changed = {**proposal, "order": {**proposal["order"], "quantity": 100, **change}}
+        assert json.loads(context.execute("bot_decide", changed, stack))["code"] == "order_identity_changed"
+        assert context.action is None
+    proposal["order"]["quantity"] = 100
+    assert json.loads(context.execute("bot_decide", proposal, stack))["state"] == "proposed"
+    reopened.finish(resumed, context.action, config=config)
+    card, = reopened.snapshot(bot)["attentions"]
+    assert card["state"] == "open" and card["payload"]["quantity"] == 100 and not ledger(config)

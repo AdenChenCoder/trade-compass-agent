@@ -640,6 +640,18 @@ def delivery_evidence(detail, artifact, receipt, calls, *, missing):
             "expected_revenue_gap": missing}
 
 
+def matches_frozen_stock(args, symbol):
+    from trade_compass_agent.data.providers import ProviderError, split_symbol
+
+    requested = args.get("symbol")
+    if not isinstance(requested, str) or args.get("asset_type", "stock") != "stock":
+        return False
+    try:
+        return split_symbol(requested) == split_symbol(symbol)
+    except ProviderError:
+        return False
+
+
 def worker(root, case, model, fact_model=""):
     from dataclasses import replace
     from unittest.mock import patch
@@ -723,7 +735,7 @@ def worker(root, case, model, fact_model=""):
             require(set(args.get("symbols", "").split(",")) == set(LARGE_SYMBOLS)
                     and args.get("summary_only") is False, "large fixture requires full batch data")
             return large_payload(args)
-        require(args.get("symbol") == "002415", "unexpected instrument")
+        require(matches_frozen_stock(args, receipt["symbol"]), "unexpected instrument")
         return json.dumps(receipt)
 
     def deny_delivery(_router, _run, delivery):
