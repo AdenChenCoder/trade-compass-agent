@@ -84,6 +84,18 @@ def extract_alerts(predictions: dict[str, Any]) -> list[str]:
     return alerts
 
 
+def extract_alert_records(predictions: dict[str, Any]) -> list[dict[str, Any]]:
+    records = []
+    for source in _step_sources(predictions):
+        for key in _ALERT_STEP_KEYS:
+            step = source.get(key)
+            rows = step.get("alert_records") if isinstance(step, dict) else None
+            if isinstance(rows, list):
+                records.extend(row for row in rows if isinstance(row, dict)
+                               and isinstance(row.get("symbol"), str) and row["symbol"].strip())
+    return records
+
+
 def resolve_pending_with_market(
     pending: PendingReflection,
     config: AppConfig,
@@ -143,7 +155,7 @@ def resolve_pending_with_market(
     for key, snap in eligible_snapshots:
         if key in observations:
             verified = observations[key]
-            actuals["positions"].append(verified["position"])
+            actuals["positions"].append({**verified["position"], "basis": "position_snapshot_change"})
             if verified["comparison"]:
                 comparisons.append(verified["comparison"])
             continue
@@ -176,12 +188,15 @@ def resolve_pending_with_market(
                 "predicted_pnl_pct": round(predicted_pnl, 2),
                 "status": "closed",
             }
-            comparison = f"{symbol} 预测{predicted_pnl:+.1f}%→已平仓"
-        elif getattr(held, "price_is_fresh", True) is False:
+            comparison = f"{symbol} 记录时{predicted_pnl:+.1f}%→已平仓"
+        elif getattr(held, "price_is_fresh", None) is not True or not all(
+            type(value) in (int, float) and math.isfinite(value) and value > 0
+            for value in (held.last_price, held.avg_cost)
+        ):
             unresolved.append({"symbol": symbol, "account": _position_account(held), "reason": "stale_quote"})
             continue
         else:
-            actual_pnl = (held.last_price / held.avg_cost - 1) * 100 if held.avg_cost > 0 else 0.0
+            actual_pnl = (held.last_price / held.avg_cost - 1) * 100
             delta = actual_pnl - predicted_pnl
             entry = {
                 "symbol": symbol,
@@ -189,9 +204,11 @@ def resolve_pending_with_market(
                 "actual_pnl_pct": round(actual_pnl, 2),
                 "delta_pnl_pct": round(delta, 2),
             }
+            entry["observation"] = {"last_price": held.last_price, "avg_cost": held.avg_cost, "price_is_fresh": True}
             if acct_name := _position_account(held):
                 entry["account"] = acct_name
             comparison = f"{symbol} {predicted_pnl:+.1f}%→{actual_pnl:+.1f}% ({delta:+.1f}%)" if abs(delta) >= 2 else ""
+        entry["basis"] = "position_snapshot_change"
         entry["observed_on"] = today.isoformat()
         observations[key] = {"position": entry, "comparison": comparison}
         actuals["positions"].append(entry)

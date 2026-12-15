@@ -83,7 +83,7 @@ class ReviewPeriod:
 
     @classmethod
     def read(cls, config: AppConfig, day: date, *, weekly: bool = False,
-             cutoff: datetime | None = None) -> ReviewPeriod:
+             cutoff: datetime | None = None, include_exposure: bool = False) -> ReviewPeriod:
         zone = ZoneInfo(config.scheduler.timezone)
         start = datetime.combine(day - timedelta(days=6 if weekly else 0), time.min, zone)
         end = datetime.combine(day + timedelta(days=1), time.min, zone)
@@ -126,6 +126,10 @@ class ReviewPeriod:
                 evidence["prior"] = {key: value for key, value in prior.items() if key not in {"trades", "settlements"}}
         except (OSError, KeyError, ValueError, TypeError, AttributeError, ArithmeticError):
             evidence = {**scope, "available": False}
+        if weekly and include_exposure and evidence["available"]:
+            from trade_compass_agent.runtime.weekly_exposure import exposure
+
+            evidence["exposure"] = exposure(config, portfolio.positions(), stop)
         return cls(day, weekly, evidence)
 
     def prompt(self) -> str:

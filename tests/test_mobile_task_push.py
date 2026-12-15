@@ -53,6 +53,49 @@ def reconcile(f):
     f.push.tasks.reconcile(f.source.events(), f.devices)
 
 
+def test_research_events_use_existing_opt_in_and_push_dedup(setup):
+    f = setup
+    f.push.tasks.set_enabled(f.device, True)
+    f.clock[0] += 1
+    f.source.append(Notification(channel='research:task', title='研究变化', message='private evidence'),
+                    event_id='research-check:run', once=True)
+    reconcile(f)
+    assert f.push.tasks.dispatch_one(f.devices)
+    reconcile(f)
+    assert not f.push.tasks.dispatch_one(f.devices)
+    assert len(f.calls) == 1 and 'private' not in json.dumps(f.calls[0][0])
+
+
+@pytest.mark.parametrize("kind", ["announcement", "suspension"])
+def test_time_sensitive_bot_push_uses_confirmed_expiry_and_device_bound_target(setup, kind):
+    f = setup
+    f.push.tasks.set_enabled(f.device, True)
+    f.clock[0] += 1
+    review = "a" * 32
+    prefix = f"bot-{kind}:"
+    deadline_arg = f"{kind}_deadline"
+    permission = {deadline_arg: lambda key: f.clock[0] + 17 if key == review else None}
+    f.source.append(Notification(channel="bot:private", title="000001", message="private evidence"),
+                    event_id=prefix + review, once=True)
+    reconcile(f)
+    assert f.push.tasks.dispatch_one(f.devices, **permission)
+    payload, options = f.calls[0]
+    assert len(f.calls) == 1 and payload["kind"] == "bot_attention" and options["ttl"] == 17
+    assert "000001" not in json.dumps(payload) and review not in json.dumps(payload)
+    assert f.push.tasks.bot_target_for_delivery(f.device, payload["id"]) == (f"{kind}_target", review)
+    assert f.push.tasks.bot_target_for_delivery("another-device", payload["id"]) is None
+    reconcile(f)
+    assert not f.push.tasks.dispatch_one(f.devices, **permission)
+    f.clock[0] += 1
+    f.source.append(Notification(channel="bot:private", title="重大公告", message="another disclosure"),
+                    event_id=prefix + "b" * 32, once=True)
+    reconcile(f)
+    assert f.push.tasks.dispatch_one(f.devices, **permission)
+    assert len(f.calls) == 1
+    assert f.push.tasks.status(f.device)["last_task"]["status"] == "cancelled"
+    assert f.push.tasks.status(f.device)["tasks_enabled"]
+
+
 def test_opt_in_delivery_same_original_result_privacy_and_restart_dedup(setup):
     f = setup
     old = deliver(f)
@@ -169,6 +212,67 @@ def test_pending_delivery_stops_after_permission_removed(setup, action):
         f.push.tasks.set_enabled(f.device, True)
         reconcile(f)
         assert not f.push.tasks.dispatch_one(f.devices)
+
+
+@pytest.mark.parametrize('action', ['disable', 'revoke', 'unsubscribe', 'take_over', 'lease_elapsed', 'continue'])
+def test_permission_and_attempt_are_rechecked_after_bot_card_validation(setup, action):
+    f = setup
+    f.push.tasks.set_enabled(f.device, True)
+    f.source.append(Notification(channel='bot:local', title='待确认', message='private request'),
+                    event_id=f'bot-attention:{"a" * 32}:result:original', once=True)
+    original = f.source.path.read_bytes()
+    reconcile(f)
+    identifier = f.push.tasks.status(f.device)['last_task']['id']
+    reopened = PushStore(f.config.data_dir / 'mobile', 'https://computer.example')
+
+    def recheck(_attention_id, _message_id, _upper_bound):
+        if action == 'disable':
+            reopened.tasks.set_enabled(f.device, False)
+        elif action == 'revoke':
+            f.devices.revoke(f.device)
+        elif action == 'unsubscribe':
+            reopened.unsubscribe(f.device)
+        elif action in {'take_over', 'lease_elapsed'}:
+            f.clock[0] += 61
+            if action == 'take_over':
+                assert reopened.tasks.dispatch_one(f.devices, attention_deadline=lambda *_: 1400)
+        return 1400
+
+    assert f.push.tasks.dispatch_one(f.devices, attention_deadline=recheck)
+    if action == 'lease_elapsed':
+        assert not f.calls
+        assert reopened.tasks.dispatch_one(f.devices, attention_deadline=lambda *_: 1400)
+    delivery = reopened.tasks.status(f.device)['last_task']
+    assert delivery['id'] == identifier
+    if action in {'take_over', 'lease_elapsed', 'continue'}:
+        assert [payload['id'] for payload, _ in f.calls] == [identifier]
+        assert delivery['status'] == 'accepted'
+    else:
+        assert not f.calls and delivery['status'] == 'cancelled'
+    assert f.source.path.read_bytes() == original
+
+
+def test_old_provider_rejection_does_not_revoke_a_subscription_after_attempt_takeover(setup, monkeypatch):
+    f = setup
+    f.push.tasks.set_enabled(f.device, True)
+    deliver(f)
+    reconcile(f)
+    recovered = PushStore(f.config.data_dir / 'mobile', 'https://computer.example')
+
+    def send(_push, _subscription, payload, **kwargs):
+        f.calls.append((json.loads(payload), kwargs))
+        if len(f.calls) == 1:
+            f.clock[0] += 61
+            assert recovered.tasks.dispatch_one(f.devices)
+            return 'expired'
+        return 'accepted'
+
+    monkeypatch.setattr(PushStore, 'send_payload', send)
+    assert f.push.tasks.dispatch_one(f.devices)
+    assert len(f.calls) == 2 and f.calls[0][0]['id'] == f.calls[1][0]['id']
+    status = recovered.status(f.device)
+    assert status['subscribed'] and status['tasks_enabled']
+    assert status['last_task']['status'] == 'accepted'
 
 
 def test_event_deadline_keeps_good_subscription_and_rotation_preserves_legacy(setup):

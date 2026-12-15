@@ -161,9 +161,9 @@ def llm_reasoning_mode(*, max_tokens: int):
     """Use semantic reasoning with bounded output and parent control."""
     if type(max_tokens) is not int or max_tokens <= 0:
         raise ValueError("reasoning output limit must be a positive integer")
-    parent = llm_response_token_limit(max_tokens)
+    parent = min(llm_response_token_limit(max_tokens), _reasoning_output_limit.get() or max_tokens)
     mode_token = _maintenance_mode.set(False)
-    limit_token = _reasoning_output_limit.set(min(parent, max_tokens) if parent is not None else max_tokens)
+    limit_token = _reasoning_output_limit.set(parent)
     try:
         yield
     finally:
@@ -894,6 +894,8 @@ class OpenAIChatClient:
                 "name": "maintenance_response", "strict": True, "schema": response_schema}}
         if not tools and self.name.startswith("lmstudio") and _response_output_limit.get() is not None:
             kwargs["max_tokens"] = min(_response_output_limit.get(), self.response_token_limit or 4096)
+        if self.name.startswith("lmstudio") and (limit := _reasoning_output_limit.get()) is not None:
+            kwargs["max_tokens"] = min(limit, kwargs.get("max_tokens") or limit)
         return self._stream_api(kwargs, operation="chat_stream", on_delta=on_delta, is_cancelled=is_cancelled)
 
     def _stream_api(

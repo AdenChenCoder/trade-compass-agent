@@ -16,7 +16,7 @@ import pytest
 from trade_compass_agent.config import AppConfig, LLMConfig
 from trade_compass_agent.llm.providers import (
     ChatMessage, LLMRequest, OpenAIChatClient, create_llm_provider, llm_maintenance_mode, llm_request_deadline,
-    _remaining_request_time, LLMExecutionCancelled,
+    _remaining_request_time, LLMExecutionCancelled, llm_reasoning_mode,
 )
 from trade_compass_agent.ops.job_definition import JobDefinition, JobRegistry, StepOutput
 from trade_compass_agent.ops.job_executor import JobExecutor
@@ -689,26 +689,40 @@ def test_prejob_reflection_is_inside_budget_and_does_not_block_scheduler(tmp_pat
     store = SqliteRunStore(config.data_dir / "scheduler.db")
     stopped = threading.Event()
 
-    def resolve(*_args, **_kwargs):
-        try:
-            while True:
-                _remaining_request_time()
-                time.sleep(.005)
-        finally:
-            stopped.set()
-
-    reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
     job = JobDefinition(id="probe", name="probe", description="", schedule="", workflow_id="postmarket_archive",
-                        agent_session="probe", trading_day_only=False, timeout_seconds=.08)
+                        agent_session="probe", trading_day_only=False, timeout_seconds=2)
 
     async def run():
-        heartbeat = asyncio.create_task(asyncio.sleep(.02, result="alive"))
+        event_loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        acknowledged = threading.Event()
+
+        def resolve(*_args, **_kwargs):
+            event_loop.call_soon_threadsafe(started.set)
+            try:
+                # Require a round trip to the loop while the resolver is still running.
+                assert acknowledged.wait(1)
+                remaining = _remaining_request_time()
+                assert remaining is not None and 0 < remaining <= job.timeout_seconds
+                while True:
+                    _remaining_request_time()
+                    time.sleep(.005)
+            finally:
+                stopped.set()
+
+        async def poll():
+            await started.wait()
+            acknowledged.set()
+            return not stopped.is_set()
+
+        reflection = SimpleNamespace(resolve_pending=resolve, get_context=lambda *_args, **_kwargs: "")
+        heartbeat = asyncio.create_task(poll())
         result = await JobExecutor(config, store, reflection=reflection).execute(job, trigger="cli")
-        assert heartbeat.done() and await heartbeat == "alive"
+        assert heartbeat.done() and heartbeat.result()
         return result
 
     result = asyncio.run(run())
-    assert result.status == "timed_out" and stopped.is_set()
+    assert result.status == "timed_out" and stopped.wait(1)
 
 
 @pytest.mark.parametrize("stalled", [False, True])
@@ -806,3 +820,32 @@ def test_local_provider_health_does_not_require_remote_credentials(client, tmp_p
     assert response.status_code == 200
     assert response.json()["checks"]["llm"] == "ok"
     assert response.json()["status"] == "ok"
+
+
+@pytest.mark.parametrize('reasoning', [False, True])
+@pytest.mark.parametrize('partial', ['', '{"reviews":['])
+def test_output_limit_retains_safe_cause_and_never_accepts_partial_audit_or_replays_request(monkeypatch, tmp_path, reasoning, partial):
+    from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, LLMOutputLimitError
+    requests = []
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, text=_sse(
+            {'index': 0, 'delta': {'reasoning_content': 'private thought' if reasoning else None, 'content': partial}, 'finish_reason': None},
+            {'index': 0, 'delta': {}, 'finish_reason': 'length'}), headers={'content-type': 'text/event-stream'})
+    monkeypatch.setattr('trade_compass_agent.llm.providers._usage_http_client',
+                        lambda: httpx.Client(transport=httpx.MockTransport(handler)))
+    client = OpenAIChatClient(model='qwen3.6-35b-a3b', api_key='unit', name='lmstudio',
+                             base_url='http://localhost:1234/v1', usage_db_path=tmp_path/'usage.db', max_retries=2)
+    with pytest.raises(LLMIncompleteResponseError if reasoning and not partial else LLMOutputLimitError) as captured:
+        with llm_reasoning_mode(max_tokens=8192):
+            client.complete([ChatMessage(role='user', content='核对事实')])
+    error = captured.value.__cause__ if isinstance(captured.value, LLMIncompleteResponseError) else captured.value
+    assert isinstance(error, LLMOutputLimitError)
+    assert error.output_limit == 8192 and error.final_content_chars == len(partial)
+    assert error.reasoning_started is reasoning and len(requests) == 1
+    assert 'private thought' not in str(error)
+    if partial:
+        assert partial not in str(error)
+    import pickle
+    restored = pickle.loads(pickle.dumps(error))
+    assert isinstance(restored, LLMOutputLimitError) and restored.__dict__ == error.__dict__

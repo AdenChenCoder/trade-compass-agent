@@ -482,7 +482,7 @@ def render_corporate_calendar(calendar: dict) -> str:
 
 def calendar_facts(snapshot: dict, receipt_id: str):
     """Bind dated listings and coverage without inferring occurrence or an empty market."""
-    from trade_compass_agent.runtime.report_contract import Fact, observation_time
+    from trade_compass_agent.runtime.bot_report_contract import Fact, observation_time
 
     if snapshot.get("state") != "observed":
         return

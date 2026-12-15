@@ -4,6 +4,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { restoreUpdateView } from './AppUpdate';
 
 const computer = { connected: true, endpoint: location.origin, computer_id: 'original' };
 const prefix = 'compass.v1.original.';
@@ -756,4 +757,14 @@ it('fills a suggested question without sending it and preserves it across naviga
   await click('任务消息'); await click('会话');
   expect(element.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('今天市场有哪些变化？');
   expect(posts).toHaveLength(0);
+});
+
+it.each(['bots', 'sessions', 'notices', 'connection'])('restores the %s tab once for the same computer', tab => {
+  const key = 'compass.resume-after-update';
+  const saved = JSON.stringify({ computerId: 'original', tab, selected: null, createdAt: Date.now() });
+  sessionStorage.setItem(key, saved);
+  expect(restoreUpdateView('other')).toBeNull();
+  sessionStorage.setItem(key, saved);
+  expect(restoreUpdateView('original')).toMatchObject({ tab, selected: null });
+  expect(restoreUpdateView('original')).toBeNull();
 });

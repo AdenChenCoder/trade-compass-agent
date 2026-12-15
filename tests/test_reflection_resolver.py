@@ -89,7 +89,7 @@ class TestResolvePendingWithMarket:
             summary="收盘检查",
         )
 
-        pos_600183 = MagicMock(symbol="600183", avg_cost=100.0, last_price=125.0)
+        pos_600183 = MagicMock(symbol="600183", price_is_fresh=True, avg_cost=100.0, last_price=125.0)
 
         monkeypatch.setattr(
             "trade_compass_agent.portfolio.JsonPaperPortfolio",
@@ -128,8 +128,8 @@ class TestResolveAllJobReflections:
             run_date=date(2026, 6, 1),
         )
 
-        pos = MagicMock(symbol="600183", avg_cost=100.0, last_price=110.0)
-        pos2 = MagicMock(symbol="002491", avg_cost=100.0, last_price=115.0)
+        pos = MagicMock(symbol="600183", price_is_fresh=True, avg_cost=100.0, last_price=110.0)
+        pos2 = MagicMock(symbol="002491", price_is_fresh=True, avg_cost=100.0, last_price=115.0)
         monkeypatch.setattr(
             "trade_compass_agent.portfolio.JsonPaperPortfolio",
             lambda *a, **k: MagicMock(

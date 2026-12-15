@@ -14,6 +14,14 @@ flowchart LR
     Scheduler["Scheduled jobs"] --> Agent
 ```
 
+## Bot runtime
+
+[Bot work and approvals](bots.md) extend the existing execution ledger. The
+computer owns durable work, observation history and approval decisions.
+SessionStore retains user transcripts. Web and paired mobile clients use the
+same records. Installed built-in Skills are read-only package assets. Runtime
+Skills and private memory belong in the writable memory vault.
+
 ## Repository map
 
 | Path | Responsibility |
@@ -51,7 +59,9 @@ flowchart LR
 ## Extension boundaries
 
 - Add reusable workflow guidance as a Skill.
-- Add deterministic data access or calculation as a runtime tool.
+- Add deterministic data access or calculation as a runtime tool. Instrument
+  research tools take the requested security as input. Keep individual tickers
+  out of tool implementations, Bot routing and report processing.
 - Add a focused reasoning role as a specialist asset.
 - Add a repeatable multi-step scheduled product flow as a workflow.
 - Add Web presentation behavior under `apps/web/` without duplicating backend

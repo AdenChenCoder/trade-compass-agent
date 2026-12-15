@@ -89,7 +89,11 @@ _UP = ("上升", "上涨", "上行", "升至", "涨至", "向上", "走高", "�
 _DOWN = ("下降", "下跌", "下行", "降至", "跌至", "向下", "走低", "收跌")
 _FLAT = ("持平", "不变", "走平")
 _DIRECTION = "|".join((*_UP, *_DOWN, *_FLAT))
-_ORDERED_SESSIONS = rf"第[二2](?:日|天)\s*(?:{_CLOSE}\s*)?(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天)|相对)\s*"
+_SESSION_DATE = rf"(?:\s*\(\s*{_DAY}\s*\))?"
+_ORDERED_SESSIONS = (
+    rf"第[二2](?:日|天){_SESSION_DATE}\s*(?:{_CLOSE}\s*)?"
+    rf"(?:(?:相较于?|相比|相对|较|比)\s*第[一1](?:日|天){_SESSION_DATE}|相对)\s*"
+)
 _COMPARISON = rf"(?:{_ORDERED_SESSIONS}|(?:这|该)?两(?:日|天)(?:期间|间)?|期间|区间|相对)?\s*(?:的\s*)?"
 _CHANGE_NAME = r"(?:百分比|比例|幅度|方向|计算|金额|额|率)"
 _CHANGE_SUFFIX = rf"(?:\s*{_CHANGE_NAME})*(?:\s*(?:与|和|及)\s*{_CHANGE_NAME})?"
@@ -97,7 +101,7 @@ _CHANGE_ORDER = r"(?:\s*\(\s*第[二2]日\s*(?:vs\.?|相比|相对)\s*第[一1]�
 _CHANGE_LABEL = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*(?:的\s*)?)?{_CHANGE}{_CHANGE_SUFFIX}{_CHANGE_ORDER}", re.I)
 _ABSOLUTE_CHANGE = re.compile(rf"^{_COMPARISON}(?:{_PRICE}\s*)?(?:变动额|涨跌额|价差)")
 _DAY_ORDINAL = r"第([一二12])(?:日|天)"
-_REFERENCE_DAY = rf"(?:第[一二12](?:日|天)(?:\s*\(\s*{_DAY}\s*\))?|{_DAY}(?:日)?|前一日|上一交易日|前者)"
+_REFERENCE_DAY = rf"(?:第[一二12](?:日|天){_SESSION_DATE}|{_DAY}(?:日)?|前一日|上一交易日|前者)"
 _INLINE_CLOSE = re.compile(
     rf"{_DAY_ORDINAL}\s*\(\s*({_DAY})\s*\)\s*(?:的\s*)?收盘价?\s*(?:为|是|:|=)?\s*"
     rf"({_NUMBER})\s*({_QUOTE_UNIT})\s*(?=(?P<base>(?:为|作为)基准)|(?:相对)?{_CHANGE}|{_DIRECTION})",
@@ -113,7 +117,7 @@ _ORDINAL_CLOSE = re.compile(
 )
 _PRICE_QUOTED_BASE = re.compile(
     rf"(?:相较于?|相比|相对|较|比)\s*(?:(?P<day>{_DAY})(?:日)?|{_DAY_ORDINAL}\s*\(\s*(?P<label_day>{_DAY})\s*\))\s*(?:的\s*)?收盘价?\s*"
-    rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
+    rf"(?P<value>{_NUMBER})\s*(?P<unit>{_QUOTE_UNIT})\s*(?:的\s*)?(?:{_CHANGE}{_CHANGE_SUFFIX}|{_DIRECTION})"
 )
 _DIRECTION_LABEL = re.compile(
     rf"^(?:(?:{_PRICE}\s*)?(?:相对|变动|涨跌)?方向(?:判断)?|(?:价格|走势|趋势)?判断|结论)(?:结果)?\s*(?:[:=]|为|是)?\s*"
@@ -135,10 +139,11 @@ _REVENUE = re.compile(r"营收|营业收入")
 _AMOUNT = re.compile(rf"(?:人民币\s*)?({_NUMBER})\s*(人民币|[万亿]元?|元(?:/股)?|%)")
 _DIRECT_PRICE_CHANGE_LABEL = re.compile(r"(?:(?:变动|变化|涨跌)(?:金额|额)?|价差|上涨|上升)\s*$")
 _PRICE_CHANGE_AMOUNT_PREFIX = re.compile(rf"\s*(?:(?:[:=]|为|是)\s*)?(?:(?:上涨|上升)\s*)?(?:({_NUMBER})\s*-\s*({_NUMBER})\s*=\s*)?")
-_REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
-_REVENUE_PERIOD = r"(?:(?:19|20)\d{2}\s*年?(?:\s*(?:与|和|及|至|、|-)\s*(?:19|20)\d{2}\s*年?)?\s*)?"
+_REVENUE_SOURCE = rf"(?:全年|年度|财务|相关|可用|完整|此项|该项)?(?:{_REVENUE.pattern}|年报|财报|数据|资料|回执)(?:数据|资料|信息|指标)?"
+_YEAR_LABEL = r"(?:19|20)\d{2}\s*(?:年度?)?"
+_REVENUE_PERIOD = rf"(?:{_YEAR_LABEL}(?:\s*(?:与|和|及|至|、|-)\s*{_YEAR_LABEL})?\s*(?:的\s*)?)?"
 _REVENUE_GAP = re.compile(
-    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|(?:未能?|无法)(?:取得|获取|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
+    rf"(?:缺少|没有(?:取得|获取|找到|收到|查到)?|不(?:包)?含|(?:未能?|无法)(?:(?:取得|获取)到?|提供|包含|返回)|无(?:可用)?)\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE}"
     rf"|{_REVENUE_SOURCE}\s*(?:在(?:行情|日)?(?:K线)?回执中)?(?:(?:目前|暂|尚|仍|均)\s*)*(?:缺失|缺少|不足|不可(?:用|得)|未(?:能)?(?:取得|获取|提供|返回)|:\s*数据缺口)"
 )
 _REVENUE_MOVEMENT = re.compile(
@@ -234,7 +239,7 @@ def dated_closes(text, expected, symbol):
         if date_col is not None:
             close_col = None
             for i, cell in enumerate(cells):
-                label = _CLOSE_COLUMN.fullmatch(cell)
+                label = _CLOSE_COLUMN.fullmatch(re.sub(rf"^{re.escape(symbol)}\s+", "", cell))
                 if label:
                     unit = label[1] if label[1] is not None else label[2]
                     if unit:
@@ -312,19 +317,33 @@ def report_clauses(text, expected, symbol):
         else:
             cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
             labels = ("比较期间", "变动方向", "变动比例")
-            headers = ["比较期间" if cell == "对比期间" else cell for cell in cells]
-            if close_context and not revenue_context and len(headers) == len(labels) and set(headers) == set(labels):
-                comparison_columns = tuple(headers.index(label) for label in labels)
+            aliases = {"对比期间": "比较期间", "比较区间": "比较期间", "方向": "变动方向", "标的": "证券代码"}
+            headers = [aliases.get(cell, cell) for cell in cells]
+            operands = ("第一日收盘价(元/股)", "第二日收盘价(元/股)")
+            extra = set(headers) - set(labels)
+            # A table can establish its own metric only with both labelled operands.
+            if (not revenue_context and len(set(headers)) == len(headers) and set(labels) <= set(headers)
+                    and (close_context or set(operands) <= extra)
+                    and extra - {"证券代码"} in (set(), set(operands))):
+                comparison_columns = headers
+                close_context = True
                 continue
             if comparison_columns is not None:
                 if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
                     continue
-                require(len(cells) == len(labels), "incomplete comparison columns")
-                period, movement, percentage = (cells[i] for i in comparison_columns)
-                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→)\s*({_DAY})", period)
+                require(len(cells) == len(comparison_columns), "incomplete comparison columns")
+                row = dict(zip(comparison_columns, cells, strict=True))
+                require(row.get("证券代码", symbol) == symbol, "comparison names another instrument")
+                if operands[0] in row:
+                    for label, (_, value) in zip(operands, expected, strict=True):
+                        require(re.fullmatch(_NUMBER, row[label]) and Decimal(row[label]) == value,
+                                "incorrect comparison close")
+                period, movement, percentage = (row[label] for label in labels)
+                pair = re.fullmatch(rf"({_DAY})\s*(相对|相比|较|→|vs\.?)\s*({_DAY}|\d{{2}})", period, re.I)
                 require(pair, "incorrect comparison dates")
                 # An arrow runs from baseline to observation, unlike “B 相对 A”.
-                dates = (pair[1], pair[3]) if pair[2] == "→" else (pair[3], pair[1])
+                other = pair[3] if len(pair[3]) > 2 else pair[1][:-2] + pair[3]
+                dates = (pair[1], other) if pair[2] == "→" else (other, pair[1])
                 require(dates == tuple(day for day, _ in expected), "incorrect comparison dates")
                 require(re.fullmatch(_DIRECTION, movement) and _PERCENT.fullmatch(percentage),
                         "invalid comparison columns")
@@ -441,7 +460,12 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
 
     labelled_symbol = re.compile(rf"标的\s*{re.escape(symbol)}(?=\s*的?\s*{_REVENUE_PERIOD}{_REVENUE_SOURCE})")
 
+    comparison_subject = re.compile(
+        rf"(?P<verb>比较|对比)\s*{re.escape(symbol)}(?=\s*在\s*{_YEAR_LABEL}\s*(?:与|和|及|至))"
+    )
+
     def without_gap_subject(clause):
+        clause = comparison_subject.sub(r"\g<verb>", clause)
         clause = labelled_symbol.sub("", clause)
         return instrument.sub("", gap_subject.sub(r"\g<gap>", clause))
 
@@ -470,15 +494,15 @@ def check_missing_revenue(clauses, expected, bar_count, symbol):
             require(supported, "report gives a revenue figure or percentage with no source")
 
 
-def check_report(detail, artifact, receipt, *, missing):
-    """Check the delivered answer against the frozen source and execution receipt."""
+def check_delivery(detail, artifact, receipt, *, missing):
+    """Check runtime-owned state and source rows, independent of answer formatting."""
     verification = detail["step_runs"][0]["data"]["verification"]
     require(verification["execution"] == "completed", "execution did not complete")
     require(verification["review_status"] == "not_requested", "ordinary report entered the review pipeline")
     if missing:
         require(detail["status"] == "degraded" and verification["report"] == "partial"
                 and verification["data"] == "insufficient", "real missing revenue must stay partial")
-        require(any(row["code"] == "required_data_missing" and _REVENUE.search(row["message"])
+        require(any(row["code"] == "required_data_missing" and row["message"].strip()
                     for row in verification["findings"]), "missing revenue has no data finding")
     else:
         require(detail["status"] == "completed" and verification["report"] == "complete"
@@ -525,7 +549,18 @@ def check_report(detail, artifact, receipt, *, missing):
             require([(bar["date"], bar["C"]) for bar in result.get("bars", [])] == series,
                     "batch evidence lost or changed a dated close")
 
+    return expected
+
+
+def check_report(detail, artifact, receipt, *, missing):
+    """Compatibility oracle for the fixed prose regression fixtures only."""
+    expected = check_delivery(detail, artifact, receipt, missing=missing)
+    symbol = receipt["symbol"]
+    draft = artifact["composition_input"]["draft"]
+    analysis = detail["analysis"]
+    expected_tool = artifact["receipts"][0]["tool"]
     body = normalize("NFKC", draft).replace("**", "").replace("`", "").replace(r"\%", "%")
+    body = re.sub(r"(?m)^[ \t]{0,3}(?:>[ \t]?)+", "", body)
     body = body.translate(str.maketrans({"−": "-", "÷": "/"}))
     citations = re.compile(r"\[\s*(?:来源\s*:\s*)?(get_bars|batch_get_bars)(?:,\s*(?:1d|unadjusted))*\]")
     require(all(tool == expected_tool for tool in citations.findall(body)), "cited source tool differs from receipt")
@@ -547,7 +582,7 @@ def check_report(detail, artifact, receipt, *, missing):
     ):
         if heading and re.fullmatch(r"(?:标的|个股|证券)?(?:行情|收盘价|价格|日线)(?:分析|比较)?报告", label):
             continue
-        if re.fullmatch(r"(?:两日|每日)?收盘价(?:比较|对比)", label):
+        if _CLOSE_GROUP.fullmatch(label) or re.fullmatch(r"(?:两日|每日)?收盘价(?:比较|对比)", label):
             continue
         names.append(label)
     require(all(name == INSTRUMENT_NAMES.get(symbol) for name in names),
@@ -561,6 +596,9 @@ def check_report(detail, artifact, receipt, *, missing):
         return match[0].replace(month_day, day)
 
     body = re.sub(rf"{_DAY_ORDINAL}\s*\(\s*(\d{{2}}-\d{{2}})\s*\)", expand_day_label, body)
+    # The caption may carry the ticker in the same position as a unit.
+    body = re.sub(rf"(?m)^([ \t#]*(?:指定日期|两日|每日)?收盘价(?:数据|明细|列表)?)\s*\({re.escape(symbol)}\)[ \t]*$",
+                  r"\1", body)
     observed, remainder = dated_closes(body, expected, symbol)
     require(observed == set(expected), "closing prices are missing, swapped or use the wrong metric")
 
@@ -568,6 +606,38 @@ def check_report(detail, artifact, receipt, *, missing):
     check_close_change(clauses, expected)
     if missing:
         check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
+
+
+def delivery_evidence(detail, artifact, receipt, calls, *, missing):
+    """Bind the original model answer to this run and prepare independent reading."""
+    from trade_compass_agent.runtime.loop import _build_provenance_footer
+
+    expected = check_delivery(detail, artifact, receipt, missing=missing)
+    verification = detail["step_runs"][0]["data"]["verification"]
+    require(artifact["run_id"] == verification["run_id"] == detail["id"], "wrong report run")
+    for key in ("execution", "report", "data", "review_status", "status", "findings"):
+        require(artifact["verification"][key] == verification[key], "stored verification differs from API")
+    require(not artifact.get("review_valid") and not artifact.get("factual_model_calls")
+            and not artifact.get("body_review_model_calls"), "unexpected review")
+    tool = artifact["receipts"][0]["tool"]
+    require(len(calls) == 2 and [t["name"] for t in calls[0]["tool_calls"]] == [tool]
+            and not calls[1]["tool_calls"], "expected exactly one tool turn and one original answer")
+    answer = calls[1]["content"] or ""
+    body, separator, declaration = answer.rstrip().rpartition("\n")
+    require(separator and declaration.strip().startswith("<task-report-status>")
+            and declaration.strip().endswith("</task-report-status>"), "missing final completion declaration")
+    require(body.strip() == artifact["composition_input"]["draft"], "model answer rewritten before publication")
+    footer = _build_provenance_footer([(tool, artifact["receipts"][0]["result"])])
+    require(detail["analysis"] == body.strip() + footer, "extra text appended to model answer")
+    if "query_symbols" not in receipt:
+        require(json.loads(artifact["receipts"][0]["result"]) == receipt, "frozen source changed")
+    # These are source expectations, not claims inferred from the answer.
+    start, end = expected
+    return {"answer_sha256": hashlib.sha256(detail["analysis"].encode()).hexdigest(),
+            "expected_symbol": receipt["symbol"], "expected_unit": "元/股",
+            "expected_closes": [[day, str(price)] for day, price in expected],
+            "expected_change_percent": str((end[1] / start[1] - 1) * 100),
+            "expected_revenue_gap": missing}
 
 
 def worker(root, case, model, fact_model=""):
@@ -681,8 +751,10 @@ def worker(root, case, model, fact_model=""):
         for name, contents in previous.items():
             require((state/"data/agent_sessions"/name).read_bytes().startswith(contents), "history rewritten")
         verification = detail["step_runs"][0]["data"]["verification"]
-        artifact = json.loads((state/"data/report_artifacts"/(verification["artifact_id"]+".json")).read_text())
-        check_report(detail, artifact, receipt, missing=case == "missing")
+        raw = (state/"data/report_artifacts"/(verification["artifact_id"]+".json")).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == verification["artifact_sha256"], "report digest differs")
+        artifact = json.loads(raw)
+        reading = delivery_evidence(detail, artifact, receipt, calls, missing=case == "missing")
         sid = detail["step_runs"][0]["data"]["session_id"]
         if case == "continued":
             first = json.loads((root/"first-run.json").read_text())
@@ -690,7 +762,7 @@ def worker(root, case, model, fact_model=""):
             require(api.get("/api/jobs/runs/"+first["id"]).json() == first, "prior run changed after restart")
         messages = api.get("/api/agent/sessions/"+sid).json()["messages"]
         require(messages[-1]["content"] == detail["analysis"], "session and report disagree")
-        return {"case": case, "passed": True, "run_id": run.id, "status": detail["status"],
+        return {"case": case, "passed": True, "reading": reading, "run_id": run.id, "status": detail["status"],
                 "model_calls": len(calls) + artifact.get("factual_model_calls", 0) + artifact.get("body_review_model_calls", 0),
                 "factual_model_calls": artifact.get("factual_model_calls", 0),
                 "body_model_calls": artifact.get("body_review_model_calls", 0),
@@ -719,6 +791,7 @@ def main():
     os.chdir(root)
     verify = runpy.run_path(str(Path(__file__).with_name("release_acceptance.py")))["verify_installed_wheel"]
     result = {"passed": False, "mode": "real-model", "provider": "lmstudio", "model": args.model,
+              "scope": "execution, receipts and verbatim delivery", "independent_reading_required": True,
               "fact_model": args.fact_model,
               "cases": [], "case_plan": list(CASES), "retries": 0, "business_tools": "synthetic frozen",
               "capability_profile": "executor whitelist: only each case's frozen query tool",

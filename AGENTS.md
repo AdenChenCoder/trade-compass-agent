@@ -22,6 +22,22 @@ Preserve these unless the user explicitly changes them:
   resume handles are derived state; archives are recovery material. Neither
   derived state nor an archive substitutes for continued access to user history.
 
+## Keep research examples separate from product goals
+
+- Never infer a product goal from a development scenario, exploratory research
+  topic, demo or test case, even if it recurs or fails acceptance. A request to
+  research a subject defines the scope of that task only. Product scope must
+  come from an existing product contract or an explicit user decision about
+  the product.
+- Identify the reusable need independently of the example. Keep case-specific
+  details in task inputs, experiments or regression fixtures. Never build tools
+  dedicated to a single security or embed one-off assumptions in Skills,
+  prompts, routing, workflows, defaults, UI, validators or release criteria.
+- During design and review, substitute a materially different subject or
+  strategy within the intended scope. Verify that the same capability works
+  without another special case. If no reusable need remains, keep the work
+  confined to the experiment or test.
+
 ## Frame the problem before implementation
 
 For non-trivial changes, state concisely:

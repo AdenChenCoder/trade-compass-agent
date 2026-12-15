@@ -94,8 +94,8 @@ export function restoreUpdateView(computerId?: string) {
     const value = JSON.parse(raw);
     sessionStorage.removeItem('compass.resume-after-update');
     if (value.computerId !== computerId || !Number.isFinite(value.createdAt) || Date.now() - value.createdAt > 300_000
-        || !['sessions', 'notices', 'connection'].includes(value.tab)
+        || !['sessions', 'notices', 'connection', 'bots'].includes(value.tab)
         || (value.selected !== null && typeof value.selected !== 'string')) return null;
-    return value as { tab: 'sessions' | 'notices' | 'connection'; selected: string | null };
+    return value as { tab: 'sessions' | 'notices' | 'connection' | 'bots'; selected: string | null };
   } catch { return null; }
 }
