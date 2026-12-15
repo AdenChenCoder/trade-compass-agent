@@ -79,7 +79,7 @@ export function TaskBotAssignment({
   return (
     <section className="task-assignment">
       <h3>后续运行的分工</h3>
-      <p className="task-secondary">选择 Bot 后，这一研究环节会使用它的权限、预算与记忆。</p>
+      <p className="task-secondary">选择 Bot 后，这一研究环节会使用它的权限、执行时限与记忆。</p>
       <div className="task-bot-discussion">
         <label>
           负责人

@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from datetime import datetime
+from itertools import count
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -814,7 +815,7 @@ class AgentLoop:
         final_text = ""
         final_reasoning = ""
         published_response = None
-        max_rounds = self.config.agent.max_tool_rounds
+        max_rounds = None if self.bot_context else self.config.agent.max_tool_rounds
         incomplete_reason = ""
         tool_calls_log: list[tuple[str, str]] = []
         write_reply = False
@@ -1107,8 +1108,7 @@ class AgentLoop:
                     on_delta=native_delta, is_cancelled=is_cancelled,
                     on_tool_interrupted=native_tool_result,
                     conversation=native_conversation,
-                    **({"max_calls": self.bot_context.claim["bot"]["spec"]["budget"]["tool_calls"],
-                        "timeout": self.config.llm.timeout} if self.bot_context else {}),
+                    **({"timeout": self.config.llm.timeout} if self.bot_context else {}),
                 )
                 final_text = completion.content or ""
                 incomplete_reason = completion.incomplete_reason or incomplete_reason
@@ -1117,10 +1117,11 @@ class AgentLoop:
                 ):
                     from trade_compass_agent.bots.context import BotCheckpoint
                     raise BotCheckpoint(tool_calls_log, self.bot_context.action)
-            for _round in range(0 if native else max_rounds):
+            rounds = () if native else count() if max_rounds is None else range(max_rounds)
+            for _round in rounds:
                 _check_cancelled()
                 api_rounds_used += 1
-                is_last_round = (_round == max_rounds - 1)
+                is_last_round = max_rounds is not None and _round == max_rounds - 1
                 answer_only = write_reply or (is_last_round and streamable_reply)
                 request_tools = None if answer_only else tool_schemas
                 # Keep the scope reminder next to the large receipt for inference only.
@@ -1286,7 +1287,7 @@ class AgentLoop:
                 break
 
             agent_has_draft = bool(final_text)
-            if not final_text and (native or api_rounds_used < max_rounds):
+            if not final_text and (native or max_rounds is None or api_rounds_used < max_rounds):
                 _check_cancelled()
                 if not native:
                     api_rounds_used += 1
@@ -1345,7 +1346,7 @@ class AgentLoop:
                 final_text = TOOL_ROUND_LIMIT_MESSAGE
                 if not incomplete_reason:
                     incomplete_reason = ("已达到分析轮次上限，尚未生成完整答复。"
-                                         if not native and api_rounds_used >= max_rounds else "尚未生成完整答复，已有记录已保留。")
+                                         if not native and max_rounds is not None and api_rounds_used >= max_rounds else "尚未生成完整答复，已有记录已保留。")
 
             from trade_compass_agent.runtime.report_quality import assess_data_quality
             from trade_compass_agent.runtime.report_publication import publish_task_report
@@ -1362,7 +1363,7 @@ class AgentLoop:
                 pending = stock_review.pending_symbols()
                 review_tools = [schema for schema in self._tools.schemas
                                 if schema.get("function", schema).get("name") == TOOL]
-                can_continue = native or api_rounds_used < max_rounds - 1
+                can_continue = native or max_rounds is None or api_rounds_used < max_rounds - 1
                 if pending and review_tools and agent_has_draft and not incomplete_reason and not can_continue:
                     incomplete_reason = "剩余轮次仅用于整理，部分候选判断尚未补交。"
                     if health is not None:
@@ -1578,7 +1579,7 @@ class AgentLoop:
             published_response = response
             if health is not None:
                 health.activity(progress=True)
-                if not native and api_rounds_used >= max_rounds:
+                if not native and max_rounds is not None and api_rounds_used >= max_rounds:
                     health.record("round_limit", used=api_rounds_used, limit=max_rounds,
                                   outcome="incomplete" if quality.degraded else "completed")
             if native_conversation:
@@ -1683,7 +1684,7 @@ class AgentLoop:
             )
             raise
         finally:
-            if health is not None and api_rounds_used and api_rounds_used >= max_rounds:
+            if health is not None and max_rounds is not None and api_rounds_used >= max_rounds:
                 # A final-round model or publication failure still consumed the round.
                 health.record("round_limit", used=api_rounds_used, limit=max_rounds, outcome="failed")
 
