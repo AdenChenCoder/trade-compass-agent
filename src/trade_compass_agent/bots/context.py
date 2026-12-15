@@ -102,6 +102,16 @@ class BotRuntimeContext:
         with self.service.connect() as db:
             return direct_instruction(db, self.claim)
 
+    @cached_property
+    def watch_receipts(self):
+        if not self.conversation_input or not (instruction := self.watch_instruction):
+            return {}
+        from trade_compass_agent.bots.intraday_watch import registration_receipts
+
+        with self.service.connect() as db:
+            return {row["work_id"]: row["title"]
+                    for row in registration_receipts(db, self.claim["bot"]["id"], instruction[0])}
+
     @property
     def private_memory_root(self) -> Path:
         return self.service.memory_dir / "bots" / self.claim["bot"]["id"]
@@ -520,11 +530,21 @@ class BotRuntimeContext:
             if action.kind == "watch_intraday":
                 if not self.watch_instruction:
                     raise BotError("watch_scope", "当前执行范围无法登记盘中提醒。", 403)
-                from trade_compass_agent.bots.intraday_watch import validate_registration
+                from trade_compass_agent.bots.intraday_watch import register, validate_registration
 
-                with self.service.connect() as db:
+                # A conversation may run several independent actions before its
+                # final decision. Store the watch without consuming the turn.
+                with self.service.connect(write=self.conversation_input) as db:
+                    if not self.service._valid(db, self.claim):
+                        raise BotError("stale_run", "当前执行已失效。", 409)
                     self.service.require_internal_authority(db, self.claim)
-                    validate_registration(self.service, db, self.claim, action.intraday_watch)
+                    if self.conversation_input:
+                        work_id, receipt = register(self.service, db, self.claim, action.intraday_watch)
+                    else:
+                        validate_registration(self.service, db, self.claim, action.intraday_watch)
+                if self.conversation_input:
+                    self.watch_receipts[work_id] = receipt
+                    return encode({"state": "registered", "work_id": work_id, "message": receipt})
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)

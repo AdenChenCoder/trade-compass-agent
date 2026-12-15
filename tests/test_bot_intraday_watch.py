@@ -26,6 +26,7 @@ def scene(tmp_path, monkeypatch, client):
             return market.at.astimezone(tz)
 
     monkeypatch.setattr(store, "datetime", Clock)
+    monkeypatch.setattr("trade_compass_agent.bots.runtime.datetime", Clock)
     monkeypatch.setattr(store, "now", lambda: market.at.astimezone(timezone.utc).isoformat())
     monkeypatch.setattr(intraday_watch, "now", store.now)
     monkeypatch.setattr(bots_api, "service", lambda: service)
@@ -60,8 +61,12 @@ def _submit(service, claim, proposal):
     decision = next(tool["function"] for tool in context.schemas if tool["function"]["name"] == "bot_decide")
     assert "watch_intraday" in decision["parameters"]["properties"]["kind"]["enum"]
     result = json.loads(context.execute("bot_decide", proposal, None))
-    assert result["state"] == "proposed"
-    service.finish(claim, context.action)
+    if claim["purpose"] == "coordinate":
+        assert result["state"] == "registered" and context.action is None
+        service.finish(claim, Action(kind="reply", text=result["message"]))
+    else:
+        assert result["state"] == "proposed"
+        service.finish(claim, context.action)
 
 
 def _watch_events(service, bot):
@@ -193,3 +198,37 @@ def test_unauthorized_symbol_or_price_cannot_activate_a_watch(scene):
         assert not service.snapshot(bot)["work"]
     _submit(service, claim, _plan(text))
     assert service.snapshot(bot)["work"][0]["intraday_watch_status"] == "awaiting_data"
+
+
+def test_registration_survives_a_new_coordinator_and_delivers_remaining_reply(scene, monkeypatch):
+    from trade_compass_agent.bots.runtime import BotExecutor
+    from trade_compass_agent.llm.providers import ChatCompletion
+
+    service, bot, cfg, _, client = scene
+    text = "518880 回踩7.17-7.20或站上7.662放量时提醒我，另请核对资料。"
+    _send(client, bot, text)
+    claim = service.claim("coordinate")
+    receipt = json.loads(BotRuntimeContext(service, claim).execute("bot_decide", _plan(text), None))
+    assert receipt["state"] == "registered"
+    service.interrupt_for_shutdown(claim)
+    reopened = BotService(cfg.data_dir, cfg.memory_dir)
+    resumed = reopened.claim("coordinate", config=cfg)
+    assert resumed["event"]["id"] == claim["event"]["id"]
+
+    assert json.loads(BotRuntimeContext(reopened, resumed).execute("bot_decide", _plan(text), None)) == receipt
+
+    def complete(messages, **_):
+        assert any(receipt["work_id"] in (m.content or "") for m in messages if m.role == "user")
+        return ChatCompletion(content="提醒已登记，另一项核对标记 Z17。", tool_calls=[])
+
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client",
+                        lambda _: SimpleNamespace(stream_complete=complete))
+    monkeypatch.setattr(BotExecutor, "_review_coordination_reply",
+                        lambda *_args, **_kwargs: pytest.fail("已有登记回执，不能重新分类请求"))
+    BotExecutor(cfg, reopened).execute(resumed)
+    view = client.get(f"/api/bots/{bot}").json()
+    assert [work["id"] for work in view["work"]] == [receipt["work_id"]]
+    assert "Z17" in view["messages"][-1]["content"]
+    with reopened.connect() as db:
+        spec, = db.execute("SELECT spec FROM bot_intraday_watches").fetchone()
+    assert json.loads(spec)["user_quote"] == text
