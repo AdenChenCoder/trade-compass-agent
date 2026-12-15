@@ -14,7 +14,7 @@ from datetime import datetime
 
 import requests
 
-from trade_compass_agent.data.metadata import bars_metadata
+from trade_compass_agent.data.metadata import bar_identity, bars_metadata
 from trade_compass_agent.data.fundamentals import FundamentalsSnapshot
 from trade_compass_agent.data.network import (
     extend_no_proxy_for_eastmoney,
@@ -87,6 +87,11 @@ def tool_batch_get_bars(
             if err or not bars:
                 errors[sym] = err or "no data"
                 continue
+            try:
+                identity = bar_identity(sym, bars)
+            except ValueError as exc:
+                errors[sym] = str(exc)
+                continue
             if summary_only:
                 latest = bars[-1]
                 provider_name = getattr(stack.provider, "name", "unknown")
@@ -98,6 +103,7 @@ def tool_batch_get_bars(
                 prev_close = bars[-2].close if len(bars) >= 2 else latest.open
                 change_pct = ((latest.close - prev_close) / prev_close * 100) if prev_close else 0
                 results[sym] = {
+                    **identity,
                     "close": latest.close,
                     "change_pct": round(change_pct, 2),
                     "high": max(b.high for b in bars[-5:]),
@@ -117,6 +123,7 @@ def tool_batch_get_bars(
             else:
                 tail = bars[-min(limit, 30):]
                 results[sym] = {
+                    **identity,
                     "bars_count": len(bars),
                     "returned_count": len(tail),
                     "bars_truncated": len(tail) < len(bars),

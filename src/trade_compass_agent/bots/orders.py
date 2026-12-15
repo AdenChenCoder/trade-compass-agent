@@ -217,6 +217,27 @@ def _reference_quote(stack: MarketStack, symbol: str) -> tuple[float, str, str, 
     raise ValueError(f"无法获取 {symbol} 的有效非样例参考行情")
 
 
+def validate_order_quantity(stack, proposal, matched_account=None):
+    acct = AccountKind(proposal.account)
+    rules = infer_market_rules(proposal.symbol)
+    unit = security_quantity_unit(proposal.symbol)
+    from trade_compass_agent.runtime.tools.portfolio import _get_portfolio
+
+    if proposal.side == "buy":
+        if proposal.quantity < rules.min_lot or (
+            rules.board not in ("科创板", "北交所") and proposal.quantity % rules.min_lot
+        ):
+            raise ValueError(f"买入数量须符合 {rules.board} 最小交易单位（{rules.min_lot} {unit}）")
+    else:
+        if matched_account is None:
+            matched_account = require_single_account(stack.config.data_dir, acct)
+        held_qty = _get_portfolio(stack)._position_qty(proposal.symbol, acct)
+        if proposal.quantity > held_qty:
+            raise ValueError(f"卖出数量超过账户 {matched_account.name} 当前持仓（{held_qty} {unit}）")
+        if rules.board not in ("科创板", "北交所") and proposal.quantity % rules.min_lot and proposal.quantity != held_qty:
+            raise ValueError("零股卖出须一次性卖出该标的剩余全部持仓")
+
+
 def build_order_card_payload(
     stack: MarketStack,
     proposal: OrderProposal,
@@ -228,21 +249,7 @@ def build_order_card_payload(
     acct = AccountKind(proposal.account)
     matched_account = require_single_account(stack.config.data_dir, acct)
     rules = infer_market_rules(proposal.symbol)
-    unit = security_quantity_unit(proposal.symbol)
-    from trade_compass_agent.runtime.tools.portfolio import _get_portfolio
-
-    portfolio = _get_portfolio(stack)
-    if proposal.side == "buy":
-        if proposal.quantity < rules.min_lot or (
-            rules.board not in ("科创板", "北交所") and proposal.quantity % rules.min_lot
-        ):
-            raise ValueError(f"买入数量须符合 {rules.board} 最小交易单位（{rules.min_lot} {unit}）")
-    else:
-        held_qty = portfolio._position_qty(proposal.symbol, acct)
-        if proposal.quantity > held_qty:
-            raise ValueError(f"卖出数量超过账户 {matched_account.name} 当前持仓（{held_qty} {unit}）")
-        if rules.board not in ("科创板", "北交所") and proposal.quantity % rules.min_lot and proposal.quantity != held_qty:
-            raise ValueError("零股卖出须一次性卖出该标的剩余全部持仓")
+    validate_order_quantity(stack, proposal, matched_account)
 
     ref_price, ref_source, ref_as_of, prev_close, bars_1d = _reference_quote(stack, proposal.symbol)
     decimals = price_decimals(proposal.symbol)

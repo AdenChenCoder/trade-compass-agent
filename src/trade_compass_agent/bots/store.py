@@ -1127,6 +1127,26 @@ class BotService:
 
         return target(self, event_id)
 
+    def validate_study_references(self, db, bot_id, study):
+        for item in study.claims:
+            source = self._owned(db, "bot_sources", bot_id, item.source_id)
+            if item.quote not in self._read_verified(source):
+                raise BotError("invalid_evidence", "观点引文无法在原始资料中找到")
+            for experiment_id in item.experiment_ids:
+                receipt = db.execute(
+                    "SELECT receipt FROM bot_operations o JOIN bot_runs r ON r.run_id=o.run_id WHERE o.id=? AND r.bot_id=? AND o.state='completed'",
+                    (experiment_id, bot_id),
+                ).fetchone()
+                if not receipt:
+                    raise BotError("invalid_evidence", "验证回执不存在或不属于这位 Bot")
+                evidence = json.loads(receipt["receipt"])
+                if evidence.get("claim_id") != item.id or evidence.get("source_id") != item.source_id:
+                    raise BotError("invalid_evidence", "验证回执与观点或原文不匹配")
+                if item.assessment in {"supported", "contradicted"} and (evidence.get("is_sample") or evidence.get("status") == "no_events"):
+                    raise BotError("invalid_evidence", "样例数据或没有事件样本不能支持投资判断")
+            if item.testability == "quantifiable" and item.assessment in {"supported", "contradicted"} and not item.experiment_ids:
+                raise BotError("missing_experiment", "量化判断需要实际验证回执")
+
     def read_source(self, bot_id, source_id):
         with self.connect() as db:
             record = self._owned(db, "bot_sources", bot_id, source_id)
@@ -2807,12 +2827,15 @@ class BotService:
                         return checkpoint
                 return {}
             rows = db.execute(
-                "SELECT r.checkpoint,v.snapshot FROM bot_runs r JOIN job_runs j ON j.id=r.run_id JOIN bot_revisions v ON v.bot_id=r.bot_id AND v.revision=r.bot_revision "
-                "WHERE r.work_id=? AND r.work_revision=? AND j.status IN ('completed','interrupted') ORDER BY j.created_at DESC,r.rowid DESC",
+                "SELECT r.checkpoint,v.snapshot,j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id JOIN bot_revisions v ON v.bot_id=r.bot_id AND v.revision=r.bot_revision "
+                "WHERE r.work_id=? AND r.work_revision=? AND j.status IN ('completed','interrupted','timed_out') ORDER BY j.created_at DESC,r.rowid DESC",
                 (claim["work"]["id"], claim["work"]["revision"]),
             ).fetchall()
             for row in rows:
                 checkpoint = json.loads(row[0])
+                # Only read-only delegated work can resume an expired lease's tool receipts.
+                if row["status"] == "timed_out" and not (claim.get("delegation") and checkpoint.get("stage") == "tools"):
+                    continue
                 raw_prev_spec = json.loads(row["snapshot"])["spec"]
                 normalized_prev = BotSpec.model_validate(raw_prev_spec).model_dump()
                 legacy_policy = digest({k: v for k, v in raw_prev_spec.items() if k != "autonomy_enabled"})
@@ -3636,24 +3659,7 @@ class BotService:
             if action.study:
                 if not work_id:
                     raise BotError("work_required", "研究成果需要关联工作")
-                for item in action.study.claims:
-                    source = self._owned(db, "bot_sources", bot["id"], item.source_id)
-                    if item.quote not in self._read_verified(source):
-                        raise BotError("invalid_evidence", "观点引文无法在原始资料中找到")
-                    for experiment_id in item.experiment_ids:
-                        receipt = db.execute(
-                            "SELECT receipt FROM bot_operations o JOIN bot_runs r ON r.run_id=o.run_id WHERE o.id=? AND r.bot_id=? AND o.state='completed'",
-                            (experiment_id, bot["id"]),
-                        ).fetchone()
-                        if not receipt:
-                            raise BotError("invalid_evidence", "验证回执不存在或不属于这位 Bot")
-                        evidence = json.loads(receipt["receipt"])
-                        if evidence.get("claim_id") != item.id or evidence.get("source_id") != item.source_id:
-                            raise BotError("invalid_evidence", "验证回执与观点或原文不匹配")
-                        if item.assessment in {"supported", "contradicted"} and (evidence.get("is_sample") or evidence.get("status") == "no_events"):
-                            raise BotError("invalid_evidence", "样例数据或没有事件样本不能支持投资判断")
-                    if item.testability == "quantifiable" and item.assessment in {"supported", "contradicted"} and not item.experiment_ids:
-                        raise BotError("missing_experiment", "量化判断需要实际验证回执")
+                self.validate_study_references(db, bot["id"], action.study)
                 artifact_id = uuid4().hex
                 revision = db.execute("SELECT COUNT(*)+1 FROM bot_artifacts WHERE work_id=?", (work_id,)).fetchone()[0]
                 relative = f"bots/{bot['id']}/artifacts/{artifact_id}.json"

@@ -64,3 +64,31 @@ def bars_metadata(bars: list[Bar], provider: str, timeframe: str) -> dict:
         "volume_unit": volume_unit,
         "freshness": "sample" if sample else "cached" if cached else "historical" if bars else "unknown",
     }
+
+
+def bar_identity(symbol: str, bars: list[Bar]) -> dict:
+    """Bind the whole series to one provider identity, preserving non-A-share adapters."""
+    from trade_compass_agent.data.providers import ProviderError, infer_instrument_kind, is_index_symbol, split_symbol
+
+    try:
+        market, code = split_symbol(symbol)
+    except ProviderError:
+        if any(bar.symbol.strip().upper() != symbol.strip().upper() for bar in bars):
+            raise ValueError("行情回执与请求标的不一致")
+        return {}
+    for bar in bars:
+        try:
+            matches = split_symbol(bar.symbol) == (market, code)
+        except ProviderError:
+            matches = False
+        if not matches:
+            raise ValueError("行情回执与请求市场或证券代码不一致")
+    kind = "index" if is_index_symbol(symbol) else infer_instrument_kind(symbol).value
+    identity = {"instrument_id": f"{market.upper()}:{code}", "asset_type": kind,
+                "market": market.upper(), "code": code, "market_inferred": symbol.strip().isdigit()}
+    result = {"instrument": identity}
+    if kind == "index":
+        result["price_unit"] = "index_points"
+    elif identity["market_inferred"] and is_index_symbol("sh" + code):
+        result["identity_warning"] = "未指定市场，按深市证券取数。若研究同码沪市指数，请显式指定交易所。"
+    return result

@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from trade_compass_agent.data.providers import ProviderError, split_symbol
 from trade_compass_agent.runtime.session import SessionStore
 
 
@@ -90,9 +91,19 @@ def _sample(value):
     return False
 
 
-def _symbol(raw, symbols):
-    text = str(raw or "").upper()
-    return next((symbol for symbol in symbols if text in {symbol, symbol[2:], symbol[2:] + "." + symbol[:2]}), None)
+def scoped_research_symbol(raw, symbols):
+    """Resolve bare codes exactly as the provider does before checking the scope."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().upper()
+    try:
+        market, code = split_symbol(text)
+    except ProviderError:
+        return None
+    canonical = market.upper() + code
+    if canonical in symbols and text in {canonical, code, code + "." + market.upper()}:
+        return canonical
+    return None
 
 
 def observations(receipts, symbols, today):
@@ -113,7 +124,14 @@ def observations(receipts, symbols, today):
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
-            symbol = _symbol(row.get("symbol", payload.get("symbol")), symbols)
+            symbol = scoped_research_symbol(row.get("symbol", payload.get("symbol")), symbols)
+            if tool == "get_bars" and symbol:
+                if symbol != scoped_research_symbol(payload.get("symbol"), symbols):
+                    continue
+                instrument = payload.get("instrument")
+                if instrument is not None and (not isinstance(instrument, dict)
+                        or instrument.get("instrument_id") != f"{symbol[:2]}:{symbol[2:]}"):
+                    continue
             observed = _day(row.get("date") or row.get("timestamp") or row.get("time") or row.get("as_of"))
             if not symbol or not observed or observed > today:
                 continue

@@ -445,6 +445,13 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
             "artifacts": [{"id": a["id"], "title": a["title"]} for a in view["artifacts"][:10]],
             "completed_tool_receipts": receipt_refs,
         }
+        feedback = context.proposal_feedback(checkpoint or {})
+        if feedback:
+            facts["proposal_feedback"] = feedback
+        if feedback.get("order"):
+            facts["correction"] = ("上次拟单未生效。仅在用户原始要求允许时修正数量，否则询问用户。"
+                                   "按 proposal_feedback.order 保留原账户、方向、证券代码及前导零。"
+                                   "用 bot_decide 提交 kind=propose_order，订单字段嵌套在 order 内。")
         if claim.get("work_plan"):
             facts["work_plan"] = claim["work_plan"]
         if claim.get("event_batch"):

@@ -62,6 +62,29 @@ class BotRuntimeContext:
     authorize_launch: Callable[[Action], Action] | None = None
     launch_feedback: str = ""
 
+    @staticmethod
+    def proposal_feedback(checkpoint):
+        # Only decisions from this work revision can carry rejection feedback.
+        for name, raw in reversed(checkpoint.get("evidence", [])):
+            if name != "bot_decide":
+                continue
+            try:
+                decision = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(decision, dict) and decision.get("execution") == "not_applied":
+                return decision
+            if isinstance(decision, dict) and not decision.get("error"):
+                break
+        return {}
+
+    @cached_property
+    def rejected_order(self):
+        feedback = self.proposal_feedback(self.service.execution_checkpoint(self.claim))
+        if feedback.get("code") in {"invalid_order_card", "order_identity_changed"}:
+            return feedback.get("order")
+        return None
+
     @property
     def conversation_input(self):
         return self.claim["purpose"] == "coordinate" and (self.claim.get("event") or {}).get("kind") == "user_message"
@@ -274,6 +297,8 @@ class BotRuntimeContext:
             description = "提交本次专员研究正文用于核验。关键资料不足时用 ask_user 提问，同时在 requested_data_quotes 中逐字摘录本次用户原话里的待核实数据项。"
         elif self.claim.get("close_review"):
             description = "提交获批命题的收盘判断与依据。"
+        if can_propose_order:
+            description += "拟单时用 kind=propose_order，所有订单字段放在 order 对象内。symbol 必须为保留前导零的六位字符串。"
         result = [schema("bot_decide", description, action_schema)]
         if self.approved_skills:
             result.append(schema("bot_read_skill", "读取本 Bot 已获用户同意的私有 Skill 全文。", {
@@ -409,11 +434,13 @@ class BotRuntimeContext:
         # Never expose nested execution, session_search, global memory, arbitrary
         # filesystem, direct main-account trading or unadapted MCP tools.
 
-    def save_conversation_evidence(self, receipts):
-        read_tools = MARKET_TOOLS | WEB_TOOLS | SCOPED_TEXT_TOOLS.keys() | {
-            "bot_read_source", "bot_read_artifact", "bot_inspect_pdf_source", "bot_read_portfolio_snapshot",
-            "bot_read_signal_evaluations", "bot_read_watchlists_and_catalysts", "bot_read_lab",
-        }
+    def save_read_progress(self, receipts):
+        read_tools = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source", "bot_read_artifact"}
+        if self.conversation_input:
+            read_tools |= SCOPED_TEXT_TOOLS.keys() | {
+                "bot_read_portfolio_snapshot", "bot_read_signal_evaluations",
+                "bot_read_watchlists_and_catalysts", "bot_read_lab",
+            }
         dispatched = iter(self.dispatched_use_tools)
         recent = [(next(dispatched, name) if name == "bot_use_tool" else name, raw) for name, raw in receipts]
         evidence = [(name, raw) for name, raw in recent if name in read_tools and name in self.allowed_tools]
@@ -492,6 +519,29 @@ class BotRuntimeContext:
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)
+                from trade_compass_agent.bots.orders import validate_order_quantity
+
+                # Revisions may fix quantity, never silently switch accounts, sides or instruments.
+                identity = action.order.model_dump(include={"symbol", "side", "account"})
+                if self.rejected_order and identity != self.rejected_order:
+                    return encode({"code": "order_identity_changed", "order": self.rejected_order,
+                                   "error": "数量修正不能改变原证券、账户或方向。", "execution": "not_applied", "tool": name})
+                try:
+                    validate_order_quantity(stack, action.order)
+                except BotError:
+                    raise
+                except ValueError as exc:
+                    self.rejected_order = identity
+                    return encode({"code": "invalid_order_card", "error": str(exc), "quantity": action.order.quantity,
+                                   "order": identity, "execution": "not_applied", "tool": name})
+            if action.study and self.claim["purpose"] == "work" and not self.claim.get("lab_trade_review"):
+                try:
+                    with self.service.connect() as db:
+                        self.service.validate_study_references(db, self.claim["bot"]["id"], action.study)
+                except BotError as exc:
+                    if exc.code not in {"not_found", "invalid_evidence", "missing_experiment"}:
+                        raise
+                    return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if not action.text.strip():
                 action.text = {
                     "start_work": f"已接手「{action.title}」，核实后向你汇报或递交卡片。",
@@ -576,6 +626,14 @@ class BotRuntimeContext:
             # Provider errors can embed untrusted text too. Keep the original
             # in the provider boundary and expose only the absence of evidence.
             error = {"error": "本次没有取得可用的外部资料", "tool": name}
+            if name == "fetch_url":
+                error["data_status"] = "unavailable"
+                kind = payload.get("error_type")
+                if kind in ("blocked_destination", "http_error", "timeout", "empty_response", "fetch_failed"):
+                    error["error_type"] = kind
+                    status = payload.get("http_status")
+                    if kind == "http_error" and type(status) is int and 300 <= status <= 599:
+                        error["http_status"] = status
             if name == "web_search":
                 failures = []
                 allowed_sources = {"brave", "duckduckgo", "yahoo", "google", "google_news", "deepseek", "tavily"}

@@ -207,3 +207,41 @@ def test_market_fake_ip_resolution_still_rejects_private_addresses(hostname, add
             with pytest.raises(_BlockedURL):
                 _resolve_public_ips(hostname, 443)
         assert resolve.call_count == n_calls
+
+
+@pytest.mark.parametrize("outcome,kind", [
+    (TimeoutError("private detail"), "timeout"),
+    (_HTTPResult(403, "private detail", {}, b"private detail"), "http_error"),
+    (_HTTPResult(200, "OK", {}, b"  "), "empty_response"),
+    (_HTTPResult(200, "OK", {}, b"public document"), None),
+])
+def test_bot_fetch_persists_only_documents(tmp_path, outcome, kind):
+    from uuid import uuid4
+    from trade_compass_agent.bots.context import BotRuntimeContext
+    from trade_compass_agent.bots.models import Action, MessageInput
+    from trade_compass_agent.bots.store import BotService
+    from trade_compass_agent.runtime.activity_events import build_tool_end_payload
+    from trade_compass_agent.runtime.tools import fetch_url
+
+    service = BotService(tmp_path / "data", tmp_path / "memory")
+    bot = service.ensure_primary_bot()
+    service.send(bot, MessageInput(request_id=uuid4().hex, content="查阅资料"))
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="资料", objective="查阅资料"))
+    context = BotRuntimeContext(service, service.claim("work"))
+    with patch.object(fetch_url, "_fetch_with_redirects", side_effect=[outcome]), patch.object(
+        fetch_url, "_safe_reader_extract", wraps=fetch_url._safe_reader_extract
+    ) as reader:
+        raw = tool_fetch_url("https://example.org/research")
+    assert "private detail" not in raw
+    result = json.loads(context.capture_external_result("fetch_url", raw))
+    assert build_tool_end_payload("fetch_url", 0, raw)["status"] == ("error" if kind else "ok")
+    assert reader.call_count == int(not kind)
+    if kind:
+        assert result["error_type"] == kind and result["data_status"] == "unavailable"
+        assert "evidence_source_id" not in result
+        if kind == "http_error":
+            assert result["http_status"] == 403
+    else:
+        assert result["content"] == "public document" and result["evidence_source_id"]
+    with BotService(tmp_path / "data", tmp_path / "memory").connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM bot_sources WHERE collection='external'").fetchone()[0] == int(not kind)

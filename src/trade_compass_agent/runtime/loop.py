@@ -1023,9 +1023,11 @@ class AgentLoop:
             messages.append(ChatMessage(role="tool", content=result, tool_call_id=tc.id, name=tc.name))
             self.session_store.append(session, SessionMessageRecord(
                 role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name))
+            if self.bot_context and self.bot_context.claim.get("delegation"):
+                self.bot_context.save_read_progress(tool_calls_log)
             record_tool_effects(tc.name, tc.arguments, result)
             if self.bot_context and self.bot_context.conversation_input:
-                self.bot_context.save_conversation_evidence(tool_calls_log)
+                self.bot_context.save_read_progress(tool_calls_log)
             emit_legacy_section(tc.name, result)
 
         def native_tool(tc) -> str:
@@ -1264,8 +1266,8 @@ class AgentLoop:
                         )
                         record_tool_effects(tc.name, tc.arguments, result)
                         emit_legacy_section(tc.name, result)
-                    if self.bot_context and self.bot_context.conversation_input:
-                        self.bot_context.save_conversation_evidence(tool_calls_log)
+                    if self.bot_context and (self.bot_context.conversation_input or self.bot_context.claim.get("delegation")):
+                        self.bot_context.save_read_progress(tool_calls_log)
                     if self.bot_context and self.bot_context.claim["purpose"] == "work":
                         from trade_compass_agent.bots.context import BotCheckpoint
                         raise BotCheckpoint(tool_calls_log, self.bot_context.action)
