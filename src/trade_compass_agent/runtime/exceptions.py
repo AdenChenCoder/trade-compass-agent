@@ -55,6 +55,10 @@ class LLMOutputLimitError(AgentTurnError):
         self.reasoning_started = reasoning_started
 
 
+class TruncatedToolCallError(LLMOutputLimitError):
+    """The provider cut off a tool batch before dispatch."""
+
+
 class AttachmentInputError(AgentTurnError):
     """An attachment cannot be supplied as actual model evidence."""
 

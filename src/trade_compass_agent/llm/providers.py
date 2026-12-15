@@ -794,6 +794,11 @@ class OpenAIChatClient:
             if limited := _http_model_limit(exc, self.name, self.model):
                 raise limited from exc
             raise AgentTurnError(f"LLM request failed: {_request_error_detail(exc)}") from exc
+        if getattr(response.choices[0], "finish_reason", None) == "length":
+            from trade_compass_agent.runtime.exceptions import LLMOutputLimitError
+            error = LLMOutputLimitError()
+            audit.finish(status="failed", usage=provider_token_usage(response), error=error)
+            raise error
         audit.finish(
             status="completed",
             usage=provider_token_usage(response),
@@ -991,7 +996,10 @@ class OpenAIChatClient:
                                 if (getattr(delta, "content", None) or getattr(delta, "reasoning_content", None)
                                         or getattr(delta, "reasoning", None) or getattr(delta, "tool_calls", None)):
                                     health.activity()
-                            if self.name.startswith("lmstudio") and chunk.choices[0].finish_reason == "length":
+                            if getattr(chunk.choices[0], "finish_reason", None) == "length":
+                                from trade_compass_agent.runtime.exceptions import TruncatedToolCallError
+                                if tool_calls_by_index or getattr(getattr(chunk.choices[0], "delta", None), "tool_calls", None):
+                                    raise TruncatedToolCallError()
                                 from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, LLMOutputLimitError
                                 final_delta = getattr(chunk.choices[0], "delta", None)
                                 private_only = reasoning_started or bool(

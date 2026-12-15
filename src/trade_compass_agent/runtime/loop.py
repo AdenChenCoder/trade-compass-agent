@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from trade_compass_agent.config import AppConfig, load_app_config
-from trade_compass_agent.runtime.exceptions import AttachmentInputError, AgentTurnError, LLMIncompleteResponseError, TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import AttachmentInputError, AgentTurnError, LLMIncompleteResponseError, TruncatedToolCallError, TurnInterruptedError
 from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
@@ -1121,6 +1121,7 @@ class AgentLoop:
                     from trade_compass_agent.bots.context import BotCheckpoint
                     raise BotCheckpoint(tool_calls_log, self.bot_context.action)
             rounds = () if native else count() if max_rounds is None else range(max_rounds)
+            retried_truncated_batch = False
             for _round in rounds:
                 _check_cancelled()
                 api_rounds_used += 1
@@ -1162,6 +1163,12 @@ class AgentLoop:
                             on_delta=_on_delta,
                             is_cancelled=is_cancelled,
                         )
+                except TruncatedToolCallError:
+                    # No call from this batch reached dispatch. Keep previous receipts and the parent budget.
+                    if retried_truncated_batch or is_last_round or not request_tools or final_text:
+                        raise
+                    retried_truncated_batch = True
+                    continue
                 except LLMIncompleteResponseError:
                     final_text = ""
                     break
