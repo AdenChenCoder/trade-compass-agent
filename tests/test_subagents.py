@@ -175,7 +175,8 @@ def test_child_cannot_escape_permission_or_claim_incomplete_is_finished(tmp_path
     assert not reads
 
 
-def test_child_can_submit_its_existing_draft_after_a_plain_response(tmp_path, monkeypatch):
+@pytest.mark.parametrize("gap", [None, "null", "缺少第二条原始记录"])
+def test_child_can_submit_its_existing_draft_after_a_plain_response(tmp_path, monkeypatch, gap):
     cfg = config(tmp_path)
     draft = "两条已有收盘记录足以完成比较。"
     queries = []
@@ -190,7 +191,7 @@ def test_child_can_submit_its_existing_draft_after_a_plain_response(tmp_path, mo
             assert tools[0]["function"]["name"] == "submit_subagent_result" and len(tools) == 1
             assert [m.content for m in messages if m.role == "tool"] == [receipt]
             assert messages[-2].content == draft
-            return call("submit_subagent_result", {"report_markdown": draft, "incomplete_reason": None})
+            return call("submit_subagent_result", {"report_markdown": draft, "incomplete_reason": gap})
 
     def query(name, args):
         queries.append((name, args))
@@ -201,7 +202,8 @@ def test_child_can_submit_its_existing_draft_after_a_plain_response(tmp_path, mo
         subagents._profiles()["risk_advisor"], "核对两条日线", config=cfg,
         schemas=[{"function": {"name": "get_bars"}}], execute_tool=query, max_rounds=3,
     )
-    assert output["report_markdown"] == draft and not output["incomplete_reason"]
+    assert output["report_markdown"] == draft
+    assert output["incomplete_reason"] == (None if gap == "null" else gap)
     assert queries == [("get_bars", {"symbol": "600000"})]
 
 

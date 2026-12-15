@@ -113,6 +113,10 @@ def run_scoped_specialist(
         delivery_schema=_SUBAGENT_DELIVERY,
     )
     parsed = _parse_json_object(output)
+    if parsed and parsed.get("incomplete_reason") == "null":
+        # Some providers encode the JSON null sentinel as a string in tool arguments.
+        parsed["incomplete_reason"] = None
+        output = json.dumps(parsed, ensure_ascii=False)
     payload = structure_specialist_output(profile, output)
     if not payload.get("error") and not payload.get("incomplete_reason"):
         report = parsed and parsed.get("report_markdown")
