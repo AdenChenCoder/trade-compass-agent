@@ -451,6 +451,7 @@ def _check_specialist_runtime_modules(*, asset_ids: set[str]) -> None:
         "run.py",
         "signal_parsing.py",
         "situation.py",
+        "subagents.py",
     }
     names: set[str] = set()
     for path in sorted(root.glob("*.py")):
