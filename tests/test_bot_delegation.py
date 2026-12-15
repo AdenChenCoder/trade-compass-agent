@@ -768,3 +768,36 @@ def test_delegation_checks_opening_and_evidence_strength_with_original_author(sc
     if defect == "scope_lede_missing":
         assert report.index(opening) < report.index(limitations)
         assert audit_ids.count("opening") == 1
+
+
+@pytest.mark.parametrize("shutdown", [True, False])
+def test_delegated_reads_survive_interrupt_without_replaying_decisions(scene, shutdown):
+    from trade_compass_agent.bots.runtime import _restore_evidence_reads
+
+    card, request = prepare(scene)
+    assert resolve(scene, card).is_success
+    first = scene.service.claim("work")
+    ctx = BotRuntimeContext(scene.service, first)
+    source = ctx.read_source(request["source_ids"][1])
+    ctx.save_read_progress([("bot_read_source", encode(source)), ("bot_decide", '{"state":"proposed"}'),
+                            ("bot_trade_lab", '{"state":"unknown"}')])
+    if shutdown:
+        scene.service.interrupt_for_shutdown(first)
+    else:
+        with scene.service.connect(write=True) as db:
+            db.execute("UPDATE bot_runs SET lease_until='2000-01-01' WHERE run_id=?", (first["run_id"],))
+        scene.service.maintain(automatic=False, config=scene.config)
+    resumed = BotService(scene.config.data_dir, scene.config.memory_dir)
+    with resumed.connect(write=True) as db:
+        db.execute("UPDATE bot_runs SET retry_after=NULL WHERE run_id=?", (first["run_id"],))
+    claim = resumed.claim("work")
+    assert claim["work"]["id"] == first["work"]["id"] and claim["run_id"] != first["run_id"]
+    restored = BotRuntimeContext(resumed, claim)
+    name, raw = _restore_evidence_reads(restored, resumed.execution_checkpoint(claim)["evidence"])[0]
+    assert name == "bot_read_source" and json.loads(raw)["content"] == EXCERPT
+    assert len(resumed.execution_checkpoint(claim)["evidence"]) == 1
+    assert not receipts(scene)
+    with pytest.raises(BotError):
+        ctx.save_read_progress([("bot_read_source", encode(source))])
+    with pytest.raises(BotError):
+        restored.guard("bot_trade_lab", {})

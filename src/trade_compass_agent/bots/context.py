@@ -403,8 +403,10 @@ class BotRuntimeContext:
         # Never expose nested execution, session_search, global memory, arbitrary
         # filesystem, direct main-account trading or unadapted MCP tools.
 
-    def save_conversation_evidence(self, receipts):
+    def save_read_progress(self, receipts):
         read_tools = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source"}
+        if self.claim.get("delegation"):
+            read_tools = read_tools | {"bot_read_artifact"}
         dispatched = iter(self.dispatched_use_tools)
         recent = [(next(dispatched, name) if name == "bot_use_tool" else name, raw) for name, raw in receipts]
         evidence = [(name, raw) for name, raw in recent if name in read_tools and name in self.allowed_tools]

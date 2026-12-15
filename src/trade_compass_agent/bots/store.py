@@ -2827,12 +2827,15 @@ class BotService:
                         return checkpoint
                 return {}
             rows = db.execute(
-                "SELECT r.checkpoint,v.snapshot FROM bot_runs r JOIN job_runs j ON j.id=r.run_id JOIN bot_revisions v ON v.bot_id=r.bot_id AND v.revision=r.bot_revision "
-                "WHERE r.work_id=? AND r.work_revision=? AND j.status IN ('completed','interrupted') ORDER BY j.created_at DESC,r.rowid DESC",
+                "SELECT r.checkpoint,v.snapshot,j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id JOIN bot_revisions v ON v.bot_id=r.bot_id AND v.revision=r.bot_revision "
+                "WHERE r.work_id=? AND r.work_revision=? AND j.status IN ('completed','interrupted','timed_out') ORDER BY j.created_at DESC,r.rowid DESC",
                 (claim["work"]["id"], claim["work"]["revision"]),
             ).fetchall()
             for row in rows:
                 checkpoint = json.loads(row[0])
+                # Only read-only delegated work can resume an expired lease's tool receipts.
+                if row["status"] == "timed_out" and not (claim.get("delegation") and checkpoint.get("stage") == "tools"):
+                    continue
                 raw_prev_spec = json.loads(row["snapshot"])["spec"]
                 normalized_prev = BotSpec.model_validate(raw_prev_spec).model_dump()
                 legacy_policy = digest({k: v for k, v in raw_prev_spec.items() if k != "autonomy_enabled"})
