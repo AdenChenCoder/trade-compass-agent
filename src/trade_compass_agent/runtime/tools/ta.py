@@ -19,7 +19,7 @@ def _bars_to_df(stack: MarketStack, symbol: str, timeframe: str, limit: int) -> 
          "close": b.close, "volume": b.volume}
         for b in bars
     ])
-    df.set_index("ts", inplace=True)
+    df = df.set_index("ts")
     df.attrs = {"identity": bar_identity(symbol, bars), "as_of": bars[-1].timestamp.isoformat(), "adjusted": bars[-1].adjusted,
                 "source": bars[-1].source}
     return df
@@ -27,7 +27,7 @@ def _bars_to_df(stack: MarketStack, symbol: str, timeframe: str, limit: int) -> 
 
 def _series_metadata(df):
     meta = dict(df.attrs)
-    identity = meta.pop("identity")
+    identity = meta.pop("identity", {})
     return {"_meta": meta, **identity}
 
 

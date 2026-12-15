@@ -666,6 +666,10 @@ def test_lot_feedback_survives_restart_and_never_authorizes_an_order(scene):
     resumed = reopened.claim("work")
     context = BotRuntimeContext(reopened, resumed)
     assert "invalid_order_card" in build_prompt(context, reopened.execution_checkpoint(resumed))
+    for change in ({"symbol": "600519"}, {"side": "sell"}, {"account": "mid_term"}):
+        changed = {**proposal, "order": {**proposal["order"], "quantity": 100, **change}}
+        assert json.loads(context.execute("bot_decide", changed, stack))["code"] == "order_identity_changed"
+        assert context.action is None
     proposal["order"]["quantity"] = 100
     assert json.loads(context.execute("bot_decide", proposal, stack))["state"] == "proposed"
     reopened.finish(resumed, context.action, config=config)

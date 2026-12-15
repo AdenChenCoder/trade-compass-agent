@@ -59,6 +59,29 @@ class BotRuntimeContext:
     pending_experiment: ExperimentIntent | None = None
     close_receipts: list[tuple[str, str]] = field(default_factory=list)
 
+    @staticmethod
+    def proposal_feedback(checkpoint):
+        # Only decisions from this work revision can carry rejection feedback.
+        for name, raw in reversed(checkpoint.get("evidence", [])):
+            if name != "bot_decide":
+                continue
+            try:
+                decision = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(decision, dict) and decision.get("execution") == "not_applied":
+                return decision
+            if isinstance(decision, dict) and not decision.get("error"):
+                break
+        return {}
+
+    @cached_property
+    def rejected_order(self):
+        feedback = self.proposal_feedback(self.service.execution_checkpoint(self.claim))
+        if feedback.get("code") in {"invalid_order_card", "order_identity_changed"}:
+            return feedback.get("order")
+        return None
+
     @property
     def conversation_input(self):
         return self.claim["purpose"] == "coordinate" and (self.claim.get("event") or {}).get("kind") == "user_message"
@@ -271,6 +294,8 @@ class BotRuntimeContext:
             description = "提交本次专员研究正文用于核验。关键资料不足时用 ask_user 提问，同时在 requested_data_quotes 中逐字摘录本次用户原话里的待核实数据项。"
         elif self.claim.get("close_review"):
             description = "提交获批命题的收盘判断与依据。"
+        if can_propose_order:
+            description += "拟单时用 kind=propose_order，所有订单字段放在 order 对象内。symbol 必须为保留前导零的六位字符串。"
         result = [schema("bot_decide", description, action_schema)]
         if self.approved_skills:
             result.append(schema("bot_read_skill", "读取本 Bot 已获用户同意的私有 Skill 全文。", {
@@ -481,13 +506,19 @@ class BotRuntimeContext:
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)
                 from trade_compass_agent.bots.orders import validate_order_quantity
 
+                # Revisions may fix quantity, never silently switch accounts, sides or instruments.
+                identity = action.order.model_dump(include={"symbol", "side", "account"})
+                if self.rejected_order and identity != self.rejected_order:
+                    return encode({"code": "order_identity_changed", "order": self.rejected_order,
+                                   "error": "数量修正不能改变原证券、账户或方向。", "execution": "not_applied", "tool": name})
                 try:
                     validate_order_quantity(stack, action.order)
                 except BotError:
                     raise
                 except ValueError as exc:
+                    self.rejected_order = identity
                     return encode({"code": "invalid_order_card", "error": str(exc), "quantity": action.order.quantity,
-                                   "execution": "not_applied", "tool": name})
+                                   "order": identity, "execution": "not_applied", "tool": name})
             if action.study and self.claim["purpose"] == "work" and not self.claim.get("lab_trade_review"):
                 try:
                     with self.service.connect() as db:
