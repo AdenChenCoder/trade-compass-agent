@@ -1206,9 +1206,10 @@ class ToolRegistry:
             try:
                 args = json.loads(arguments) if isinstance(arguments, str) else arguments or {}
                 value = args.get("symbols" if name == "sina_realtime_quote" else "symbol", "")
-                requested = {s.strip().upper() for s in value.split(",")}
-                allowed = {alias for symbol in self.allowed_symbols for alias in (symbol, symbol[2:], symbol[2:] + "." + symbol[:2])}
-                if not requested or not requested <= allowed:
+                from trade_compass_agent.ops.research_evidence import scoped_research_symbol
+
+                requested = value.split(",") if name == "sina_realtime_quote" else [value]
+                if not all(scoped_research_symbol(item, self.allowed_symbols) for item in requested):
                     return json.dumps({"error": "Instrument is outside this research task's scope"})
             except (ValueError, AttributeError, TypeError):
                 return json.dumps({"error": "Invalid research instrument arguments"})
