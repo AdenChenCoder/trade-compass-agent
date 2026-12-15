@@ -8,13 +8,15 @@ from functools import cached_property
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from trade_compass_agent.bots.evidence_boundary import AUTHORITY_ACTIONS, PUBLIC_TEXT_TOOLS, SCOPED_TEXT_TOOLS
 from trade_compass_agent.bots.tracking import WORK_ACTIONS as TRACKING_WORK_ACTIONS
 from trade_compass_agent.bots.experiments import ExperimentIntent, ExperimentRequest, run_experiment
 from trade_compass_agent.bots.labs import (
     CreateLabInput, ReadLabInput, TradeLabInput, create_lab, read_lab_trade_records, read_labs, trade_lab,
 )
-from trade_compass_agent.bots.models import Action, DelegationResearchAction, WorkflowResearchAction
+from trade_compass_agent.bots.models import Action, DelegationResearchAction, IntradayWatch, WorkflowResearchAction
 from trade_compass_agent.bots.orders import order_card_block_reason
 from trade_compass_agent.bots.scoped_tools import (
     inspect_pdf_source,
@@ -26,6 +28,10 @@ from trade_compass_agent.bots.store import BotError, BotService, digest, encode,
 
 MARKET_TOOLS = frozenset({"get_bars", "get_fundamentals", "get_events", "compute_ma", "compute_rsi", "compute_macd", "compute_bollinger", "compute_volume_ratio", "sina_realtime_quote"})
 WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_announcements", "search_research_reports"})
+
+
+def _watch_identity(plan: IntradayWatch):
+    return {"symbol": plan.symbol, "watch_key": digest(plan.model_dump(mode="json", exclude={"user_quote"}))}
 
 
 def schema(name, description, parameters):
@@ -472,7 +478,19 @@ class BotRuntimeContext:
                 args = DelegationResearchAction.model_validate(args).model_dump()
             elif self.is_task_research:
                 args = WorkflowResearchAction.model_validate(args).model_dump()
-            action = Action.model_validate(args)
+            try:
+                action = Action.model_validate(args)
+            except ValidationError:
+                if not isinstance(args, dict) or args.get("kind") != "watch_intraday" or "intraday_watch" in args:
+                    raise
+                # Correlate a misplaced plan with a later receipt. Never execute a repaired input.
+                fields = {key: args[key] for key in IntradayWatch.model_fields if key in args}
+                if isinstance(fields.get("symbol"), int):
+                    fields["symbol"] = str(fields["symbol"])
+                plan = IntradayWatch.model_validate(fields)
+                return encode({"error": "请将观察条件放入 intraday_watch，证券代码使用六位字符串。",
+                               "code": "invalid_watch_shape", "execution": "not_applied", "tool": name,
+                               **_watch_identity(plan)})
             if action.requested_data_quotes and not self.claim.get("delegation"):
                 raise BotError("delegation_scope", "当前并非专员委派。", 403)
             if self.claim.get("close_review"):
@@ -544,7 +562,8 @@ class BotRuntimeContext:
                         validate_registration(self.service, db, self.claim, action.intraday_watch)
                 if self.conversation_input:
                     self.watch_receipts[work_id] = receipt
-                    return encode({"state": "registered", "work_id": work_id, "message": receipt})
+                    return encode({"state": "registered", "work_id": work_id, "message": receipt,
+                                   **_watch_identity(action.intraday_watch)})
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)

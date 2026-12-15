@@ -232,3 +232,22 @@ def test_registration_survives_a_new_coordinator_and_delivers_remaining_reply(sc
     with reopened.connect() as db:
         spec, = db.execute("SELECT spec FROM bot_intraday_watches").fetchone()
     assert json.loads(spec)["user_quote"] == text
+
+
+def test_only_matching_watch_receipt_resolves_rejected_plan(scene):
+    from trade_compass_agent.runtime.report_quality import assess_data_quality
+
+    service, bot, _, _, client = scene
+    text = "请为 510300 登记回踩 7.17-7.20 或站上 7.662 放量的提醒。"
+    _send(client, bot, text)
+    context = BotRuntimeContext(service, service.claim("coordinate"))
+    plan = _plan(text, symbol="510300")
+    flat = {"kind": "watch_intraday", **plan["intraday_watch"], "symbol": 510300}
+    rejected = context.execute("bot_decide", flat, None)
+    assert json.loads(rejected)["execution"] == "not_applied"
+    assert not service.snapshot(bot)["work"]
+    other = context.execute("bot_decide", {**flat, "rules": flat["rules"][:1]}, None)
+    registered = context.execute("bot_decide", plan, None)
+    assert json.loads(registered)["state"] == "registered"
+    assert not assess_data_quality([("bot_decide", raw) for raw in (rejected, registered)]).warnings
+    assert assess_data_quality([("bot_decide", raw) for raw in (other, registered)]).warnings
