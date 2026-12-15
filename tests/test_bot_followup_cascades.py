@@ -412,3 +412,20 @@ def test_old_timers_count_towards_limit_without_inventing_release_history(scene)
     root, plan, stopped = service.why(bot, work_id=work)["causal_chain"]
     assert (stopped["kind"], stopped["hop_count"]) == ("cascade_stopped", 7)
     assert stopped["root_event_id"] == root["id"] and stopped["parent_event_id"] == plan["id"]
+
+
+def test_wakeup_rejection_leaves_worker_available_for_correction(scene):
+    service, clock = scene
+    bot = service.ensure_primary_bot()
+    work = start(service, bot, "复查原报告")
+    claim = service.claim("work", work_id=work)
+    context = BotRuntimeContext(service, claim)
+    proposal = {"kind": "schedule_wakeup", "wake_at": clock.at.isoformat()}
+    rejected = json.loads(context.execute("bot_decide", proposal, None))
+    assert rejected["code"] == "invalid_wakeup" and rejected["execution"] == "not_applied"
+    assert context.action is None
+    proposal["wake_at"] = (clock.at + timedelta(minutes=20)).isoformat()
+    assert json.loads(context.execute("bot_decide", proposal, None))["state"] == "proposed"
+    service.finish(claim, context.action)
+    persisted, = BotService(service.data_dir, service.memory_dir).snapshot(bot)["work"]
+    assert persisted["state"] == "waiting_source"

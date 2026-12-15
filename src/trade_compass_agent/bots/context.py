@@ -504,6 +504,19 @@ class BotRuntimeContext:
                     action = action.model_copy(update={"kind": "finish_work"})
                 elif action.kind in {"start_work", "create_responsibility", "propose_rules", "propose_skill", "revise_work", "remember"}:
                     raise BotError("invalid_action", "后台工作需要明确完成、出卡、等待或下一步")
+            if action.kind in {"remember", "schedule_wakeup"}:
+                from trade_compass_agent.bots import store
+
+                try:
+                    if action.kind == "remember":
+                        with self.service.connect() as db:
+                            self.service.validate_memory_source(db, self.claim, action)
+                    else:
+                        self.service.validate_wakeup(self.claim, action, store.now())
+                except BotError as exc:
+                    if exc.code not in {"invalid_evidence", "invalid_wakeup"}:
+                        raise
+                    return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if action.kind == "watch_intraday":
                 if not self.watch_instruction:
                     raise BotError("watch_scope", "当前执行范围无法登记盘中提醒。", 403)

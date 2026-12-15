@@ -2707,6 +2707,20 @@ class BotService:
             (run_id, run_id),
         ).fetchone() is not None
 
+    def validate_memory_source(self, db, claim, action):
+        bot, event = claim["bot"], claim["event"]
+        if not bot["spec"]["capabilities"]["private_memory"] or not event or event["kind"] != "user_message" or action.memory_source_id not in event["payload"].get("source_ids", []):
+            raise BotError("scope_violation", "记忆需要当前用户输入，且已开启私有记忆")
+        source = self._owned(db, "bot_sources", bot["id"], action.memory_source_id)
+        if source["id"] != event["payload"]["source_ids"][0] or action.memory_quote not in self._read_verified(source):
+            raise BotError("invalid_evidence", "记忆原文不属于当前用户消息")
+        return source
+
+    @staticmethod
+    def validate_wakeup(claim, action, stamp):
+        if claim["purpose"] != "work" or not claim["work"] or action.wake_at <= datetime.fromisoformat(stamp):
+            raise BotError("invalid_wakeup", "跟进需要有效工作和未来时间")
+
     def require_internal_authority(self, db, claim):
         if claim.get("taint") == "external" or self._evidence_tainted(db, claim["run_id"]):
             raise BotError("external_taint", "当前工作包含外部资料，这项操作需要在对话中另行交办。", 403)
@@ -3296,6 +3310,11 @@ class BotService:
                 if order_block is None and built_order_card is None:
                     order_block = "拟单期间自主交易设置发生变化。可以继续这项工作重新拟单。"
             bot, event, work = claim["bot"], claim["event"], claim["work"]
+            # An external source may inform a reply, but cannot grant a new follow-up.
+            if (action.kind == "offer_follow_up" and action.text.strip() and claim["purpose"] == "coordinate"
+                    and event and event["kind"] == "user_message"
+                    and (claim.get("taint") == "external" or self._evidence_tainted(db, claim["run_id"]))):
+                action = Action(kind="reply", text=action.text)
             offer = handoff.offered_research(db, event)
             accepted_offer = None
             if action.kind == "accept_follow_up":
@@ -3502,11 +3521,7 @@ class BotService:
                     payload_dict=proposal,
                 )
             elif action.kind == "remember":
-                if not bot["spec"]["capabilities"]["private_memory"] or not event or event["kind"] != "user_message" or action.memory_source_id not in event["payload"].get("source_ids", []):
-                    raise BotError("scope_violation", "记忆需要当前用户输入，且已开启私有记忆")
-                source = self._owned(db, "bot_sources", bot["id"], action.memory_source_id)
-                if source["id"] != event["payload"]["source_ids"][0] or action.memory_quote not in self._read_verified(source):
-                    raise BotError("invalid_evidence", "记忆原文不属于当前用户消息")
+                source = self.validate_memory_source(db, claim, action)
                 db.execute("INSERT INTO bot_memories VALUES(?,?,?,?,?,?,?,?,?)", (uuid4().hex, bot["id"], 1, action.memory_quote, 0, "active", action.memory_source_id, now(), now()))
             elif action.kind == "stop_work":
                 linked_work = event["payload"].get("work_id")
@@ -3586,8 +3601,7 @@ class BotService:
                     end_work_subscriptions(db, work_id)
             elif action.kind == "schedule_wakeup":
                 stamp = now()
-                if claim["purpose"] != "work" or not claim["work"] or action.wake_at <= datetime.fromisoformat(stamp):
-                    raise BotError("invalid_wakeup", "跟进需要有效工作和未来时间")
+                self.validate_wakeup(claim, action, stamp)
                 scheduled = cascades.schedule(self, db, work, claim["run_id"], action.wake_at, stamp)
                 if scheduled:
                     local_time = action.wake_at.astimezone(cascades.SHANGHAI).strftime("%Y-%m-%d %H:%M")
