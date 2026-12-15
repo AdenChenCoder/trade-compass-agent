@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 
 from trade_compass_agent.data.quality import DataQualityLayer
-from trade_compass_agent.data.metadata import bars_metadata
+from trade_compass_agent.data.metadata import bar_identity, bars_metadata
 from trade_compass_agent.runtime.market_stack import MarketStack
 
 
@@ -18,18 +18,26 @@ def _meta_tag(source: str, freshness: str = "realtime") -> dict:
     }
 
 
-def tool_get_bars(stack: MarketStack, *, symbol: str, timeframe: str = "1d", limit: int = 60) -> str:
+def tool_get_bars(stack: MarketStack, *, symbol: str, timeframe: str = "1d", limit: int = 60, asset_type: str | None = None) -> str:
     symbols = [value for value in re.split(r"[,，;；\s]+", symbol.strip()) if value]
     if len(symbols) != 1:
         return json.dumps({"error": "get_bars 只接受一个标的；多个标的请调用 batch_get_bars。",
             "error_type": "invalid_arguments", "symbol": symbol, "symbols": symbols, "timeframe": timeframe,
             "suggested_tool": "batch_get_bars", "suggested_arguments": {
                 "symbols": ",".join(symbols), "timeframe": timeframe, "limit": limit}}, ensure_ascii=False)
+    if asset_type and bar_identity(symbol, []).get("instrument", {}).get("asset_type") != asset_type:
+        return json.dumps({"error": "标的类型与代码不符，请明确交易所及代码。", "error_type": "ambiguous_symbol",
+                           "symbol": symbol}, ensure_ascii=False)
     bars = stack.provider.get_bars(symbol.strip(), timeframe=timeframe, limit=limit)
+    try:
+        identity = bar_identity(symbol, bars)
+    except ValueError as exc:
+        return json.dumps({"error": str(exc), "error_type": "instrument_mismatch", "symbol": symbol}, ensure_ascii=False)
     returned = bars[-min(limit, 30):]
     quality = DataQualityLayer().check_bars(bars)
     provider_name = getattr(stack.provider, "last_resolved_provider", None) or getattr(stack.provider, "name", "unknown")
     payload = {
+        **identity,
         "_meta": bars_metadata(bars, provider_name, timeframe),
         "as_of": bars[-1].timestamp.isoformat() if bars else None,
         "adjusted": bars[-1].adjusted if bars else None,

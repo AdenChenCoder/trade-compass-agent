@@ -91,18 +91,24 @@ def fetch_url_text(
     max_bytes: int = _DEFAULT_MAX_BYTES,
 ) -> str:
     """Fetch a public URL and return extracted text content."""
-    return fetch_url_content(url, max_chars=max_chars, max_bytes=max_bytes)["content"]
+    result = fetch_url_content(url, max_chars=max_chars, max_bytes=max_bytes)
+    return result.get("diagnostic", result["content"])
+
+
+def _failure(kind, diagnostic, **fields):
+    # Only the legacy text API consumes the diagnostic. It is never source text.
+    return {"content": "", "diagnostic": diagnostic, "error_type": kind, **fields}
 
 
 def fetch_url_content(url: str, *, max_chars: int = _DEFAULT_MAX_CHARS,
                       max_bytes: int = _DEFAULT_MAX_BYTES) -> dict:
     """Preserve structured PDF evidence alongside the compatible text field."""
     if max_chars <= 0 or max_bytes <= 0:
-        return {"content": "(failed to fetch URL: response limits must be positive)"}
+        return _failure("invalid_arguments", "(failed to fetch URL: response limits must be positive)")
     try:
         result = _fetch_with_redirects(url, max_bytes=max_bytes)
-        if result.status >= 400:
-            return {"content": f"(failed to fetch URL: HTTP {result.status} {result.reason})"}
+        if not 200 <= result.status < 300:
+            return _failure("http_error", f"(failed to fetch URL: HTTP {result.status} {result.reason})", http_status=result.status)
 
         content_type = result.headers.get("content-type", "")
         if "application/pdf" in content_type.lower() or result.body.startswith(b"%PDF-"):
@@ -128,19 +134,22 @@ def fetch_url_content(url: str, *, max_chars: int = _DEFAULT_MAX_CHARS,
         else:
             text = raw
 
+        if not text.strip():
+            return _failure("empty_response", "(empty response)")
         was_truncated = result.truncated or len(text) > max_chars
         if len(text) > max_chars:
             text = text[:max_chars]
         if was_truncated:
             text += "\n... [内容已截断]"
-        return {"content": text or "(empty response)"}
+        return {"content": text}
     except _BlockedURL as exc:
-        return {"content": f"(blocked URL: {exc})"}
+        return _failure("blocked_destination", f"(blocked URL: {exc})")
     except Exception as exc:
         from trade_compass_agent.llm.providers import check_execution_active
 
         check_execution_active()
-        return {"content": f"(failed to fetch URL: {exc})"}
+        kind = "timeout" if isinstance(exc, TimeoutError) else "fetch_failed"
+        return _failure(kind, f"(failed to fetch URL: {exc})")
 
 
 def _fetch_with_redirects(url: str, *, max_bytes: int) -> _HTTPResult:
@@ -354,6 +363,12 @@ def tool_fetch_url(url: str) -> str:
     document = fetch_url_content(url)
     text = document["content"]
     display_url = redact_url_for_display(url)
+    if "error_type" in document:
+        return json.dumps({
+            "url": display_url, "error": "网页未取得可用正文", "data_status": "unavailable",
+            "error_type": document["error_type"], "content": "", "chars": 0,
+            **({"http_status": document["http_status"]} if "http_status" in document else {}),
+        }, ensure_ascii=False)
     reader_extract = _safe_reader_extract(display_url, text)
     return json.dumps(
         {
