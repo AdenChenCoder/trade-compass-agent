@@ -411,6 +411,8 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
     }
     if claim.get("research_offer"):
         facts["answered_offer"] = claim["research_offer"]
+    if claim.get("accepted_inline_offer"):
+        facts["本轮交办"] = "用户已接受上面的单次研究。用获准的只读工具完成，在当前对话提交答复。"
     if coordinator and caps.get("portfolio_readonly") and caps.get("market_data"):
         facts["risk_accounts"] = _risk_account_names(context.service.data_dir)
     source_ids = (claim["event"] or {}).get("payload", {}).get("source_ids", [])
@@ -498,7 +500,8 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
         facts["已同意的私有 Skill"] = context.approved_skills
     return (
         "你是用户的长期投资幕僚。遵守全局人类规则与决定记录，并按照下方 Bot 指令处理当前输入。"
-        "以用户目标决定下一步，不要求用户填工作表。一次性核查持仓、行情、公告、做实验或拟定订单卡时交办 start_work，不要在协调轮次凭空回答数据。"
+        "一次性核查持仓、行情、公告、比较或写报告时，沿用当前对话，用获准的只读工具取得证据后提交 reply。"
+        "即使用户暂时离开或要求做完告诉他，也在本轮完成。仅明确委托实验操作、拟单或持续研究时使用 start_work。"
         "后台执行在独立会话中推进具体目标。工作正在进行时用户仍可以交流。"
         "用户重问现状时须创建一次新核查，只有本轮工具回执能证实当前数据，历史成果可供定位。"
         "必须调用 bot_decide 提交明确动作，再给用户可读的简短说明；工具仅接收提议，未返回实际执行回执的动作不能称为已完成。"
@@ -512,9 +515,11 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
         "问候、概念解释和已在跟进的同一主题无需额外建议。用户没有委托或接受建议时无需启动后台工作。"
         "修改已有工作时给出 work_id 与 work_reference，引用用户本轮用来指向该工作的确切主题，并填写该工作的当前版本。"
         "用户要求停止某项工作时直接提交 stop_work，停止无需先取证，也不能用 revise_work、start_work 或口头回复代替。收到 cancelled 回执才算停止。"
-        "根据当前工作 ID 继续或修订，避免为同一工作重复建项。当前工作为空时，纯概念问答 reply，涉及数据核实或研究委托 start_work。"
+        "根据当前工作 ID 继续或修订，避免为同一工作重复建项。缺少关键资料时在原对话询问，用户的后续答复延续原委托。"
+        "若工具拒绝建立工作，按其回执继续研究、提问或提交有明确授权的计划。"
         + _TRACKING_GUIDE +
-        "用户明确指定固定触发条件、例行报告时点或主动提醒时，用 create_responsibility，把目标写入 responsibility.objective，"
+        "用户明确指定未来执行时点、固定触发条件、例行报告或主动提醒时，用 create_responsibility，把目标写入 responsibility.objective，"
+        "指定只执行一次的未来时间时用 kind=once 并填写带时区的 at。"
         "条件放进 responsibility.trigger。例："
         '{"kind":"create_responsibility","responsibility":{"objective":"持续核对当前模拟持仓的公告正文",'
         '"trigger":{"kind":"holding_announcements","review_documents":true}}}。'
@@ -609,8 +614,10 @@ class BotExecutor:
                     if offer := claim.get("research_offer"):
                         decision = self._follow_up_reply(config, event, offer, cancelled)
                         if decision == "accept":
-                            self.service.finish(claim, Action(kind="accept_follow_up"), config=config, accepted_follow_up=True)
-                            return
+                            if offer["sessions"]:
+                                self.service.finish(claim, Action(kind="accept_follow_up"), config=config, accepted_follow_up=True)
+                                return
+                            claim["accepted_inline_offer"] = True
                         if decision == "decline":
                             self.service.finish(claim, Action(kind="reply", text="好，这次先放一放。"), config=config)
                             return
@@ -665,6 +672,8 @@ class BotExecutor:
                 if checkpoint.get("stage") == "definition":
                     self._definition(config, context, checkpoint, cancelled)
                     return
+                if context.conversation_input:
+                    context.authorize_launch = lambda action: self._authorize_launch(config, event, action, cancelled)
                 loop = AgentLoop.from_config(config, memory_actor="bot", skill_actor="bot", bot_context=context)
                 loop.verify_report_grounding = claim["purpose"] == "work"
                 restored_receipts = []
@@ -740,6 +749,8 @@ class BotExecutor:
                 else:
                     self.service.checkpoint(claim, evidence, completed)
                 return
+            if action is None and context.launch_feedback:
+                raise BotError("coordination_incomplete", "本轮研究尚未完成，委托和已取得的资料已保留。")
             action = action or Action(kind="reply", text=response.summary)
             if action.kind != "offer_follow_up":
                 action.text = response.summary
@@ -801,7 +812,7 @@ class BotExecutor:
                     self.service.finish(claim, Action(kind="reply", text=reply), config=config)
                     return
             caps = claim["bot"]["spec"]["capabilities"]
-            if claim["purpose"] == "coordinate" and action.kind == "reply" and not claim.get("research_offer"):
+            if claim["purpose"] == "coordinate" and action.kind == "reply" and context.action is None and not claim.get("research_offer"):
                 event = claim["event"]
                 price_review = (
                     caps.get("market_data") and context.action is None and event and event["kind"] == "user_message"
@@ -818,7 +829,7 @@ class BotExecutor:
                         ) or action
                 if action.kind == "reply" and action.text.lstrip().startswith("<tool_call>"):
                     raise BotError("missing_coordination_action", "本轮没有收到可用的处理结果。")
-            if claim["purpose"] == "coordinate" and action.kind == "start_work" and event and event["kind"] == "user_message":
+            if claim["purpose"] == "coordinate" and action.kind == "start_work" and action is not context.action and event and event["kind"] == "user_message":
                 with llm_request_deadline(deadline, is_cancelled=cancelled), llm_usage_context(
                     job_id=f"bot:{claim['bot']['id']}", run_id=claim["run_id"], session_id=claim["session_id"],
                 ):
@@ -1071,7 +1082,9 @@ class BotExecutor:
             '判断用户本轮是否明确要求现在开始实际工作，只返回 JSON，不写研究计划。'
             '优先尊重本轮的暂停或讨论限制。「先聊」「先讨论」「今天不执行」「暂时别安排」均表示尚未交办。'
             '目标已经清楚、列出了研究口径或写了「只核对一次」也不改变尚未交办。只讨论、设想或含糊时返回 {"kind":"hold"}。'
-            '已明确要求开始一次核对时返回 {"kind":"once","quote":"本轮要求开工的原话"}。'
+            '查询、核对、比较、整理或写报告可在本轮完成时返回 {"kind":"inline"}，做完告诉我也属于此类。'
+            '明确指定一个未来时点或触发条件时返回 {"kind":"plan"}。'
+            '明确要求拟定模拟订单或操作实验仓时返回 {"kind":"operation","quote":"本轮要求操作的原话"}。'
             '只有用户明确要求跨日、定期或持续研究才返回 {"kind":"recurring","quote":"本轮同意开工的原话","sessions":null}。'
             '若用户限制后续次数，sessions 填用户允许的 1 至 20 个交易日；无明确次数则留空或 null。'
             '前文只帮助解释「刚才的计划」，不能替代本轮的开工决定。不能在用户只要求一次时推断周期。'
@@ -1088,10 +1101,14 @@ class BotExecutor:
             # and any business operations remain outside the retry.
             with llm_reasoning_mode(max_tokens=5120):
                 result = self._review_user_request(config, review_input, instructions, cancelled)
-        quote = result.get("quote") if isinstance(result, dict) else None
+        if not isinstance(result, dict) or result.get("kind") in {"inline", "once"}:
+            return Action(kind="reply", text="请在当前对话使用已授权的工具完成一次性研究，再用 reply 交付。")
+        if result.get("kind") == "plan":
+            return Action(kind="reply", text="请用 create_responsibility 提交用户指定的未来时间或触发条件。")
+        quote = result.get("quote")
         if not isinstance(quote, str) or not quote.strip() or quote not in latest:
-            return Action(kind="reply", text="这次先继续讨论。你明确说开始后，我会把工作安排到后台。")
-        if result.get("kind") == "once":
+            return Action(kind="reply", text="没有收到启动后台工作的明确委托。请回应当前问题，必要时询问。")
+        if result.get("kind") == "operation":
             return action.model_copy(update={"tracking": None})
         if result.get("kind") != "recurring":
             return Action(kind="reply", text="这次先继续讨论。")
@@ -1286,8 +1303,7 @@ class BotExecutor:
         else:
             guide = (
                 '优先区分持续委托和一次性查询。持续公告观察或主动公告提醒按后面的公告规则返回范围。'
-                '用户明确委托立即或一次性核对当前账本、持仓、自选、行情、信号或公告，'
-                '需要做研究、操作实验仓，或者需要拟定订单卡时，返回 {"kind":"start_work"}。'
+                '一次性查询、比较或撰写报告返回 {"kind":"reply"}。明确操作实验仓或拟定订单卡时才返回 {"kind":"start_work"}。'
                 '再次询问当前数值仍需要新查询。问候、概念解释、单纯确认或只要求其他长期职责时，返回 {"kind":"reply"}。'
                 + _TRACKING_GUIDE
                 + price_guide + '持续信号观察按以下规则：' + _SIGNAL_SCOPE_GUIDE

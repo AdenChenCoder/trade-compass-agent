@@ -1023,6 +1023,8 @@ class AgentLoop:
             self.session_store.append(session, SessionMessageRecord(
                 role="tool", content=result, timestamp=datetime.now(), tool_call_id=tc.id, name=tc.name))
             record_tool_effects(tc.name, tc.arguments, result)
+            if self.bot_context and self.bot_context.conversation_input:
+                self.bot_context.save_conversation_evidence(tool_calls_log)
             emit_legacy_section(tc.name, result)
 
         def native_tool(tc) -> str:
