@@ -416,7 +416,8 @@ def test_recovered_receipt_matches_the_original_order_when_a_new_turn_reuses_its
     assert messages == [original, recovery, intervening, current, report]
 
 
-def test_truncated_response_never_executes_even_parseable_tool_arguments(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cut_again", [False, True])
+def test_truncated_response_never_executes_even_parseable_tool_arguments(tmp_path, monkeypatch, cut_again):
     from report_contract_helpers import report_reply
 
     class Client:
@@ -450,7 +451,7 @@ def test_truncated_response_never_executes_even_parseable_tool_arguments(tmp_pat
                     )
 
                 client._client.chat.completions.create = lambda **kw: iter(
-                    [chunk([item], None), chunk(None, "length" if first else "tool_calls")]
+                    [chunk([item], None), chunk(None, "length" if first or cut_again else "tool_calls")]
                 )
                 return client.stream_complete(messages)
             return ChatCompletion("样例已整理。")
@@ -469,6 +470,13 @@ def test_truncated_response_never_executes_even_parseable_tool_arguments(tmp_pat
         return '{"bars": []}'
 
     monkeypatch.setattr(loop._tools, "_execute", execute)
+    if cut_again:
+        from trade_compass_agent.runtime.exceptions import TruncatedToolCallError
+
+        with pytest.raises(TruncatedToolCallError):
+            loop.run_turn("整理样例", turn_id="truncated-tool")
+        assert model.calls == 2 and not arguments
+        return
     assert "样例已整理" in loop.run_turn("整理样例", turn_id="truncated-tool").summary
     assert arguments == [{"symbol": "000002"}]
 

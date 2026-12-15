@@ -279,7 +279,7 @@ def test_daily_coverage_rejects_an_instruction_reference_it_was_not_given():
         review.bind(spans, gap)
 
 
-def test_cascade_limit_preserves_followups_before_and_after_human_reply_and_restart(scene, client, monkeypatch, capsys):
+def test_followups_continue_beyond_old_cascade_limit_after_reply_and_restart(scene, client, monkeypatch, capsys):
     service, clock = scene
     bot = client.get("/api/bots").json()["primary_bot_id"]
     route = f"/api/bots/{bot}"
@@ -287,7 +287,7 @@ def test_cascade_limit_preserves_followups_before_and_after_human_reply_and_rest
     plan = service.why(bot, work_id=work)
     root, first = plan["causal_chain"]
     assert (root["hop_count"], first["hop_count"], first["parent_event_id"]) == (0, 1, root["id"])
-    for hop in range(2, 7):
+    for hop in range(2, 9):
         due = clock.at + timedelta(minutes=10)
         claim = schedule(service, work, due)
         if hop == 3:
@@ -319,48 +319,46 @@ def test_cascade_limit_preserves_followups_before_and_after_human_reply_and_rest
             assert response.status_code == 200
             service.finish(service.claim("coordinate"), Action(kind="revise_work", work_id=work, text="收到"))
 
-    schedule(service, work, clock.at + timedelta(minutes=10))
-    service = BotService(service.data_dir, service.memory_dir)
-    view = client.get(route).json()
-    paused, = view["work"]
-    card, = [item for item in view["attentions"] if item["state"] == "open"]
-    assert paused["state"] == "paused" and paused["cascade_stopped"]
-    assert card["kind"] == "cascade_limit" and card["work_id"] == work
-    assert len([m for m in view["messages"] if m.get("metadata", {}).get("attention_id") == card["id"]]) == 1
-    assert not any("未经核实的提议正文" in m["content"] for m in view["messages"])
+    assert client.get(route).json()["attentions"][0]["state"] == "resolved"
+    assert not any(item["kind"] == "cascade_limit" for item in client.get(route).json()["attentions"])
     why = client.get(f"{route}/why?work={work}").json()
-    assert (why["hop_limit"], why["causal_chain"][-1]["kind"], why["causal_chain"][-1]["hop_count"]) == (6, "cascade_stopped", 7)
-    assert why["causal_chain"][-1]["parent_event_id"] == appointment["id"]
+    assert "hop_limit" not in why
+    assert (why["causal_chain"][-1]["kind"], why["causal_chain"][-1]["hop_count"]) == ("work_wakeup_released", 8)
     assert client.get(f"{route}/why").json()["records"] == []
     assert client.get(f"{route}/why?work={work}&before=1").status_code == 422
     monkeypatch.setattr(sys, "argv", ["trade-compass", "bot", "why", bot, "--work", work])
     cli.main()
     assert json.loads(capsys.readouterr().out) == why
 
-    approval = {"request_id": uuid4().hex, "expected_revision": card["revision"], "decision": "approve"}
-    resolve = f"{route}/attentions/{card['id']}/resolve"
-    assert client.post(resolve, json={**approval, "decision": "answer", "answer": "请继续原工作"}).status_code == 422
-    receipt = client.post(resolve, json=approval)
-    assert receipt.status_code == 200 and receipt.json()["state"] == "recorded"
-    assert client.post(resolve, json=approval).json() == receipt.json()
-    for action in ("resume_work", "pause_all", "resume_all", "archive", "restore"):
-        result = client.post(f"{route}/control", json={
-            "request_id": uuid4().hex, "expected_revision": service.snapshot(bot)["bot"]["revision"],
-            "action": action, **({"target_id": work} if action == "resume_work" else {}),
-        })
-        assert result.status_code == (409 if action == "resume_work" else 200)
-    blocked = client.post(f"{route}/messages", json={"request_id": uuid4().hex, "content": "继续原工作",
-                                                     "work_id": work, "expected_work_revision": paused["revision"]})
-    assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "cascade_stopped"
+    stopped = client.post(f"{route}/control", json={
+        "request_id": uuid4().hex, "expected_revision": service.snapshot(bot)["bot"]["revision"],
+        "action": "stop_work", "target_id": work,
+    })
+    assert stopped.status_code == 200
     clock.at += timedelta(days=1)
     service.maintain()
-    assert service.claim("work") is None and service.claim("coordinate") is None
-    reopened = service.why(bot, work_id=work)
-    assert reopened["causal_chain"] == why["causal_chain"]
-    assert reopened["trace"]["attentions"][-1]["state"] == "resolved"
-    independent = start(service, bot, "新委托")
-    schedule(service, independent, clock.at + timedelta(minutes=15))
-    assert service.why(bot, work_id=independent)["causal_chain"][-1]["hop_count"] == 2
+    assert service.claim("work") is None
+    assert client.get(route).json()["work"][0]["state"] == "cancelled"
+
+
+def test_legacy_cascade_pause_stays_in_history_and_can_be_resumed_explicitly(scene, client):
+    service, clock = scene
+    bot = client.get("/api/bots").json()["primary_bot_id"]
+    work = start(service, bot, "继续原委托")
+    with service.connect(write=True) as db:
+        db.execute("UPDATE bot_work_items SET state='paused' WHERE id=?", (work,))
+        service._event(db, bot, "cascade_stopped", f"cascade-stopped:{work}",
+                       {"work_id": work, "hop_count": 7}, state="consumed")
+    reopened = BotService(service.data_dir, service.memory_dir)
+    assert reopened.claim("work") is None
+    response = client.post(f"/api/bots/{bot}/control", json={
+        "request_id": uuid4().hex, "expected_revision": reopened.get(bot)["revision"],
+        "action": "resume_work", "target_id": work,
+    })
+    assert response.status_code == 200
+    schedule(reopened, work, clock.at + timedelta(minutes=10))
+    past, next_wake = reopened.why(bot, work_id=work)["causal_chain"][-2:]
+    assert (past["kind"], next_wake["kind"], next_wake["hop_count"]) == ("cascade_stopped", "work_wakeup", 8)
 
 
 def test_superseded_timer_and_independent_recurring_occurrences(scene):
@@ -399,7 +397,7 @@ def test_superseded_timer_and_independent_recurring_occurrences(scene):
     assert error.value.status == 404
 
 
-def test_old_timers_count_towards_limit_without_inventing_release_history(scene):
+def test_followups_keep_old_timer_lineage_without_inventing_release_history(scene):
     service, clock = scene
     bot = service.ensure_primary_bot()
     work = start(service, bot, "继续旧工作")
@@ -409,9 +407,9 @@ def test_old_timers_count_towards_limit_without_inventing_release_history(scene)
             db.execute("INSERT INTO bot_triggers VALUES(?, ?, NULL, ?, '{}', NULL, 0, NULL, ?)",
                        (uuid4().hex, bot, work, clock.at.isoformat()))
     schedule(service, work, clock.at + timedelta(minutes=10))
-    root, plan, stopped = service.why(bot, work_id=work)["causal_chain"]
-    assert (stopped["kind"], stopped["hop_count"]) == ("cascade_stopped", 7)
-    assert stopped["root_event_id"] == root["id"] and stopped["parent_event_id"] == plan["id"]
+    root, plan, scheduled = service.why(bot, work_id=work)["causal_chain"]
+    assert (scheduled["kind"], scheduled["hop_count"]) == ("work_wakeup", 7)
+    assert scheduled["root_event_id"] == root["id"] and scheduled["parent_event_id"] == plan["id"]
 
 
 def test_wakeup_rejection_leaves_worker_available_for_correction(scene):

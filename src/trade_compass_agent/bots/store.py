@@ -820,8 +820,6 @@ class BotService:
             raise BotError("delegation_scope", "如需补充专员研究，请停止原委派后重新交办。")
         if self._queue_state(db, work["id"]) == "close_queued":
             raise BotError("close_review_scope", "如需修改复查命题，请重新交办并确认。")
-        if cascades.stopped(db, work):
-            raise BotError("cascade_stopped", cascades.STOPPED_MESSAGE)
         cascades.withdraw_timers(db, work["id"], keep_recurring=True)
         db.execute("UPDATE bot_work_event_batches SET state='pending' WHERE work_id=? AND state='attached'", (work["id"],))
         work["revision"] += 1
@@ -905,7 +903,7 @@ class BotService:
                 ).fetchone()
                 if receipt:
                     receipt_message_id = receipt[0]
-            followup_states = cascades.work_states(db, bot_id)
+            followup_history = cascades.work_history(db, bot_id)
             watches = {row["work_id"]: row for row in db.execute(
                 "SELECT work_id,work_revision,status FROM bot_intraday_watches WHERE bot_id=?", (bot_id,),
             )}
@@ -953,9 +951,8 @@ class BotService:
                         record["delegation_state"] = delegation_work[record["id"]]
                     if key == "work" and record["id"] in close_states:
                         record["close_review"] = close_states[record["id"]]
-                    if key == "work" and record["id"] in followup_states:
+                    if key == "work" and record["id"] in followup_history:
                         record["has_followup_history"] = True
-                        record["cascade_stopped"] = bool(followup_states[record["id"]])
                     if key == "work" and (watch := watches.get(record["id"])) and record["revision"] == watch["work_revision"]:
                         record["intraday_watch_status"] = watch["status"]
                     if key == "work" and record["id"] in tracking_times:
@@ -1461,8 +1458,6 @@ class BotService:
                     action == "resume_work" or work["state"] in {"completed", "failed", "cancelled"}
                 ):
                     raise BotError("delegation_scope", "这次委派已结束，请重新交办。")
-                if action == "resume_work" and cascades.stopped(db, work):
-                    raise BotError("cascade_stopped", cascades.STOPPED_MESSAGE)
                 if action == "resume_work" and work["state"] not in {"failed", "paused", "waiting_source"}:
                     raise BotError("invalid_transition", "这项工作当前不能恢复")
                 if action == "resume_work":
@@ -2556,8 +2551,6 @@ class BotService:
                 close = close_context(db, work["id"]) if work else None
                 if close and not close_active(close, bot, stamp):
                     continue
-                if work and cascades.stopped(db, work):
-                    continue
                 batch_id = pending_batch(db, work, stamp) if work else None
                 if batch_id and not live_batch(db, batch_id):
                     continue
@@ -2714,7 +2707,6 @@ class BotService:
         source = self._owned(db, "bot_sources", bot["id"], action.memory_source_id)
         if source["id"] != event["payload"]["source_ids"][0] or action.memory_quote not in self._read_verified(source):
             raise BotError("invalid_evidence", "记忆原文不属于当前用户消息")
-        return source
 
     @staticmethod
     def validate_wakeup(claim, action, stamp):
@@ -3345,8 +3337,6 @@ class BotService:
                     raise BotError("delegation_scope", "这项委派只能按你同意的范围继续。", 403)
                 if work and selected["id"] != work["id"]:
                     raise BotError("scope_violation", "后台执行不能修改其他工作")
-                if action.kind != "stop_work" and cascades.stopped(db, selected):
-                    raise BotError("cascade_stopped", cascades.STOPPED_MESSAGE)
                 work = selected
             work_id = work["id"] if work else None
             responsibility_id = (work or {}).get("responsibility_id") or ((event or {}).get("payload") or {}).get("responsibility_id") or ""
@@ -3521,7 +3511,7 @@ class BotService:
                     payload_dict=proposal,
                 )
             elif action.kind == "remember":
-                source = self.validate_memory_source(db, claim, action)
+                self.validate_memory_source(db, claim, action)
                 db.execute("INSERT INTO bot_memories VALUES(?,?,?,?,?,?,?,?,?)", (uuid4().hex, bot["id"], 1, action.memory_quote, 0, "active", action.memory_source_id, now(), now()))
             elif action.kind == "stop_work":
                 linked_work = event["payload"].get("work_id")
@@ -3602,18 +3592,11 @@ class BotService:
             elif action.kind == "schedule_wakeup":
                 stamp = now()
                 self.validate_wakeup(claim, action, stamp)
-                scheduled = cascades.schedule(self, db, work, claim["run_id"], action.wake_at, stamp)
-                if scheduled:
-                    local_time = action.wake_at.astimezone(cascades.SHANGHAI).strftime("%Y-%m-%d %H:%M")
-                    action.text = f"已安排在 {local_time}（上海时间）继续跟进。"
-                else:
-                    action.text = cascades.STOPPED_MESSAGE
-                    created_attention_id, _, new_attention = self._insert_attention(
-                        db, bot, work_id=work_id, run_id=claim["run_id"], kind="cascade_limit",
-                        dedupe_key=f"cascade-limit:{work_id}", title="自动跟进已暂停", question=action.text, choices=[],
-                    )
-                db.execute("UPDATE bot_work_items SET state=?,outcome=?,updated_at=? WHERE id=?",
-                           ("waiting_source" if scheduled else "paused", action.text, stamp, work_id))
+                cascades.schedule(self, db, work, claim["run_id"], action.wake_at, stamp)
+                local_time = action.wake_at.astimezone(cascades.SHANGHAI).strftime("%Y-%m-%d %H:%M")
+                action.text = f"已安排在 {local_time}（上海时间）继续跟进。"
+                db.execute("UPDATE bot_work_items SET state='waiting_source',outcome=?,updated_at=? WHERE id=?",
+                           (action.text, stamp, work_id))
             elif action.kind in {"finish_work", "continue_work", "wait", "publish_finding"}:
                 if not work_id:
                     raise BotError("work_required", "操作需要关联工作")

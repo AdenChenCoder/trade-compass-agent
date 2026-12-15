@@ -8,25 +8,16 @@ from zoneinfo import ZoneInfo
 
 from trade_compass_agent.bots.models import Trigger
 
-MAX_HOPS = 6
-STOPPED_MESSAGE = "连续自动跟进达到上限，已保留工作记录。需要继续时，可以在对话中交办新的工作。"
 CHAIN_KINDS = "'work_plan','work_wakeup','cascade_stopped'"
 WORK_MATCH = "json_extract(payload,'$.work_id')"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 LATE_AFTER = timedelta(minutes=15)
 
 
-def stopped(db, work):
-    return db.execute(
-        "SELECT 1 FROM bot_events WHERE bot_id=? AND dedupe_key=? AND kind='cascade_stopped'",
-        (work["bot_id"], f"cascade-stopped:{work['id']}"),
-    ).fetchone() is not None
-
-
-def work_states(db, bot_id):
-    return {row["work_id"]: row["stopped"] for row in db.execute(
-        f"SELECT {WORK_MATCH} AS work_id, MAX(kind='cascade_stopped') AS stopped "
-        "FROM bot_events WHERE bot_id=? AND kind IN ('work_wakeup','cascade_stopped') GROUP BY work_id", (bot_id,),
+def work_history(db, bot_id):
+    return {row[0] for row in db.execute(
+        f"SELECT DISTINCT {WORK_MATCH} FROM bot_events "
+        "WHERE bot_id=? AND kind IN ('work_wakeup','cascade_stopped')", (bot_id,),
     )}
 
 
@@ -63,14 +54,10 @@ def schedule(service, db, work, run_id, wake_at, stamp):
         "hop_count": hops + 1, "scheduled_for": due,
     }
     withdraw_timers(db, work_id)
-    if payload["hop_count"] > MAX_HOPS:
-        service._event(db, bot_id, "cascade_stopped", f"cascade-stopped:{work_id}", payload, state="consumed", created_at=stamp)
-        return False
     event_id = service._event(db, bot_id, "work_wakeup", f"wakeup:{run_id}", payload, state="scheduled", created_at=stamp)
     trigger = Trigger(kind="once", at=wake_at)
     db.execute("INSERT INTO bot_triggers VALUES(?,?,?,?,?,?,?,?,?)",
                (event_id, bot_id, None, work_id, trigger.model_dump_json(), due, 1, None, stamp))
-    return True
 
 
 def release(service, db, trigger, stamp):
@@ -81,7 +68,7 @@ def release(service, db, trigger, stamp):
     event = db.execute("SELECT state,payload FROM bot_events WHERE id=? AND kind='work_wakeup'", (trigger["id"],)).fetchone()
     payload = json.loads(event["payload"]) if event else None
     released = (
-        work["state"] == "waiting_source" and not stopped(db, work)
+        work["state"] == "waiting_source"
         and (event is None or (event["state"] == "scheduled" and payload["work_revision"] == work["revision"]))
     )
     if event is None or event["state"] != "scheduled":
@@ -90,7 +77,7 @@ def release(service, db, trigger, stamp):
         return
     db.execute("UPDATE bot_events SET state=? WHERE id=?", ("consumed" if released else "withdrawn", trigger["id"]))
     if released:
-        # Each released follow-up needs its own evidence and checkpoint budget.
+        # Each released follow-up needs its own evidence and checkpoint.
         work.update(revision=work["revision"] + 1, continuation_count=0, state="queued", updated_at=stamp)
         db.execute("UPDATE bot_work_items SET state='queued',revision=?,continuation_count=0,updated_at=? WHERE id=?",
                    (work["revision"], stamp, work["id"]))
@@ -185,4 +172,4 @@ def replay(service, bot_id, work_id, *, db=None, runs=()):
                 "run_id": run["run_id"], "started_at": run["started_at"],
                 "market_phase": _market_phase(started.astimezone(SHANGHAI)),
             })
-    return {"work_id": work_id, "title": work["title"], "causal_chain": chain, "hop_limit": MAX_HOPS}
+    return {"work_id": work_id, "title": work["title"], "causal_chain": chain}
