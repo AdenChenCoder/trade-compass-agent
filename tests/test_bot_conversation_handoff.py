@@ -393,7 +393,10 @@ def test_one_off_research_uses_tool_receipts_in_chat_even_if_agent_proposes_a_jo
             return call("bot_use_tool", {"name": "get_bars", "arguments": {"symbol": symbol, "timeframe": "1d", "limit": 2}})
         receipt = json.loads(messages[-1].content)
         assert receipt["symbol"] == symbol and receipt["returned_count"] == 2
-        return call("bot_decide", {"kind": "reply", "text": f"样本行情已核对，{symbol} 返回两条日线。"})
+        text = f"样本行情已核对，{symbol} 返回两条日线。"
+        if symbol == "600900":
+            text += "\n\n---\n数据来源：sample"
+        return call("bot_decide", {"kind": "reply", "text": text})
 
     monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client",
                         lambda *_: SimpleNamespace(stream_complete=complete))
@@ -409,7 +412,7 @@ def test_one_off_research_uses_tool_receipts_in_chat_even_if_agent_proposes_a_jo
     user_message, answer = view["messages"]
     assert user_message["content"] == request_text
     assert answer["content"].startswith(f"样本行情已核对，{symbol} 返回两条日线。")
-    assert "数据来源：sample" in answer["content"]
+    assert answer["content"].count("数据来源：sample") == 1
 
 
 def test_accepted_one_off_suggestion_researches_in_the_same_conversation(scene, monkeypatch):
