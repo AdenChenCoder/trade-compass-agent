@@ -10,6 +10,7 @@ from trade_compass_agent.data.providers import ALL_TIMEFRAMES
 from trade_compass_agent.runtime.types import TurnEvent
 from trade_compass_agent.runtime.market_stack import MarketStack
 from trade_compass_agent.runtime.tools.research import RESEARCH_TOOL_SCHEMAS, tool_strategy_research
+from trade_compass_agent.runtime.specialists import subagents
 from trade_compass_agent.runtime.tools.dispatch import tool_dispatch_specialists
 from trade_compass_agent.bots.evidence_boundary import PUBLIC_TEXT_TOOLS
 from trade_compass_agent.runtime.tools.fetch_url import tool_fetch_url
@@ -1150,6 +1151,8 @@ class ToolRegistry:
             return []
         schemas = [_refresh_dynamic_schema(schema) for schema in BASE_TOOL_SCHEMAS]
         schemas.extend(SCHEDULER_TOOL_SCHEMAS)
+        if self.bot_context is None and self._memory_actor == "agent":
+            schemas.append(subagents.tool_schema())
         if self.short_stock_review is not None and self.short_stock_review.candidates:
             from trade_compass_agent.runtime.tools.short_stock_review import SCHEMA
 
@@ -1189,7 +1192,7 @@ class ToolRegistry:
     def _execute_with_errors(self, name: str, arguments: str | dict | None) -> str:
         from trade_compass_agent.portfolio.trading_policy import TradeRejected
         from trade_compass_agent.llm.providers import check_execution_active
-        from trade_compass_agent.runtime.exceptions import TurnInterruptedError
+        from trade_compass_agent.runtime.exceptions import ModelRateLimited, TurnInterruptedError
         check_execution_active()
 
         if self.bot_context is not None:
@@ -1243,6 +1246,8 @@ class ToolRegistry:
             raise
         except Exception as exc:
             check_execution_active()
+            if name == subagents.TOOL and isinstance(exc, ModelRateLimited):
+                raise
             if self.bot_context is not None and name in PUBLIC_TEXT_TOOLS:
                 return json.dumps({"error": "本次没有取得可用的外部资料", "tool": name}, ensure_ascii=False)
             error_payload: dict[str, Any] = {"error": str(exc), "tool": name}
@@ -1261,6 +1266,23 @@ class ToolRegistry:
                     )
             return json.dumps(error_payload, ensure_ascii=False)
 
+    def run_subagent_batch(self, batch, *, journal=None, expected_batch_id=None):
+        schemas = self.schemas
+        offered = {schema.get("function", schema).get("name") for schema in schemas}
+        if subagents.TOOL not in offered:
+            return json.dumps({"error": "当前执行角色无子任务委派权限"}, ensure_ascii=False)
+        if self.bot_context is not None:
+            self.bot_context.guard(subagents.TOOL, None)
+            # The Bot normally discovers these readers via bot_tool_info.
+            allowed = self.bot_context.allowed_tools - offered - self._exclude_tools
+            if self.allowed_tools is not None:
+                allowed &= self.allowed_tools
+            schemas.extend(schema for schema in BASE_TOOL_SCHEMAS if schema["function"]["name"] in allowed)
+        return subagents.run_batch(
+            self.stack, batch, config=self.stack.config, schemas=schemas,
+            read_tool=self.execute, on_event=self.on_event, journal=journal, expected_batch_id=expected_batch_id,
+        )
+
     def _execute(self, name: str, arguments: str | dict | None) -> str:
         args: dict[str, Any] = {}
         if isinstance(arguments, str) and arguments.strip():
@@ -1268,6 +1290,13 @@ class ToolRegistry:
         elif isinstance(arguments, dict):
             args = arguments
         memory_dir = self.stack.config.memory_dir
+        if name == subagents.TOOL:
+            journal = None
+            if self.bot_context is not None:
+                from trade_compass_agent.bots.subagent_journal import BotSubagentJournal
+
+                journal = BotSubagentJournal(self.bot_context.service, self.bot_context.claim)
+            return self.run_subagent_batch(subagents.Batch.model_validate(args), journal=journal)
         if self.bot_context is not None and name == "bot_tool_info":
             return json.dumps(self.bot_context.tool_info(args.get("name")), ensure_ascii=False)
         if self.bot_context is not None and name == "bot_use_tool":

@@ -28,6 +28,7 @@ _TOOL_LABELS = {
     "load_skill": "读取研究指引",
     "analyze_portfolio": "分析持仓",
     "dispatch_specialists": "委派研究任务",
+    "dispatch_subagents": "拆分研究子任务",
     "place_paper_trade": "处理模拟交易请求",
     "batch_paper_trades": "处理批量模拟交易请求",
 }

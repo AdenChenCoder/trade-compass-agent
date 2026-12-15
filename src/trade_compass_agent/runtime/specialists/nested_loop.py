@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Callable
+from itertools import count
 from typing import Any
 from uuid import uuid4
 
@@ -19,7 +20,7 @@ from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
 )
-from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, ModelRateLimited, TurnInterruptedError
 
 
 def run_react_loop(
@@ -28,13 +29,15 @@ def run_react_loop(
     messages: list[ChatMessage],
     tool_schemas: list[dict[str, Any]],
     execute_tool: Callable[[str, dict[str, Any]], str],
-    max_rounds: int = 6,
+    max_rounds: int | None = 6,
     on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
     final_schema: dict[str, Any] | None = None,
+    delivery_schema: dict[str, Any] | None = None,
 ) -> str:
     from trade_compass_agent.llm.native import NativeAgentClient
 
     tool_started: dict[str, tuple[str, float]] = {}
+    delivery = delivery_schema["function"] if delivery_schema is not None else None
 
     def finish_tool(tc, result):
         activity = tool_started.pop(tc.id, None)
@@ -53,7 +56,10 @@ def run_react_loop(
             args = json.loads(tc.arguments) if tc.arguments and tc.arguments.strip() else {}
             if not isinstance(args, dict):
                 raise ValueError("Tool arguments must be a JSON object")
-            result = execute_tool(tc.name, args)
+            if delivery is not None and tc.name == delivery["name"]:
+                result = json.dumps({"error": "请单独调用报告交付工具并填写完整参数"}, ensure_ascii=False)
+            else:
+                result = execute_tool(tc.name, args)
         except TurnInterruptedError:
             raise
         except Exception as exc:
@@ -66,8 +72,10 @@ def run_react_loop(
         return result
 
     if isinstance(client, NativeAgentClient):
+        check_execution_active()
         completion = client.run_agent(messages, tools=tool_schemas, execute_tool=execute,
                                       on_tool_interrupted=finish_tool)
+        check_execution_active()
         if completion.incomplete_reason:
             return json.dumps({
                 "error": completion.incomplete_reason,
@@ -77,9 +85,12 @@ def run_react_loop(
             }, ensure_ascii=False)
         return completion.content or ""
 
-    for _round in range(max_rounds):
+    if delivery_schema is not None:
+        tool_schemas = [*tool_schemas, delivery_schema]
+    for round_index in count() if max_rounds is None else range(max_rounds):
+        check_execution_active()
         try:
-            is_last = (_round == max_rounds - 1)
+            is_last = max_rounds is not None and round_index == max_rounds - 1
             if final_schema is not None and is_last:
                 receipts = [{"tool": msg.name, "result": msg.content} for msg in messages if msg.role == "tool"]
                 final_request = ChatMessage(
@@ -108,10 +119,29 @@ def run_react_loop(
             raise
         except Exception as exc:
             check_execution_active()
+            if delivery is not None:
+                if isinstance(exc, ModelRateLimited):
+                    raise
+                return json.dumps({"incomplete_reason": f"子任务模型调用失败：{type(exc).__name__}"}, ensure_ascii=False)
             return json.dumps(
                 {"error": f"LLM call failed: {type(exc).__name__}: {exc}"},
                 ensure_ascii=False,
             )
+        check_execution_active()
+        if delivery is not None:
+            if reason := getattr(completion, "incomplete_reason", None):
+                return json.dumps({"incomplete_reason": reason, "report_markdown": completion.content or ""},
+                                  ensure_ascii=False)
+            if len(completion.tool_calls) == 1 and completion.tool_calls[0].name == delivery["name"]:
+                from trade_compass_agent.runtime.schema_validator import validate_schema
+
+                try:
+                    report = json.loads(completion.tool_calls[0].arguments)
+                    validate_schema(report, delivery["parameters"])
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    return json.dumps(report, ensure_ascii=False)
         if completion.tool_calls and not is_last:
             assistant_tool_calls = [
                 {
@@ -156,6 +186,8 @@ def run_react_loop(
         if text and not (final_schema is not None and is_last):
             return text
 
+    if delivery is not None:
+        return json.dumps({"incomplete_reason": "子任务尚未形成最终报告"}, ensure_ascii=False)
     if final_schema is not None:
         return json.dumps({"incomplete_reason": "候选复核达到轮次上限，未形成最终评级"}, ensure_ascii=False)
     return "已达到嵌套工具轮次上限，请根据已获取数据给出简要结论。"

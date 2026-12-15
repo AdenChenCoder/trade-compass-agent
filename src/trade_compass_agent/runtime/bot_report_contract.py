@@ -413,9 +413,12 @@ class EvidenceCatalog:
             digest = hashlib.sha256(raw.encode()).hexdigest()
             rid = hashlib.sha256(f"{run_scope}:{index}:{tool}:{digest}".encode()).hexdigest()[:24]
             catalog.receipts.append({"id": rid, "tool": tool, "sha256": digest, "result": raw})
-            if tool == "dispatch_specialists":
+            if tool in {"dispatch_specialists", "dispatch_subagents"}:
                 from trade_compass_agent.runtime.specialists.multi_agent.evidence import nested_research_receipts
-                nested = cls.build(nested_research_receipts(data), run_scope=rid)
+                from trade_compass_agent.runtime.tool_receipts import dispatched_receipts
+
+                receipts = dispatched_receipts if tool == "dispatch_subagents" else nested_research_receipts
+                nested = cls.build(receipts(data), run_scope=rid)
                 catalog.facts.update(nested.facts)
                 catalog.receipts.extend(nested.receipts)
             if tool == "task_run_ledger":

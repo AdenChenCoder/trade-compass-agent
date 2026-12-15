@@ -91,6 +91,9 @@ class BotError(ValueError):
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_schema(version INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS bot_subagent_batches(
+ scope TEXT NOT NULL, batch_id TEXT NOT NULL, plan TEXT NOT NULL, results TEXT NOT NULL,
+ PRIMARY KEY(scope,batch_id));
 INSERT OR IGNORE INTO bot_schema VALUES(1);
 CREATE TABLE IF NOT EXISTS bots(
  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, revision INTEGER NOT NULL,
