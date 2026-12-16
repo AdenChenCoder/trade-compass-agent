@@ -77,3 +77,18 @@ def test_scoped_bars_reject_wrong_default_market_before_provider(tmp_path):
     for sym in ("sh000001", "000001.SH"):
         assert json.loads(registry.execute("get_bars", {"symbol": sym}))["price_unit"] == "index_points"
     assert calls == ["sh000001", "000001.SH"]
+
+
+@pytest.mark.parametrize("symbol", ["600036.SH", "sz000002", "bj920001", "sh000001"])
+def test_receipt_identifier_round_trips_through_market_tools(symbol):
+    from trade_compass_agent.data.providers import split_symbol
+
+    stack = stack_for([])
+    original = json.loads(tool_get_bars(stack, symbol=symbol))["instrument"]
+    key = original["instrument_id"]
+    assert split_symbol(key) == split_symbol(symbol)
+    assert json.loads(tool_get_bars(stack, symbol=key))["instrument"] == original
+    assert json.loads(tool_compute_ma(stack, symbol=key, periods="2"))["instrument"] == original
+    assert json.loads(tool_batch_get_bars(stack, symbols=key))["results"][key]["instrument"] == original
+    if key == "SH:000001":
+        assert json.loads(tool_get_bars(stack_for([], wrong=True), symbol=key))["error_type"] == "instrument_mismatch"

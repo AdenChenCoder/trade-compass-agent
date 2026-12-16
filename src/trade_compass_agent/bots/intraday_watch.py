@@ -189,6 +189,21 @@ def resume(db, work, stamp):
     return True
 
 
+def resume_observation(db, bot, previous):
+    def enabled(lifecycle, spec):
+        return lifecycle == "active" and spec["autonomy_enabled"] and spec["capabilities"]["market_data"]
+
+    if not enabled(bot["lifecycle"], bot["spec"]) or enabled(previous["lifecycle"], previous["spec"]):
+        return
+    # Do not backfill signals from before the current authorization window.
+    db.execute(
+        "UPDATE bot_intraday_watches SET started_at=?,next_due_at=?,cursor=NULL,progress='{}',status='awaiting_data' "
+        "WHERE bot_id=? AND EXISTS(SELECT 1 FROM bot_work_items w WHERE w.id=bot_intraday_watches.work_id "
+        "AND w.revision=bot_intraday_watches.work_revision AND w.state='waiting_source')",
+        (bot["updated_at"], bot["updated_at"], bot["id"]),
+    )
+
+
 def resume_for_bot(db, bot_id, stamp):
     rows = db.execute(
         "SELECT w.* FROM bot_work_items w JOIN bot_intraday_watches o "

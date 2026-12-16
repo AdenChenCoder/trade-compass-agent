@@ -20,7 +20,7 @@ AND json_extract(b.spec,'$.autonomy_enabled')=1 AND w.state NOT IN ('completed',
 """
 
 
-def register(service, db, bot, responsibility_id, trigger) -> None:
+def validate_subscription(service, db, bot, trigger):
     work = service._owned(db, "bot_work_items", bot["id"], trigger.work_id)
     caps = bot["spec"]["capabilities"]
     if not caps["market_data"] and not caps["web_research"]:
@@ -38,6 +38,11 @@ def register(service, db, bot, responsibility_id, trigger) -> None:
         lab = service._owned(db, "bot_labs", bot["id"], trigger.lab_id)
         if not caps["experimental_lab"] or lab["state"] != "active" or lab["work_id"] != work["id"]:
             raise BotError("lab_scope_mismatch", "请选择这项工作创建的有效实验仓", 422)
+    return work
+
+
+def register(service, db, bot, responsibility_id, trigger) -> None:
+    work = validate_subscription(service, db, bot, trigger)
     cursor = db.execute("SELECT COALESCE(MAX(seq),0) FROM bot_events WHERE bot_id=?", (bot["id"],)).fetchone()[0]
     db.execute("INSERT INTO bot_work_subscriptions(responsibility_id,work_id,after_seq) VALUES(?,?,?)", (responsibility_id, work["id"], cursor))
 

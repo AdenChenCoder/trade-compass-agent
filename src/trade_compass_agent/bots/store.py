@@ -569,8 +569,12 @@ class BotService:
             return self._bot(db, bot_id)
 
     def _save_bot(self, db, bot):
+        previous = self._bot(db, bot["id"])
         bot["revision"] += 1
         bot["updated_at"] = now()
+        from trade_compass_agent.bots.intraday_watch import resume_observation
+
+        resume_observation(db, bot, previous)
         db.execute(
             "UPDATE bots SET revision=?,lifecycle=?,spec=?,updated_at=? WHERE id=?",
             (bot["revision"], bot["lifecycle"], encode(bot["spec"]), bot["updated_at"], bot["id"]),
@@ -1537,7 +1541,20 @@ class BotService:
             candidate += timedelta(days=(trigger.weekday - candidate.weekday()) % 7)
         return candidate.astimezone(timezone.utc).isoformat()
 
+    @staticmethod
+    def _check_once_time(trigger):
+        if isinstance(trigger, Trigger) and trigger.kind == "once" and trigger.at <= datetime.now(timezone.utc):
+            raise BotError("schedule_expired", "执行时间已过，请选择未来的时间。", 409)
+
+    def validate_responsibility_proposal(self, db, bot, spec):
+        self._check_once_time(spec.trigger)
+        if isinstance(spec.trigger, WorkEventsTrigger):
+            from trade_compass_agent.bots.work_events import validate_subscription
+
+            return validate_subscription(self, db, bot, spec.trigger)
+
     def _responsibility(self, db, bot_id, spec: ResponsibilitySpec, *, risk_scope=None):
+        self._check_once_time(spec.trigger)
         if isinstance(spec.trigger, CloseReviewTrigger):
             caps = self._bot(db, bot_id)["spec"]["capabilities"]
             if not (caps["market_data"] or caps["web_research"]):
@@ -3155,6 +3172,7 @@ class BotService:
         return aid, None, True
 
     def _responsibility_attention(self, db, bot, run_id, spec):
+        subscribed_work = self.validate_responsibility_proposal(db, bot, spec)
         feedback = None
         title = "确认新增长期职责"
         proposal = spec.model_dump(mode="json")
@@ -3179,7 +3197,6 @@ class BotService:
             feedback = "请确认持仓公告观察的范围。"
         elif isinstance(spec.trigger, WorkEventsTrigger):
             trigger = spec.trigger
-            subscribed_work = self._owned(db, "bot_work_items", bot["id"], trigger.work_id)
             title = "确认订阅观察事件"
             subject = (
                 f"实验仓「{self._owned(db, 'bot_labs', bot['id'], trigger.lab_id)['name']}」的实际持仓"
