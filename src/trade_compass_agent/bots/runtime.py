@@ -1446,7 +1446,10 @@ class BotExecutor:
             if cancelled():
                 raise LLMExecutionCancelled()
 
-        if checkpoint.get("stage") == "review" and (feedback := context.rejected_study(checkpoint, action)):
+        evidence = _unwrap_bot_evidence(checkpoint["evidence"])
+        # A ledger detail read has a dedicated publication path, even with a bad study reference.
+        if (checkpoint.get("stage") == "review" and not _reports_lab_trade_history(evidence)
+                and (feedback := context.rejected_study(checkpoint, action))):
             check()
             self.service.checkpoint(context.claim, [*checkpoint["evidence"], ("bot_decide", feedback)])
             return
@@ -1471,7 +1474,6 @@ class BotExecutor:
                 ("system", system), ("user", user), ("assistant", submission), ("user", feedback),
             )])
 
-        evidence = _unwrap_bot_evidence(checkpoint["evidence"])
         if close := context.claim.get("close_review"):
             from trade_compass_agent.bots.close_review import LABEL, SAMPLE_GAP, assess_basis, observation_choices, review_document, sample_bar_scopes
 

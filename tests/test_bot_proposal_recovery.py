@@ -122,10 +122,13 @@ def test_unavailable_risk_account_returns_to_agent_without_seeding_accounts(scen
     assert view["attentions"][0]["payload"]["risk_scope"]["account_id"]
 
 
-def study(scene):
+def study(scene, *, historical=False):
     cfg, service, bot = scene
     text = "需求数据仍待验证。"
     source = send(service, bot, text)["source_ids"][0]
+    if historical:
+        service.finish(service.claim("coordinate"), Action(kind="reply", text="已收到。"))
+        send(service, bot, "请复核之前的需求记录，整理成笔记。")
     service.finish(service.claim("coordinate"), Action(kind="start_work", title="复核", objective="整理笔记"))
     claim = service.claim("work")
     item = dict(id="c", statement=text, quote=text, source_id=source,
@@ -159,17 +162,19 @@ def test_unreadable_study_source_returns_safe_feedback_and_can_be_restored(scene
 @pytest.mark.parametrize("error,reader", [
     ("not_found", "get_bars"), ("invalid_evidence", "get_bars"), ("missing_experiment", "get_bars"),
     ("invalid_evidence", "bot_read_signal_evaluations"), ("not_found", "bot_read_portfolio_snapshot"),
+    ("invalid_evidence", "bot_read_lab"), ("not_found", "bot_read_lab"),
+    ("source_changed", "bot_read_signal_evaluations"), ("invalid_path", "get_bars"),
 ])
 def test_invalid_study_at_restart_preserves_receipts_and_returns_to_original_work(scene, monkeypatch, error, reader):
     cfg, service, bot = scene
-    claim, action, _ = study(scene)
+    claim, action, path = study(scene, historical=error in {"source_changed", "invalid_path"})
     bad = Action.model_validate(action)
     if error == "not_found":
         bad.study.claims[0].source_id = uuid4().hex
     elif error == "missing_experiment":
         bad.study.claims[0].testability = "quantifiable"
         bad.study.claims[0].assessment = "supported"
-    else:
+    elif error == "invalid_evidence":
         bad.study.claims[0].quote = "不存在的结论"
     if reader == "get_bars":
         receipt = (reader, '{"symbol":"600036","bars":[]}')
@@ -178,6 +183,13 @@ def test_invalid_study_at_restart_preserves_receipts_and_returns_to_original_wor
         receipt = (reader, tools.execute(reader, {}))
         assert "error" not in json.loads(receipt[1])
     service.checkpoint(claim, [receipt], bad)
+    original = path.read_bytes()
+    if error == "source_changed":
+        path.write_text("未经核对的替换资料", encoding="utf-8")
+    elif error == "invalid_path":
+        copy = path.with_suffix(".backup")
+        path.rename(copy)
+        path.symlink_to(copy)
     restarted = BotService(cfg.data_dir, cfg.memory_dir)
     monkeypatch.setattr("trade_compass_agent.llm.providers.create_chat_client",
                         lambda *_: pytest.fail("invalid study reached report generation"))
@@ -189,7 +201,12 @@ def test_invalid_study_at_restart_preserves_receipts_and_returns_to_original_wor
     assert saved["stage"] == "tools" and saved["action"] is None
     assert list(receipt) in saved["evidence"] and not reopened.snapshot(bot)["artifacts"]
     context, decide = actor(cfg, reopened, retry)
-    assert error in build_prompt(context, saved)
+    prompt = build_prompt(context, saved)
+    assert error in prompt and str(path) not in prompt and "未经核对的替换资料" not in prompt
+    if error in {"source_changed", "invalid_path"}:
+        rejected(context, decide(action), error)
+        path.unlink()
+        path.write_bytes(original)
     assert decide(action)["state"] == "proposed"
     reopened.checkpoint(retry, saved["evidence"], context.action)
 
@@ -328,3 +345,30 @@ def test_memory_reference_must_be_the_current_message_even_when_an_earlier_quote
     service.finish(claim, context.action)
     memory, = BotService(cfg.data_dir, cfg.memory_dir).snapshot(bot)["memory"]
     assert preference in memory.values()
+
+
+@pytest.mark.parametrize("invalid_path", [False, True])
+def test_returning_a_draft_does_not_bypass_verification_of_the_current_user_message(scene, invalid_path):
+    cfg, service, bot = scene
+    claim, action, path = study(scene)
+    original = path.read_bytes()
+    service.checkpoint(claim, [], Action.model_validate(action))
+    if invalid_path:
+        copy = path.with_suffix(".backup")
+        path.rename(copy)
+        path.symlink_to(copy)
+    else:
+        path.write_text("未经核对的替换资料", encoding="utf-8")
+    BotExecutor(cfg, service).execute(service.claim("work"))
+    restarted = BotService(cfg.data_dir, cfg.memory_dir)
+    retry = restarted.claim("work")
+    context = BotRuntimeContext(restarted, retry)
+    saved = restarted.execution_checkpoint(retry)
+    with pytest.raises(BotError) as caught:
+        build_prompt(context, saved)
+    assert caught.value.code == ("invalid_path" if invalid_path else "source_changed")
+    assert not restarted.snapshot(bot)["artifacts"]
+    path.unlink()
+    path.write_bytes(original)
+    prompt = build_prompt(context, saved)
+    assert caught.value.code in prompt and action["text"] in prompt and "未经核对的替换资料" not in prompt

@@ -32,7 +32,7 @@ MARKET_TOOLS = frozenset({"get_bars", "get_fundamentals", "get_events", "compute
 WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_announcements", "search_research_reports"})
 
 WORK_READ_TOOLS = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source", "bot_read_artifact", subagents.TOOL}
-SCOPED_READ_TOOLS = frozenset(SCOPED_TEXT_TOOLS) | {"bot_read_portfolio_snapshot", "bot_read_signal_evaluations"}
+SCOPED_READ_TOOLS = frozenset(SCOPED_TEXT_TOOLS) | {"bot_read_portfolio_snapshot", "bot_read_signal_evaluations", "bot_read_lab"}
 
 
 def _watch_identity(plan: IntradayWatch):
@@ -487,7 +487,7 @@ class BotRuntimeContext:
             try:
                 self.validate_study(db, action)
             except BotError as exc:
-                if exc.code not in {"not_found", "invalid_evidence", "missing_experiment"}:
+                if exc.code not in {"not_found", "invalid_evidence", "missing_experiment", "source_changed", "invalid_path"}:
                     raise
                 # The last checkpoint may omit a write from an earlier run of this revision.
                 work = self.claim["work"]
@@ -505,7 +505,7 @@ class BotRuntimeContext:
     def save_read_progress(self, receipts):
         read_tools = WORK_READ_TOOLS
         if self.conversation_input:
-            read_tools |= SCOPED_READ_TOOLS | {"bot_read_lab"}
+            read_tools |= SCOPED_READ_TOOLS
         dispatched = iter(self.dispatched_use_tools)
         recent = [(next(dispatched, name) if name == "bot_use_tool" else name, raw) for name, raw in receipts]
         evidence = [(name, raw) for name, raw in recent if name in read_tools and name in self.allowed_tools]
