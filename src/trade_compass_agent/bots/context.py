@@ -26,6 +26,8 @@ from trade_compass_agent.bots.scoped_tools import (
 )
 from trade_compass_agent.bots.store import BotError, BotService, digest, encode, now
 
+from trade_compass_agent.runtime.specialists import subagents
+
 MARKET_TOOLS = frozenset({"get_bars", "get_fundamentals", "get_events", "compute_ma", "compute_rsi", "compute_macd", "compute_bollinger", "compute_volume_ratio", "sina_realtime_quote"})
 WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_announcements", "search_research_reports"})
 
@@ -95,6 +97,14 @@ class BotRuntimeContext:
         return self.claim["purpose"] == "coordinate" and (self.claim.get("event") or {}).get("kind") == "user_message"
 
     @property
+    def can_dispatch_subagents(self):
+        excluded = ("event_batch", "close_review", "lab_trade_review", "delegation")
+        payload = (self.claim.get("event") or {}).get("payload", {})
+        return ((self.conversation_input or self.claim["purpose"] == "work")
+                and not payload.get("specialist_mentions")
+                and not self.is_task_research and not any(self.claim.get(key) for key in excluded))
+
+    @property
     def is_task_research(self):
         return self.claim.get("research_kind") in {"workflow", "task", "delegation"} or bool(self.claim.get("workflow_link"))
 
@@ -152,6 +162,7 @@ class BotRuntimeContext:
         if self.claim.get("research_tracking"):
             return frozenset(
                 {"bot_decide", "bot_read_source"}
+                | ({subagents.TOOL} if self.can_dispatch_subagents else set())
                 | (MARKET_TOOLS if capabilities["market_data"] else set())
                 | (WEB_TOOLS if capabilities["web_research"] else set())
             )
@@ -167,6 +178,8 @@ class BotRuntimeContext:
                 names.update(WEB_TOOLS)
             return frozenset(names)
         names = {"bot_decide"}
+        if self.can_dispatch_subagents:
+            names.add(subagents.TOOL)
         if self.approved_skills:
             names.add("bot_read_skill")
         if self.claim["purpose"] == "work" or self.conversation_input:
@@ -371,6 +384,8 @@ class BotRuntimeContext:
             result.append(schema("bot_close_observations", "读取本轮有效证据的观察编号。先调用获批的取数工具。", {
                 "type": "object", "properties": {}, "additionalProperties": False,
             }))
+        if self.can_dispatch_subagents:
+            result.append(subagents.tool_schema())
         return [compact_schema(s) for s in result if s["function"]["name"] in self.allowed_tools]
 
     def close_observations(self):
@@ -443,11 +458,11 @@ class BotRuntimeContext:
             raise BotError("experiment_pending", "实验定义正在核对，完成后继续研究")
         if name not in self.allowed_tools:
             raise BotError("tool_denied", "这位 Bot 未获授权使用此工具", 403)
-        # Never expose nested execution, session_search, global memory, arbitrary
+        # Never expose general nested execution, session_search, global memory, arbitrary
         # filesystem, direct main-account trading or unadapted MCP tools.
 
     def save_read_progress(self, receipts):
-        read_tools = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source", "bot_read_artifact"}
+        read_tools = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source", "bot_read_artifact", subagents.TOOL}
         if self.conversation_input:
             read_tools |= SCOPED_TEXT_TOOLS.keys() | {
                 "bot_read_portfolio_snapshot", "bot_read_signal_evaluations",

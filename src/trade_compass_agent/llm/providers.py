@@ -794,9 +794,12 @@ class OpenAIChatClient:
             if limited := _http_model_limit(exc, self.name, self.model):
                 raise limited from exc
             raise AgentTurnError(f"LLM request failed: {_request_error_detail(exc)}") from exc
-        if getattr(response.choices[0], "finish_reason", None) == "length":
-            from trade_compass_agent.runtime.exceptions import LLMOutputLimitError
-            error = LLMOutputLimitError()
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            from trade_compass_agent.runtime.exceptions import LLMOutputLimitError, TruncatedToolCallError
+
+            error = (TruncatedToolCallError() if getattr(getattr(choice, "message", None), "tool_calls", None)
+                     else LLMOutputLimitError())
             audit.finish(status="failed", usage=provider_token_usage(response), error=error)
             raise error
         audit.finish(
@@ -805,7 +808,7 @@ class OpenAIChatClient:
             model=str(getattr(response, "model", "") or self.model),
             provider_request_id=str(getattr(response, "id", "") or ""),
         )
-        choice = response.choices[0].message
+        choice = choice.message
         tool_calls: list[ToolCall] = []
         if choice.tool_calls:
             for item in choice.tool_calls:

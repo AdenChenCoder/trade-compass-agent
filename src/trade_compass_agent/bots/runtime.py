@@ -684,6 +684,19 @@ class BotExecutor:
                 loop = AgentLoop.from_config(config, memory_actor="bot", skill_actor="bot", bot_context=context)
                 loop.verify_report_grounding = claim["purpose"] == "work"
                 restored_receipts = []
+                if context.can_dispatch_subagents:
+                    from trade_compass_agent.bots.subagent_journal import BotSubagentJournal
+                    from trade_compass_agent.runtime.specialists.subagents import TOOL
+
+                    journal = BotSubagentJournal(self.service, claim)
+                    plans = journal.plans()
+                    if plans:
+                        evidence = [tuple(item) for item in checkpoint.get("evidence", [])]
+                        for batch_id, batch in plans:
+                            raw = loop._tools.run_subagent_batch(batch, journal=journal, expected_batch_id=batch_id)
+                            evidence.append((TOOL, raw))
+                        checkpoint["evidence"] = list(dict.fromkeys(evidence))
+                        self.service.save_active_evidence(claim, checkpoint["evidence"])
                 if claim["purpose"] == "work":
                     loop.initial_evidence = _unwrap_bot_evidence(checkpoint.get("evidence", []))
                     retained = _retained_source_messages(context, loop.initial_evidence)
@@ -705,6 +718,11 @@ class BotExecutor:
                     source_ids = self.service.work_input(claim["bot"]["id"], claim["work"]["id"])["source_ids"]
                 attachments = self.service.image_attachments(claim["bot"]["id"], source_ids, claim=claim) if claim["purpose"] == "work" else []
                 prompt = build_prompt(context, checkpoint)
+                if context.can_dispatch_subagents:
+                    prompt += (
+                        "\n你决定是否分工。独立的只读研究可通过 dispatch_subagents 交给已有专家或临时角色。"
+                        "负责结合回执核对、汇总各项发现，并在当前对话或工作中交付。"
+                    )
                 if instruction := context.watch_instruction:
                     prompt += (
                         "\n用户直接交办指定证券代码和价位的盘中提醒时，提交 watch_intraday 与 intraday_watch。"

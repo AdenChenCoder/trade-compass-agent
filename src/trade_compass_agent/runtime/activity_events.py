@@ -38,7 +38,7 @@ def tool_kind(name: str) -> str:
         return "skill"
     if name.startswith("mcp_"):
         return "mcp"
-    if name == "dispatch_specialists":
+    if name in {"dispatch_specialists", "dispatch_subagents"}:
         return "specialist"
     return "tool"
 
@@ -62,17 +62,17 @@ def summarize_tool_label(name: str, args: dict[str, Any]) -> str:
         return f"fetch_url({args.get('url', '')})"
     if name == "load_skill":
         return f"load_skill({args.get('name', '')})"
-    if name == "dispatch_specialists":
+    if name in {"dispatch_specialists", "dispatch_subagents"}:
         tasks = args.get("tasks") or []
         names: list[str] = []
         for task in tasks:
             if isinstance(task, dict):
-                specialist = task.get("specialist") or task.get("name")
+                specialist = task.get("specialist") or task.get("role") or task.get("name")
                 if specialist:
                     names.append(str(specialist))
         if names:
-            return f"dispatch_specialists({', '.join(names)})"
-        return "dispatch_specialists()"
+            return f"{name}({', '.join(names)})"
+        return f"{name}()"
     if name == "search_memory":
         query = str(args.get("query", ""))[:48]
         return f'search_memory("{query}")'

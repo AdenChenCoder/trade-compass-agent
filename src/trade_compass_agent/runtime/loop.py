@@ -826,7 +826,7 @@ class AgentLoop:
             try:
                 payload = json.loads(result)
                 candidates = [payload]
-                if name == "dispatch_specialists" and isinstance(payload, dict):
+                if name in {"dispatch_specialists", "dispatch_subagents"} and isinstance(payload, dict):
                     for item in payload.get("results", []):
                         try:
                             candidates.append(json.loads(item.get("output", "")))
@@ -1976,6 +1976,19 @@ def _check_data_gap(final_text: str, tool_calls_log: list[tuple[str, str]]) -> s
                     )):
                         symbols_with_bars.add(sym)
             except (json.JSONDecodeError, AttributeError, TypeError):
+                pass
+        elif tool_name == "dispatch_subagents":
+            from trade_compass_agent.runtime.tool_receipts import dispatched_receipts
+
+            try:
+                payload = json.loads(result)
+                if isinstance(payload, dict):
+                    for name, raw in dispatched_receipts(payload):
+                        if name == "get_bars":
+                            bars = json.loads(raw)
+                            if _has_bar_evidence(bars):
+                                symbols_with_bars.add(str(bars.get("symbol", "")).strip())
+            except (ValueError, TypeError):
                 pass
         elif tool_name == "dispatch_specialists":
             # Specialists internally fetch bars; extract covered symbols from output

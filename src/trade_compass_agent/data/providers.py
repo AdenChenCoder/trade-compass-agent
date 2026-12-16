@@ -949,8 +949,13 @@ class ChainProvider:
         self.timeout = timeout
         self.total_timeout = total_timeout if total_timeout is not None else timeout * 4
         self.last_warnings: list[str] = []
-        self.last_resolved_provider: str | None = None
+        self._request_result = threading.local()
         self._prefetch_failures: dict[tuple[str, str, int], str] = {}
+
+    @property
+    def last_resolved_provider(self) -> str | None:
+        """Return the selected provider for this worker's most recent successful query."""
+        return getattr(self._request_result, "provider", None)
 
     def prefetch_bars(self, symbols: list[str], *, timeframe: str = "1d", limit: int = 120, timeout: float = 20) -> None:
         """Fill the existing preferred-source cache before a batch consumer reads it."""
@@ -1036,7 +1041,7 @@ class ChainProvider:
                             raise ProviderError(f"stale daily bars: latest={bars[-1].timestamp.date()}, required={expected}")
                     if timeframe in MINUTE_TIMEFRAMES and not _bars_are_fresh(bars, timeframe):
                         raise ProviderError(f"stale minute bars: latest={bars[-1].timestamp}")
-                self.last_resolved_provider = provider.name
+                self._request_result.provider = provider.name
                 if provider.name != "cache":
                     bars = [replace(bar, source=provider.name) if bar.source is None else bar for bar in bars]
                 if provider.name not in {"cache", "sample"} and cache_provider is not None:

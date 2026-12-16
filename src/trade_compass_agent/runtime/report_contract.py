@@ -321,7 +321,7 @@ class EvidenceCatalog:
             digest = hashlib.sha256(raw.encode()).hexdigest()
             rid = hashlib.sha256(f"{run_scope}:{index}:{tool}:{digest}".encode()).hexdigest()[:24]
             catalog.receipts.append({"id": rid, "tool": tool, "sha256": digest, "result": raw})
-            if tool == "dispatch_specialists":
+            if tool in {"dispatch_specialists", "dispatch_subagents"}:
                 from trade_compass_agent.runtime.tool_receipts import dispatched_receipts
                 nested = cls.build(dispatched_receipts(data), run_scope=rid)
                 catalog.facts.update(nested.facts)

@@ -47,10 +47,12 @@ def payloads(tool_results):
             continue
         if isinstance(value, dict):
             yield name, value
-            if name == "dispatch_specialists":
+            if name in {"dispatch_specialists", "dispatch_subagents"}:
                 from trade_compass_agent.runtime.specialists.multi_agent.evidence import nested_research_receipts
+                from trade_compass_agent.runtime.tool_receipts import dispatched_receipts
 
-                for tool, result in nested_research_receipts(value):
+                receipts = dispatched_receipts if name == "dispatch_subagents" else nested_research_receipts
+                for tool, result in receipts(value):
                     try:
                         receipt = json.loads(result)
                     except (TypeError, ValueError):
