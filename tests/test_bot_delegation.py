@@ -683,8 +683,12 @@ def test_textual_specialist_name_with_task_reaches_agent_without_command_keyword
     text = "上市公司复核席，附件中的分红审批状态是什么？"
     card, _ = prepare(scene, content=text)
     assert card["payload"]["delegation"]["objective"] == text
-@pytest.mark.parametrize("defect", [None, "order", "order_invalid_submission", "strength", "scope_lede_missing"])
+@pytest.mark.parametrize("defect", [None, "order", "order_invalid_submission", "strength", "scope_lede_missing", "cut"])
 def test_delegation_checks_opening_and_evidence_strength_with_original_author(scene, monkeypatch, defect):
+    cut = defect == "cut"
+    split_sizes = []
+    if cut:
+        defect = None
     wrong_order = defect in {"order", "order_invalid_submission"}
     request_quote = "请先回答现有证据能支持什么"
     note = "笔记记载营收同比增长 20%，经营现金流同比下降 30%。"
@@ -736,6 +740,12 @@ def test_delegation_checks_opening_and_evidence_strength_with_original_author(sc
             first_turn[:] = [*messages, raw]
             return ChatCompletion(content=raw)
         if "audit_items" in payload:
+            if cut:
+                from trade_compass_agent.runtime.exceptions import LLMOutputLimitError
+
+                split_sizes.append(len(payload["audit_items"]))
+                if len(split_sizes) == 1:
+                    raise LLMOutputLimitError()
             audit_ids.extend(item["id"] for item in payload["audit_items"])
         if "coverage_schema" in payload:
             assert payload["report_request"] == content
@@ -755,6 +765,9 @@ def test_delegation_checks_opening_and_evidence_strength_with_original_author(sc
                         lambda *_: SimpleNamespace(stream_complete=reply))
     BotExecutor(scene.config, scene.service).execute(scene.service.claim("work"))
     assert len(feedback_seen) == (2 if defect == "order_invalid_submission" else int(defect is not None))
+    if cut:
+        assert len(split_sizes) == 3 and sum(split_sizes[1:]) == split_sizes[0]
+        assert len(set(audit_ids)) == split_sizes[0]
     assert audit_ids.count("judgment") == (2 if defect is not None else 1)
     if wrong_order:
         assert feedback_seen[0]["order_issues"][0]["request_quote"] == request_quote

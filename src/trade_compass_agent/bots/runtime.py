@@ -681,7 +681,16 @@ class BotExecutor:
                     return
                 if context.conversation_input:
                     context.authorize_launch = lambda action: self._authorize_launch(config, event, action, cancelled)
-                loop = AgentLoop.from_config(config, memory_actor="bot", skill_actor="bot", bot_context=context)
+                from trade_compass_agent.runtime.turn_activity import TurnActivity
+
+                activity = TurnActivity(claim["run_id"])
+
+                def capture_event(event):
+                    if activity.record(event):
+                        self.service.record_activity(claim, activity.snapshot())
+
+                loop = AgentLoop.from_config(config, memory_actor="bot", skill_actor="bot", bot_context=context,
+                                             on_event=capture_event)
                 loop.verify_report_grounding = claim["purpose"] == "work"
                 restored_receipts = []
                 if context.can_dispatch_subagents:

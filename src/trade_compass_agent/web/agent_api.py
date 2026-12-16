@@ -126,6 +126,7 @@ class TurnRequest(BaseModel):
     session_id: str | None = None
     attachments: list[AttachmentPayload] | None = None
     stream_key: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9-]{12,80}$")
+    resume_turn_id: uuid.UUID | None = None
 
 
 class TurnSectionPayload(BaseModel):
@@ -235,6 +236,7 @@ class SessionDetailPayload(BaseModel):
     messages: list[SessionMessagePayload]
     has_active_turn: bool = False
     active_turn_id: str | None = None
+    pending_output_turn_id: str | None = None
 
 
 class SessionMessagePageInfoPayload(BaseModel):
@@ -311,13 +313,34 @@ def agent_turn(body: TurnRequest) -> TurnResponsePayload:
     return execute_agent_turn(body)
 
 
+def _owned_by_bot(store, session_id):
+    from trade_compass_agent.bots.ownership import bot_sessions
+
+    return bool(session_id and session_id in bot_sessions(store.path.parent))
+
+
 def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_cancel=None):
-    events: list[TurnEvent] = []
     store = _session_store()
-    session = store.get_or_create(body.session_id)
+    if _owned_by_bot(store, body.session_id):
+        raise HTTPException(409, "此会话由对应 Bot 使用")
+    events: list[TurnEvent] = []
+    if body.resume_turn_id:
+        if body.attachments:
+            raise HTTPException(422, "继续回复不能添加新附件")
+        if not body.session_id:
+            raise HTTPException(422, "继续输出需要原会话")
+        session = store.load(body.session_id)
+        if session is None:
+            raise HTTPException(404, "原会话不存在")
+        if _pending_output_turn(store, body.session_id, session.messages, body.message) != str(body.resume_turn_id):
+            raise HTTPException(409, "此轮回复已结束或无法继续")
+    else:
+        session = store.get_or_create(body.session_id)
     session_id = session.session_id
     registry = get_turn_registry()
-    turn_id = reserved_turn_id or str(uuid.uuid4())
+    turn_id = str(body.resume_turn_id) if body.resume_turn_id else (reserved_turn_id or str(uuid.uuid4()))
+    if reserved_turn_id and body.resume_turn_id and reserved_turn_id != turn_id:
+        raise HTTPException(409, "执行记录与原轮次不一致")
     stream_key = body.stream_key
     try:
         is_cancelled = reserved_cancel or registry.register(turn_id, session_id, stream_key=stream_key)
@@ -380,6 +403,7 @@ def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_can
             attachments=attachments or None,
             turn_id=turn_id,
             is_cancelled=is_cancelled,
+            **({"resume_output": True} if body.resume_turn_id else {}),
         )
     except AgentUnavailableError as exc:
         capture(TurnEvent(event="error", data={"message": str(exc), "ok": False}), record_trace=False)
@@ -443,6 +467,8 @@ def agent_control(body: ControlRequest) -> ControlResponsePayload:
     if body.action != "interrupt":
         raise HTTPException(status_code=400, detail="unsupported action")
     registry = get_turn_registry()
+    if _owned_by_bot(_session_store(), body.session_id):
+        raise HTTPException(404, "no active turn")
     if not registry.interrupt(body.session_id, body.turn_id, stream_key=body.stream_key):
         raise HTTPException(status_code=404, detail="no active turn")
     return ControlResponsePayload(
@@ -506,6 +532,8 @@ async def agent_stream(
     stream_key: str | None = Query(default=None, pattern=r"^[a-zA-Z0-9-]{12,80}$"),
     turn_id: str | None = Query(default=None, min_length=1, max_length=80),
 ) -> StreamingResponse:
+    if _owned_by_bot(_session_store(), session_id):
+        raise HTTPException(404, "session not found")
     event_queue: queue.Queue[TurnEvent | None] = queue.Queue()
     buffer = _buffer_for_session(session_id)
     with _stream_lock:
@@ -653,6 +681,8 @@ def _session_message_payload(message, *, include_activity=False) -> SessionMessa
 @router.get("/sessions/{session_id}", response_model=SessionDetailPayload)
 def get_agent_session(session_id: str) -> SessionDetailPayload:
     store = _session_store()
+    if _owned_by_bot(store, session_id):
+        raise HTTPException(404, "session not found")
     session = store.load(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="session not found")
@@ -663,12 +693,28 @@ def get_agent_session(session_id: str) -> SessionDetailPayload:
         updated_at=session.updated_at.isoformat(),
         has_active_turn=active_turn_id is not None,
         active_turn_id=active_turn_id,
+        pending_output_turn_id=(None if active_turn_id else _pending_output_turn(store, session_id, session.messages)),
         messages=[
             _session_message_payload(message, include_activity=True)
             for message in session.messages
             if message.displayable
         ],
     )
+
+
+def _pending_output_turn(store, session_id, messages, prompt=None):
+    from hashlib import sha256
+
+    from trade_compass_agent.runtime.output_recovery import OutputCheckpoint
+
+    latest = next((message for message in reversed(messages)
+                   if message.displayable and not (message.role == "assistant" and message.tool_calls)), None)
+    if (latest is None or latest.role != "user" or not latest.turn_id
+            or (prompt is not None and latest.content != prompt)):
+        return None
+    checkpoint = OutputCheckpoint.scoped(store.path.parent, f"{session_id}:{latest.turn_id}",
+                                         sha256(latest.content.encode()).hexdigest())
+    return latest.turn_id if checkpoint.load() else None
 
 
 @router.get("/sessions/{session_id}/messages", response_model=SessionMessagesPagePayload)
@@ -684,6 +730,8 @@ def session_messages_payload(
     store: SessionStore, session_id: str, limit: int, before: int | None,
     *, include_activity: bool = False,
 ) -> SessionMessagesPagePayload:
+    if _owned_by_bot(store, session_id):
+        raise HTTPException(404, "session not found")
     page = store.load_display_page(session_id, limit=limit, before=before)
     if page is None:
         raise HTTPException(status_code=404, detail="session not found")
@@ -694,6 +742,8 @@ def session_messages_payload(
         updated_at=page.updated_at.isoformat(),
         has_active_turn=active_turn_id is not None,
         active_turn_id=active_turn_id if include_activity else None,
+        pending_output_turn_id=(None if active_turn_id or before is not None
+                                else _pending_output_turn(store, session_id, page.messages)),
         messages=[_session_message_payload(message, include_activity=include_activity) for message in page.messages],
         page=SessionMessagePageInfoPayload(
             start_index=page.start_index,
@@ -706,6 +756,8 @@ def session_messages_payload(
 @router.patch("/sessions/{session_id}", response_model=SessionDetailPayload)
 def update_agent_session(session_id: str, body: SessionUpdateRequest) -> SessionDetailPayload:
     store = _session_store()
+    if _owned_by_bot(store, session_id):
+        raise HTTPException(409, "此会话由对应 Bot 管理")
     session = store.load(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail="session not found")

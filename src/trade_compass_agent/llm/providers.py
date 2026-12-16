@@ -1008,6 +1008,8 @@ class OpenAIChatClient:
                                 private_only = reasoning_started or bool(
                                     getattr(final_delta, "reasoning_content", None) or getattr(final_delta, "reasoning", None))
                                 tail = getattr(chunk.choices[0], "text", None) if raw else getattr(final_delta, "content", None)
+                                if tail and on_delta and not capture_review:
+                                    on_delta(tail)
                                 limit_error = LLMOutputLimitError(output_limit=kwargs.get("max_tokens"),
                                     final_content_chars=sum(map(len, content_parts)) + len(tail or ""),
                                     reasoning_started=private_only)

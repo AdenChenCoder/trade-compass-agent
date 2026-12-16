@@ -496,3 +496,65 @@ def test_nonstream_length_never_returns_callable_arguments(monkeypatch, has_call
     with pytest.raises(expected) as caught:
         client.complete([])
     assert type(caught.value) is expected
+
+
+def test_resumed_turn_uses_persisted_text_and_returns_to_original_history(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from datetime import datetime
+    from uuid import uuid4
+
+    from report_contract_helpers import report_reply
+
+    from trade_compass_agent.runtime.output_recovery import OutputCheckpoint
+    from trade_compass_agent.runtime.session import SessionMessageRecord
+    from trade_compass_agent.web.agent_api import session_messages_payload
+
+    class Client:
+        name = model = "fixture"
+
+        def stream_complete(self, messages, *, tools=None, **kwargs):
+            if response := report_reply(messages):
+                return response
+            assert tools is None
+            assert any(message.content == "这是已保存的前半段。" for message in messages)
+            assert any("isolated receipt" in message.content for message in messages)
+            return ChatCompletion("这是续写的后半段。")
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Client())
+    monkeypatch.setattr(AgentLoop, "_maybe_background_review", lambda *a, **kw: None)
+    loop = AgentLoop.from_config(config)
+    session = loop.session_store.create()
+    turn_id = str(uuid4())
+    task = "继续整理我的原始材料"
+    loop.session_store.append(session, SessionMessageRecord(
+        role="user", content=task, timestamp=datetime.now(), turn_id=turn_id))
+    loop.session_store.append(session, SessionMessageRecord(
+        role="assistant", content="", timestamp=datetime.now(),
+        tool_calls=[{"id": "read", "type": "function", "function": {"name": "get_bars", "arguments": "{}"}}]))
+    loop.session_store.append(session, SessionMessageRecord(
+        role="tool", name="get_bars", tool_call_id="read", content="isolated receipt", timestamp=datetime.now()))
+    checkpoint = OutputCheckpoint.scoped(config.data_dir, f"{session.session_id}:{turn_id}",
+                                         sha256(task.encode()).hexdigest())
+    checkpoint.save("这是已保存的前半段。")
+
+    restarted = AgentLoop.from_config(config)
+    page = session_messages_payload(restarted.session_store, session.session_id, 50, None, include_activity=True)
+    assert page.pending_output_turn_id == turn_id
+    response = restarted.run_turn(task, session_id=session.session_id, turn_id=turn_id, resume_output=True)
+    assert response.summary.split("\n", 1)[0] == "这是已保存的前半段。这是续写的后半段。"
+    page = session_messages_payload(restarted.session_store, session.session_id, 50, None, include_activity=True)
+    assert page.pending_output_turn_id is None
+    assert [(record.role, record.turn_id) for record in page.messages if record.turn_id] == [
+        ("user", turn_id), ("assistant", turn_id),
+    ]
+
+
+
+def test_text_checkpoint_leaves_interrupted_line_for_the_model_to_finish():
+    from trade_compass_agent.runtime.output_recovery import TextContinuation
+
+    progress = TextContinuation()
+    assert progress.add_cutoff("第一段写完。\n第二段写到一半") == "第一段写完。\n"
+    assert progress.add("第二段补齐。") == "第二段补齐。"
+    assert progress.text == "第一段写完。\n第二段补齐。"

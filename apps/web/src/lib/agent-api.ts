@@ -96,6 +96,7 @@ export async function postAgentTurn(
     session_id?: string;
     attachments?: TurnAttachment[];
     stream_key?: string;
+    resume_turn_id?: string;
   },
   options?: { signal?: AbortSignal },
 ): Promise<TurnResponse> {
@@ -159,6 +160,7 @@ export interface AgentSessionDetail {
   messages: SessionMessage[];
   has_active_turn?: boolean;
   active_turn_id?: string | null;
+  pending_output_turn_id?: string | null;
 }
 
 export interface AgentSessionMessagePage extends AgentSessionDetail {

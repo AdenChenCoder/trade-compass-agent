@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from trade_compass_agent.config import AppConfig, load_app_config
-from trade_compass_agent.runtime.exceptions import AttachmentInputError, AgentTurnError, LLMIncompleteResponseError, TruncatedToolCallError, TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import AttachmentInputError, AgentTurnError, LLMIncompleteResponseError, LLMOutputLimitError, TruncatedToolCallError, TurnInterruptedError
 from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
@@ -552,6 +552,7 @@ class AgentLoop:
         session_id: str | None = None,
         attachments: list[dict] | None = None,
         turn_id: str | None = None,
+        resume_output: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
         report_task: str | None = None,
         fresh_context: bool = False,
@@ -583,7 +584,7 @@ class AgentLoop:
                 message,
                 session_id=resolved_session.session_id,
                 attachments=attachments,
-                turn_id=turn_id,
+                turn_id=turn_id, resume_output=resume_output,
                 is_cancelled=cancelled,
                 report_task=report_task,
                 fresh_context=fresh_context,
@@ -596,6 +597,7 @@ class AgentLoop:
         session_id: str | None = None,
         attachments: list[dict] | None = None,
         turn_id: str | None = None,
+        resume_output: bool = False,
         is_cancelled: Callable[[], bool] | None = None,
         report_task: str | None = None,
         fresh_context: bool = False,
@@ -690,6 +692,31 @@ class AgentLoop:
         # Scheduled executions own their evidence and decisions. Keep the full
         # transcript for readers, but do not let a previous run satisfy this one.
         model_history = [] if fresh_context else self.session_store.load_context(session)
+        from hashlib import sha256
+        from trade_compass_agent.runtime.output_recovery import OutputCheckpoint, TextContinuation
+
+        continuation = TextContinuation()
+        receipts = []
+        checkpoint = None
+        if (turn_id and not report_task and not buffer_report and not self.bot_context and not fresh_context
+                and not attachments and not isinstance(client, NativeAgentClient)
+                and not self.capture_task_report_completion):
+            checkpoint = OutputCheckpoint.scoped(self.config.data_dir, f"{session.session_id}:{turn_id}",
+                                                 sha256(enriched.encode()).hexdigest())
+        if resume_output:
+            latest = next((m for m in reversed(session.messages) if m.displayable
+                           and not (m.role == "assistant" and m.tool_calls)), None)
+            if (not checkpoint or not latest or latest.role != "user" or latest.turn_id != turn_id
+                    or latest.content != enriched or not (prefix := checkpoint.load())):
+                raise AgentTurnError("此轮回复已结束或无法继续", status_code=409)
+            continuation.text = prefix
+            receipts = [m for m in session.messages[session.messages.index(latest)+1:]
+                        if m.role == "tool" or (m.role == "assistant" and m.tool_calls)]
+            model_history = list(model_history)
+            for i, record in enumerate(model_history):
+                if record.role == "user" and record.turn_id == turn_id:
+                    model_history = model_history[:i]
+                    break
         history = [m.to_chat_message() for m in model_history]
         if not isinstance(client, NativeAgentClient):
             # A provider switch must retain access to native-uploaded evidence
@@ -715,6 +742,7 @@ class AgentLoop:
             history, model_request, session_state=context.current_session_state(),
         )
 
+        messages.extend(m.to_chat_message() for m in receipts)
         messages.extend(self.initial_tool_messages)
 
         # Phase 0: token budget check — Phase 1 trim (in ContextBuilder) + Phase 2 summarize
@@ -810,6 +838,7 @@ class AgentLoop:
                     )
 
         user_record = SessionMessageRecord(role="user", content=enriched, timestamp=datetime.now(),
+                                           turn_id=turn_id if checkpoint else None,
                                            autonomous_trading_enabled=autonomous_trading_enabled)
 
         sections: list[TurnSection] = []
@@ -818,7 +847,7 @@ class AgentLoop:
         published_response = None
         max_rounds = None if self.bot_context else self.config.agent.max_tool_rounds
         incomplete_reason = ""
-        tool_calls_log: list[tuple[str, str]] = []
+        tool_calls_log: list[tuple[str, str]] = [(m.name, m.content) for m in receipts if m.role == "tool"]
         write_reply = False
 
         def record_tool_effects(name: str, arguments: str, result: str) -> None:
@@ -1066,7 +1095,7 @@ class AgentLoop:
                     user_record.image_paths = [save_image(att.content, att.url, self.config) for att in native_images]
                     messages[-1] = replace(messages[-1], image_paths=list(user_record.image_paths))
                 pending_state = messages[-2] if len(messages) >= 2 and messages[-2].name == SESSION_STATE_NAME else None
-                if pending_state is not None and not any(pending_state is item for item in history):
+                if not resume_output and pending_state is not None and not any(pending_state is item for item in history):
                     # Keep the public transcript and model checkpoint aligned so a
                     # legacy native cursor can resume. The chat API hides this record.
                     self.session_store.append(session, SessionMessageRecord(
@@ -1083,9 +1112,10 @@ class AgentLoop:
                     )
             finally:
                 # Stopping preflight work must not discard the submitted question.
-                self.session_store.append(session, user_record)
+                if not resume_output:
+                    self.session_store.append(session, user_record)
             _check_cancelled()
-            if not session.title:
+            if not resume_output and not session.title:
                 user_count = sum(1 for item in session.messages if item.role == "user" and item.name != SESSION_STATE_NAME)
                 if user_count == 1:
                     if self.config.agent.llm_session_titles:
@@ -1122,15 +1152,17 @@ class AgentLoop:
                     raise BotCheckpoint(tool_calls_log, self.bot_context.action)
             rounds = () if native else count() if max_rounds is None else range(max_rounds)
             retried_truncated_batch = False
+            text_retries = 0
+            qwen = is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))
             for _round in rounds:
                 _check_cancelled()
                 api_rounds_used += 1
                 is_last_round = max_rounds is not None and _round == max_rounds - 1
-                answer_only = write_reply or (is_last_round and streamable_reply)
+                answer_only = bool(continuation.text) or write_reply or (is_last_round and streamable_reply)
                 request_tools = None if answer_only else tool_schemas
                 # Keep the scope reminder next to the large receipt for inference only.
                 # Count it in the request budget without saving it as a user turn.
-                suffix = []
+                suffix = continuation.request() if continuation.text else []
                 if (not answer_only and self.capture_task_report_completion and tool_calls_log
                         and tool_calls_log[-1][0] == "batch_get_bars"):
                     suffix.append(ChatMessage(role="user", content=_BATCH_REPORT_GUIDANCE))
@@ -1147,11 +1179,17 @@ class AgentLoop:
                     show_turn_activity and request_tools
                 )
 
+                pieces = []
+                possible_marker = qwen
                 def _on_delta(chunk: str) -> None:
-                    nonlocal final_text
+                    nonlocal possible_marker, final_text
+                    pieces.append(chunk)
+                    if possible_marker and chunk.strip() and len(pieces) == 1:
+                        possible_marker = chunk.lstrip().startswith("<")
                     if stream_partial_answer or not show_turn_activity:
                         final_text += chunk
-                    answer_delta(chunk)
+                    if not continuation.text and not possible_marker:
+                        answer_delta(chunk)
 
                 if answer_only:
                     suffix.append(ChatMessage(role="user", content=_REPLY_INSTRUCTION))
@@ -1169,11 +1207,40 @@ class AgentLoop:
                         raise
                     retried_truncated_batch = True
                     continue
+                except LLMOutputLimitError:
+                    _check_cancelled()
+                    partial = "".join(pieces)
+                    if (not checkpoint or not partial.strip() or "<tool_call" in partial
+                            or "DSML" in partial or not continuation.add_cutoff(partial)):
+                        raise
+                    checkpoint.save(continuation.text)
+                    if is_last_round or text_retries >= 2:
+                        raise AgentTurnError("回复尚未完成，可继续回复")
+                    text_retries += 1
+                    final_text = ""
+                    streamed_answer = False
+                    continue
                 except LLMIncompleteResponseError:
+                    if continuation.text:
+                        raise
                     final_text = ""
                     break
                 _check_cancelled()
                 effective_tool_calls = completion.tool_calls
+                if qwen and not effective_tool_calls and re.fullmatch(
+                        r"\s*<tool_call>\s*<function=prepare_chat_reply>\s*</function>\s*</tool_call>(?:\s*null)?\s*",
+                        completion.content or ""):
+                    if answer_only or is_last_round:
+                        raise AgentTurnError("模型未返回可交付的回复")
+                    final_text = ""
+                    write_reply = True
+                    continue
+                if continuation.text:
+                    if (effective_tool_calls or not (completion.content or "").strip()
+                            or "<tool_call" in completion.content or _DSML_BLOCK_RE.search(completion.content)
+                            or not continuation.add(completion.content)):
+                        raise AgentTurnError("未收到续写正文，可继续回复")
+                    completion = replace(completion, content=continuation.text)
                 if not effective_tool_calls and completion.content and not is_last_round and not answer_only:
                     cleaned, dsml_calls = _parse_dsml_tool_calls(completion.content)
                     valid_names = {
@@ -1573,6 +1640,8 @@ class AgentLoop:
                     activity=saved_activity,
                 ),
             )
+            if checkpoint and continuation.text:
+                checkpoint.clear()
             if show_turn_activity:
                 if not streamed_answer:
                     self._emit("delta", {"text": final_text, "final": True})
@@ -1625,6 +1694,11 @@ class AgentLoop:
             )
             return response
         except (TurnInterruptedError, LLMExecutionCancelled, TimeoutError) as exc:
+            if checkpoint and continuation.text:
+                if is_cancelled and is_cancelled() and not (health and health.stalled.is_set()):
+                    checkpoint.clear()
+                else:
+                    raise AgentTurnError("回复中断，可继续回复", status_code=504) from exc
             if isinstance(exc, TimeoutError) or (health is not None and health.stalled.is_set()):
                 summary = "任务等待超时，已有记录已保留。"
                 if published_response is None:
@@ -1679,6 +1753,8 @@ class AgentLoop:
             )
             return response
         except Exception as exc:
+            if checkpoint and continuation.text:
+                raise
             if self.bot_context:
                 from trade_compass_agent.bots.context import BotCheckpoint
                 from trade_compass_agent.runtime.exceptions import ModelRateLimited
