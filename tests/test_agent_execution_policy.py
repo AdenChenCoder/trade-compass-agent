@@ -558,5 +558,6 @@ def test_text_checkpoint_leaves_interrupted_line_for_the_model_to_finish():
 
     progress = TextContinuation()
     assert progress.add_cutoff("第一段写完。\n第二段写到一半") == "第一段写完。\n"
-    assert progress.add("第二段补齐。") == "第二段补齐。"
+    assert progress.request()[-1].content.endswith(progress.text)
+    assert progress.add("\n第二段补齐。") == "第二段补齐。"
     assert progress.text == "第一段写完。\n第二段补齐。"
