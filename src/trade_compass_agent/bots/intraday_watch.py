@@ -189,11 +189,18 @@ def resume(db, work, stamp):
     return True
 
 
-def resume_observation(db, bot, previous):
+def resume_observation(db, bot):
     def enabled(lifecycle, spec):
-        return lifecycle == "active" and spec["autonomy_enabled"] and spec["capabilities"]["market_data"]
+        return (lifecycle == "active" and spec.get("autonomy_enabled", True)
+                and spec.get("capabilities", {}).get("market_data", True))
 
-    if not enabled(bot["lifecycle"], bot["spec"]) or enabled(previous["lifecycle"], previous["spec"]):
+    if not enabled(bot["lifecycle"], bot["spec"]):
+        return
+    # Schema migrations also save records owned by other accounts. Compare
+    # against the same persisted owner, independent of the initiating session.
+    previous = db.execute("SELECT lifecycle,spec FROM bots WHERE id=? AND owner_id=?",
+                          (bot["id"], bot["owner_id"])).fetchone()
+    if enabled(previous["lifecycle"], json.loads(previous["spec"])):
         return
     # Do not backfill signals from before the current authorization window.
     db.execute(

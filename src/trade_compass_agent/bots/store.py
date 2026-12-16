@@ -569,12 +569,11 @@ class BotService:
             return self._bot(db, bot_id)
 
     def _save_bot(self, db, bot):
-        previous = self._bot(db, bot["id"])
         bot["revision"] += 1
         bot["updated_at"] = now()
         from trade_compass_agent.bots.intraday_watch import resume_observation
 
-        resume_observation(db, bot, previous)
+        resume_observation(db, bot)
         db.execute(
             "UPDATE bots SET revision=?,lifecycle=?,spec=?,updated_at=? WHERE id=?",
             (bot["revision"], bot["lifecycle"], encode(bot["spec"]), bot["updated_at"], bot["id"]),
