@@ -666,6 +666,13 @@ def test_lot_feedback_survives_restart_and_never_authorizes_an_order(scene):
     resumed = reopened.claim("work")
     context = BotRuntimeContext(reopened, resumed)
     assert "invalid_order_card" in build_prompt(context, reopened.execution_checkpoint(resumed))
+    misdirected = {**proposal, "work_id": uuid4().hex, "order": {**proposal["order"], "quantity": 100}}
+    conflict = context.execute("bot_decide", misdirected, stack)
+    assert json.loads(conflict)["code"] == "scope_violation" and context.action is None
+    reopened.checkpoint(resumed, [("bot_decide", raw), ("bot_decide", conflict)])
+    reopened = BotService(config.data_dir, config.memory_dir)
+    resumed = reopened.claim("work")
+    context = BotRuntimeContext(reopened, resumed)
     for change in ({"symbol": "600519"}, {"side": "sell"}, {"account": "mid_term"}):
         changed = {**proposal, "order": {**proposal["order"], "quantity": 100, **change}}
         assert json.loads(context.execute("bot_decide", changed, stack))["code"] == "order_identity_changed"
@@ -707,3 +714,37 @@ def test_default_stack_checks_exchange_before_execution_quote(tmp_path, monkeypa
     monkeypatch.setattr(portfolio, "_market_now", lambda: now + timedelta(minutes=1))
     assert portfolio.read_execution_quote(market, symbol)[0] == 10
     assert calls == [(suspensions.stock_exchange(symbol), symbol)] * 2
+
+
+@pytest.mark.parametrize("defect", ["different_work", "study"])
+def test_order_proposal_rejects_foreign_targets_and_study_before_preparing_a_card(scene, defect):
+    import json
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    service, config, bot, _ = scene
+    request = "请先准备一张模拟订单卡，等我确认。"
+    sent = service.send(bot, MessageInput(request_id=uuid4().hex, content=request))
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="模拟方案", objective=request))
+    worker = service.claim("work")
+    context = BotRuntimeContext(service, worker)
+    registry = ToolRegistry(MarketStack.from_config(config), bot_context=context, memory_actor="bot")
+    order = dict(symbol="000001", quantity=100, side="buy", account="short_stock", rationale="模拟核对",
+                 price_min=9.9, price_max=10.1)
+    action = dict(kind="propose_order", order=order, work_id=worker["work"]["id"])
+    if defect == "different_work":
+        invalid = {**action, "work_id": uuid4().hex}
+        code = "scope_violation"
+    else:
+        item = dict(id="claim", statement=request, quote=request, source_id=sent["source_ids"][0],
+                    testability="source_check", assessment="insufficient", reason="缺少数据")
+        invalid = {**action, "study": dict(title="笔记", claims=[item])}
+        code = "invalid_order_card"
+    result = json.loads(registry.execute("bot_decide", invalid))
+    assert result["code"] == code and result["execution"] == "not_applied" and context.action is None
+    assert not service.snapshot(bot)["attentions"] and not service.snapshot(bot)["artifacts"]
+    assert json.loads(registry.execute("bot_decide", action))["state"] == "proposed"
+    service.finish(worker, context.action, config=config)
+    view = BotService(config.data_dir, config.memory_dir).snapshot(bot)
+    card, = view["attentions"]
+    assert card["state"] == "open" and card["work_id"] == worker["work"]["id"]
+    assert not view["artifacts"] and not ledger(config)

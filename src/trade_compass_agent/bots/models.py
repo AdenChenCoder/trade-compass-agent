@@ -582,7 +582,7 @@ class ResearchReviewFocus(Contract):
 
 
 class WorkReference(Contract):
-    quote: str | None = Field(default=None, min_length=1, max_length=160, description="修改工作时填写用户原话")
+    quote: str | None = Field(default=None, min_length=1, max_length=160, description="只摘录用户本轮指明这项工作的名称或主题原词，不要包含修改要求")
     revision: int = Field(ge=1)
 
 

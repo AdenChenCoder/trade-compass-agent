@@ -247,11 +247,14 @@ def test_target_must_be_named_before_disclosing_revision_and_still_open_at_commi
     proposal = dict(kind="revise_work", work_id=work["id"])
     wrong = decide({**proposal, "work_reference": {"quote": "库存", "revision": 2}})
     rejected(context, wrong, "scope_violation")
-    assert "revision" not in wrong
+    assert "revision" not in wrong and "work_reference" not in wrong
+    full = decide({**proposal, "work_reference": {"quote": "把运价改成每周复查。", "revision": 1}})
+    rejected(context, full, "scope_violation")
     stale = decide({**proposal, "work_reference": {"quote": "运价", "revision": 2}})
     rejected(context, stale, "stale_work_revision")
     assert stale["revision"] == 1
-    proposal["work_reference"] = {"quote": "运价", "revision": 1}
+    assert stale["work_reference"] == {"quote": "运价", "revision": 1}
+    proposal["work_reference"] = stale["work_reference"]
     assert decide(proposal)["state"] == "proposed"
     service.control(bot, ControlInput(request_id=uuid4().hex, action="stop_work", target_id=work["id"],
                                      expected_revision=service.get(bot)["revision"]))
@@ -306,3 +309,22 @@ def test_study_recovery_cannot_replay_operations_or_loop(scene, monkeypatch, rea
         assert json.loads(checkpoint).get("stage") != "tools"
         assert db.execute("SELECT count(*) FROM bot_operations").fetchone()[0] == int(reason == "prior_operation")
     assert not restarted.snapshot(bot)["artifacts"]
+
+
+def test_memory_reference_must_be_the_current_message_even_when_an_earlier_quote_matches(scene):
+    cfg, service, bot = scene
+    preference = "只看季度合计"
+    prior = send(service, bot, preference)
+    service.finish(service.claim("coordinate"), Action(kind="reply", text="好。"))
+    current = send(service, bot, "请记住：" + preference, sources=[{"name": "口径", "content": preference}])
+    claim = service.claim("coordinate")
+    context, decide = actor(cfg, service, claim)
+    for source in (uuid4().hex, prior["source_ids"][0], current["source_ids"][1]):
+        rejected(context, decide(dict(kind="remember", memory_quote=preference, memory_source_id=source)),
+                 "invalid_evidence")
+    assert not service.snapshot(bot)["memory"]
+    assert decide(dict(kind="remember", memory_quote=preference,
+                       memory_source_id=current["source_ids"][0]))["state"] == "proposed"
+    service.finish(claim, context.action)
+    memory, = BotService(cfg.data_dir, cfg.memory_dir).snapshot(bot)["memory"]
+    assert preference in memory.values()

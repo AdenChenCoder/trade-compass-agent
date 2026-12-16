@@ -2767,21 +2767,25 @@ class BotService:
             raise BotError("work_closed", "这项工作已结束")
         if for_work(db, work["id"]):
             raise BotError("delegation_scope", "这项委派只能按你同意的范围继续。", 403)
+        current = None
         if not linked:
             if not action.work_reference:
                 raise BotError("missing_work_revision", "请提供工作名称和当前版本", 422)
             # Only disclose the latest revision after binding the user's own words.
             current = action.work_reference.model_copy(update={"revision": work["revision"]})
             if not handoff.work_named_by_user(db, bot_id, event, current, work["id"]):
-                raise BotError("scope_violation", "请向用户确认要调整的工作。")
-        return work
+                raise BotError("scope_violation", "请只引用用户指明工作的原词。如果名称不能唯一匹配，请向用户确认。")
+        return work["revision"], current
 
     def validate_memory_source(self, db, claim, action):
         bot, event = claim["bot"], claim["event"]
-        if not bot["spec"]["capabilities"]["private_memory"] or not event or event["kind"] != "user_message" or action.memory_source_id not in event["payload"].get("source_ids", []):
+        if not bot["spec"]["capabilities"]["private_memory"] or not event or event["kind"] != "user_message":
             raise BotError("scope_violation", "记忆需要当前用户输入，且已开启私有记忆")
+        sources = event["payload"].get("source_ids", [])
+        if not sources or action.memory_source_id != sources[0]:
+            raise BotError("invalid_evidence", "请使用当前用户消息的原文编号", 422)
         source = self._owned(db, "bot_sources", bot["id"], action.memory_source_id)
-        if source["id"] != event["payload"]["source_ids"][0] or action.memory_quote not in self._read_verified(source):
+        if action.memory_quote not in self._read_verified(source):
             raise BotError("invalid_evidence", "记忆原文不属于当前用户消息")
 
     @staticmethod

@@ -91,7 +91,7 @@ class BotRuntimeContext:
     @cached_property
     def rejected_order(self):
         feedback = self.proposal_feedback(self.service.execution_checkpoint(self.claim))
-        if feedback.get("code") in {"invalid_order_card", "order_identity_changed"}:
+        if feedback.get("code") in {"invalid_order_card", "order_identity_changed", "scope_violation"}:
             return feedback.get("order")
         return None
 
@@ -608,11 +608,14 @@ class BotRuntimeContext:
                             bot = self.service._bot(db, self.claim["bot"]["id"])
                             self.service.validate_responsibility_proposal(db, bot, action.responsibility)
                         else:
-                            work = self.service.revision_target(db, self.claim, action)
-                            if action.work_reference and action.work_reference.revision != work["revision"]:
-                                return encode({"code": "stale_work_revision", "execution": "not_applied", "tool": name,
-                                               "work_id": action.work_id, "revision": work["revision"],
-                                               "message": "工作版本已更新，请核对后重新提交。"})
+                            revision, reference = self.service.revision_target(db, self.claim, action)
+                            if action.work_reference and action.work_reference.revision != revision:
+                                feedback = {"code": "stale_work_revision", "execution": "not_applied", "tool": name,
+                                            "work_id": action.work_id, "revision": revision,
+                                            "message": "工作版本已更新，请先核对变更。仍需修订时沿用已核对的工作编号和名称引用。"}
+                                if reference:
+                                    feedback["work_reference"] = reference.model_dump()
+                                return encode(feedback)
                 except BotError as exc:
                     return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if action.kind in {"remember", "schedule_wakeup"}:
@@ -657,6 +660,11 @@ class BotRuntimeContext:
                 if self.rejected_order and identity != self.rejected_order:
                     return encode({"code": "order_identity_changed", "order": self.rejected_order,
                                    "error": "数量修正不能改变原证券、账户或方向。", "execution": "not_applied", "tool": name})
+                if action.study or (action.work_id and action.work_id != self.claim["work"]["id"]):
+                    code, error = (("invalid_order_card", "拟单和研究归档需要分别提交。") if action.study
+                                   else ("scope_violation", "拟单只能关联当前工作，请核对工作编号。"))
+                    return encode({"code": code, "error": error, "execution": "not_applied", "tool": name,
+                                   **({"order": self.rejected_order} if self.rejected_order else {})})
                 try:
                     validate_order_quantity(stack, action.order)
                 except BotError:
