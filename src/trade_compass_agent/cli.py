@@ -357,7 +357,7 @@ def run_notifications_test() -> None:
         Notification(
             channel="manual",
             title="测试通知",
-            message="Trade Compass 通知链路正常。",
+            message="Norel 通知链路正常。",
             severity="info",
         )
     )
@@ -366,7 +366,7 @@ def run_notifications_test() -> None:
 
 def run_scheduler_start() -> None:
     scheduler = TickScheduler()
-    print("Starting Trade Compass scheduler. Press Ctrl+C to stop.")
+    print("Starting Norel scheduler. Press Ctrl+C to stop.")
     for job in scheduler.list_jobs():
         print(f"  - {job.id}: {job.schedule}")
     scheduler.start_blocking()
@@ -841,7 +841,7 @@ def run_serve(
             print("  pnpm --dir apps/web dev")
             print("  (proxies /api/* to this server; UI at http://127.0.0.1:3000/agent)")
     else:
-        print(f"Trade Compass: {url}/agent")
+        print(f"Norel: {url}/agent")
 
     import uvicorn
 
@@ -894,7 +894,7 @@ def run_setup(*, force: bool = False, interactive: bool | None = None) -> None:
     invalidate_config_cache()
     config = load_app_config(config_path)
     ensure_runtime_dirs(settings_from_config(config))
-    print("Trade Compass setup complete")
+    print("Norel setup complete")
     print(f"  config: {config_path}")
     print(f"  env:    {env_path}")
     print(f"  data:   {config.data_dir}")

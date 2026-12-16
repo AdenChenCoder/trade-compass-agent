@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>交易罗盘</string>
+	<string>Norel</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -30,7 +30,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>扫描电脑上的二维码，连接你的交易罗盘。</string>
+	<string>扫描电脑上的二维码，连接你的 Norel。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接同一网络中的电脑，同步会话与任务消息。</string>
 	<key>UIApplicationSceneManifest</key>

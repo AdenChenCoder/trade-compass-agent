@@ -7,7 +7,7 @@ import '../../shared/appearance.css';
 import './style.css';
 initializeAppearance();
 const root = createRoot(document.getElementById('root')!);
-root.render(<div className="app-startup" role="status">正在打开交易罗盘…</div>);
+root.render(<div className="app-startup" role="status">正在打开 Norel…</div>);
 void prepareStartupUpdate().then(reload => {
   if (reload) location.reload();
   else root.render(<React.StrictMode><App /></React.StrictMode>);

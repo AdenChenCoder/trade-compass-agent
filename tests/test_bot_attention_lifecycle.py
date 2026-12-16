@@ -201,9 +201,9 @@ def test_external_reminders_keep_private_details_in_the_workbench(client, tmp_pa
     assert any(message["message_id"] == f"result:{card['run_id']}" for message in latest["messages"])
 
     assert [host for host, _ in received] == ["feishu.test", "wecom.test"] * (1 if deferred else 2)
-    decision_title = "交易罗盘 · 待你决定"
+    decision_title = "Norel · 待你决定"
     decision_body = "投资幕僚有一项待你决定的事项，请在已配对的手机或桌面端「我的 Bot」处理。"
-    update_title = "交易罗盘 · 进展更新"
+    update_title = "Norel · 进展更新"
     update_body = "投资幕僚有一条新消息，请在已配对的手机或桌面端「我的 Bot」查看。"
     expected = [(update_title, update_body)]
     if not deferred:
@@ -310,7 +310,7 @@ def test_im_reminder_only_uses_configured_recipients(client, tmp_path, monkeypat
         view = client.get(path).json()
         assert sum(card["state"] == "open" for card in view["attentions"]) == number
         assert len(webhooks) == received_before + 1
-        assert webhooks[-1]["title"] == "交易罗盘 · 待你回复" and webhooks[-1]["metadata"] == {}
+        assert webhooks[-1]["title"] == "Norel · 待你回复" and webhooks[-1]["metadata"] == {}
         assert "仅在工作台" not in webhooks[-1]["content"]
         assert pushes == [
             (configured_chat, f"**{webhook['title']}**\n\n{webhook['content']}")

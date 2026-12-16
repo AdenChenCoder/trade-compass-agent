@@ -37,9 +37,9 @@ self.addEventListener('push', event => {
     try { payload = event.data?.json() || {}; } catch { /* Always show a visible notification. */ }
     const attention = payload.kind === 'bot_attention' && /^[a-f0-9]{32}$/.test(payload.id);
     const task = payload.kind === 'task';
-    const title = attention ? '交易罗盘 Bot 消息' : task ? '交易罗盘任务消息' : '交易罗盘连接测试';
-    const body = attention ? '投资幕僚有一条新消息。打开交易罗盘查看。'
-      : task ? '电脑有一条新的任务结果。打开交易罗盘查看。' : '这是你的电脑发送的测试通知。点击返回交易罗盘。';
+    const title = attention ? 'Norel Bot 消息' : task ? 'Norel 任务消息' : 'Norel 连接测试';
+    const body = attention ? '投资幕僚有一条新消息。打开 Norel 查看。'
+      : task ? '电脑有一条新的任务结果。打开 Norel 查看。' : '这是你的电脑发送的测试通知。点击返回 Norel。';
     await self.registration.showNotification(title, {
       body,
       icon: './icon-192.png', tag: /^[a-f0-9]{32}$/.test(payload.id) ? payload.id : 'compass-test',

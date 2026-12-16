@@ -1,7 +1,7 @@
 # Privacy
 
-Trade Compass Agent is a local-first, single-user application. It does not
-provide a hosted Trade Compass account, and the application contains no
+Norel is a local-first, single-user application. It does not
+provide a hosted Norel account, and the application contains no
 first-party telemetry or analytics client.
 
 Local-first does not mean offline. Data leaves the machine when a feature that
@@ -57,7 +57,7 @@ should not receive into prompts, rules, memory, Skills, URLs, or attachments.
 
 ## Retention and deletion
 
-Trade Compass does not automatically upload local state. Session cleanup may
+Norel does not automatically upload local state. Session cleanup may
 prune scheduler sessions, but ordinary user sessions and memory remain until
 the user deletes or replaces them through the product or removes the
 corresponding local state.

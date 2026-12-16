@@ -146,7 +146,7 @@ export function MobileConnection() {
       </div>)}
       {showPairing ? <div className="grid gap-7 py-2 sm:grid-cols-[196px_1fr] sm:items-center">
         <div className="mx-auto flex h-[196px] w-[196px] items-center justify-center rounded-2xl border bg-white p-2">
-          {valid ? <img src={qr} width={180} height={180} alt="用手机相机扫描，打开交易罗盘并申请配对" />
+          {valid ? <img src={qr} width={180} height={180} alt="用手机相机扫描，打开 Norel 并申请配对" />
             : <div className="flex flex-col items-center gap-4 text-muted-foreground"><QrCode className="h-12 w-12" strokeWidth={1.2} /><Button size="sm" disabled={busy} onClick={() => void act(invite)}>{invitation ? "重新生成二维码" : "生成配对二维码"}</Button></div>}
         </div>
         <div className="min-w-0"><h3 className="text-lg font-semibold tracking-tight">扫一扫，连接这台电脑</h3>
@@ -168,7 +168,7 @@ export function MobileConnection() {
       </div> : null}
       {ready ? <div className="space-y-3 border-t pt-4">
         {unstable ? <p role="status" className="text-xs text-amber-700 dark:text-amber-400">部分连接暂时不可用。如果手机未能连接，请稍后重试。</p> : null}
-        <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-muted-foreground">使用时，请保持电脑开机并运行交易罗盘。</p><Button size="sm" variant="ghost" className="h-8 text-xs text-muted-foreground" disabled={busy} onClick={() => void act(() => enable(false))}>关闭连接</Button></div>
+        <div className="flex flex-wrap items-center justify-between gap-3"><p className="text-xs text-muted-foreground">使用时，请保持电脑开机并运行 Norel。</p><Button size="sm" variant="ghost" className="h-8 text-xs text-muted-foreground" disabled={busy} onClick={() => void act(() => enable(false))}>关闭连接</Button></div>
         <details className="group text-xs text-muted-foreground"><summary className="flex w-fit cursor-pointer list-none items-center gap-1 py-1"><ChevronRight className="h-3 w-3 group-open:rotate-90" />连接遇到问题？</summary>
           <div className="mt-3 space-y-3 border-l pl-4">
             {valid ? <Button variant="outline" size="sm" onClick={() => void act(async () => { await navigator.clipboard.writeText(invitation); setCopied(true); })}><Copy className="mr-2 h-3 w-3" />{copied ? "已复制" : "复制配对链接"}</Button> : null}

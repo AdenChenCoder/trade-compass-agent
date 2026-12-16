@@ -1,6 +1,6 @@
 # Configuration
 
-Trade Compass keeps installed-application state separate from package files.
+Norel keeps installed-application state separate from package files.
 
 ```text
 ~/.trade-compass/
@@ -90,7 +90,7 @@ request confirms availability. Changes apply to subsequent tasks.
 
 Saving connection settings retains the first previous configuration beside
 the active YAML as `*.llm-backup.yaml`. To recover, stop new tasks, restore that
-file to the active config path, and restart Trade Compass. History and memory
+file to the active config path, and restart Norel. History and memory
 are not migrated or removed by a connection change.
 Previously selected models, credential environment-variable names and executable paths are retained per provider under `llm_connections`, so switching back can
 reuse them. Secret values continue to live in the existing credential stores.
@@ -104,7 +104,7 @@ available, and an upgrade does not change the selected provider.
 
 Select **Codex** in Settings → Agent connection, or run
 `trade-compass setup`. API providers and local models remain available.
-The agent runs on the computer hosting Trade Compass; inference can still use
+The agent runs on the computer hosting Norel; inference can still use
 cloud services and the account's allowance. Connection checks inspect local
 authentication only; they do not prove model availability or remaining quota.
 
@@ -137,7 +137,7 @@ have access to the same executable and credential store as the signed-in user.
 
 The native agent owns reasoning and tool iteration. Business tools, trade
 authorization, human rules, memory governance and visible history stay under
-Trade Compass control. The adapter also handles text-only support calls and
+Norel control. The adapter also handles text-only support calls and
 specialists, so selecting a native agent does not require a second API key for
 those paths. An independently configured vision provider still uses its own
 credentials for `image_analyze` and chart-analysis tools. Codex chat image attachments
@@ -247,7 +247,7 @@ lms server start
 lms load qwen3.8-27b --context-length 131072 --identifier qwen3.8-27b
 ```
 
-Keep the model loaded while using Trade Compass. Local providers do not need API
+Keep the model loaded while using Norel. Local providers do not need API
 keys; the setup wizard defaults to this LM Studio model as well. The Ollama
 provider remains available as an optional alternative.
 

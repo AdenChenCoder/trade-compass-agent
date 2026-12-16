@@ -22,7 +22,7 @@ fail() {
 
 show_help() {
   cat <<'EOF'
-Trade Compass Agent 安装器
+Norel 安装器
 
 用法：
   sh install.sh
@@ -73,7 +73,7 @@ uv_version="${TRADE_COMPASS_UV_VERSION:-$TRADE_COMPASS_DEFAULT_UV_VERSION}"
 uv_installer_url="${TRADE_COMPASS_UV_INSTALLER_URL:-https://astral.sh/uv/${uv_version}/install.sh}"
 uv_installer_sha256="${TRADE_COMPASS_UV_INSTALLER_SHA256:-}"
 
-printf '\n正在安装 Trade Compass Agent…\n'
+printf '\n正在安装 Norel…\n'
 
 uv_bin="$(command -v uv || true)"
 if [ -z "$uv_bin" ]; then
@@ -125,7 +125,7 @@ installed_version="$("$trade_compass_bin" --version)"
 
 printf '\n'
 printf '╭──────────────────────────────────────────────╮\n'
-printf '│  欢迎使用 Trade Compass Agent（交易罗盘）   │\n'
+printf '│  欢迎使用 Norel                              │\n'
 printf '╰──────────────────────────────────────────────╯\n'
 printf '\n安装成功：%s\n' "$installed_version"
 

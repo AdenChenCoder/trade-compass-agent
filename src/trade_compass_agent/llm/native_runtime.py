@@ -30,7 +30,7 @@ def prepare_native_runtime(data_dir: Path, conversation=None, *, check=None) -> 
     source = host_codex_home()
     runtime = (data_dir / "native_agents" / "codex-runtime").resolve()
     if source == runtime:
-        raise AgentUnavailableError("Codex 用户目录与交易罗盘运行目录相同，请分别配置。")
+        raise AgentUnavailableError("Codex 用户目录与 Norel 运行目录相同，请分别配置。")
     try:
         settings = tomllib.loads((source / "config.toml").read_text())
     except FileNotFoundError:

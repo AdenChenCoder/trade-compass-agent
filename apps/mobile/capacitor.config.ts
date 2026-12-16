@@ -2,7 +2,7 @@ import type { CapacitorConfig } from '@capacitor/cli';
 
 const config: CapacitorConfig = {
   appId: 'com.tradecompass.mobile.dev',
-  appName: '交易罗盘',
+  appName: 'Norel',
   webDir: 'dist',
   ios: { contentInset: 'never' },
 };

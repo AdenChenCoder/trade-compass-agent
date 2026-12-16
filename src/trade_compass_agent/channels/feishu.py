@@ -77,7 +77,7 @@ class FeishuWebhookAdapter(ChannelAdapter):
             "msg_type": "interactive",
             "card": {
                 "header": {
-                    "title": {"tag": "plain_text", "content": message.title or "交易罗盘"},
+                    "title": {"tag": "plain_text", "content": message.title or "Norel"},
                     "template": self._severity_color(message.severity),
                 },
                 "elements": [

@@ -53,7 +53,7 @@ test('phone keeps creating real computer sessions while preserving existing conv
         const connectionRequest = phone.waitForRequest('**/mobile/v1/browser/connection');
         const pairingRequest = phone.waitForRequest('**/mobile/v1/pairing/status');
         await phone.reload(); await connectionRequest;
-        await expect(phone.getByRole('status', { name: '', exact: true })).toHaveText('正在打开交易罗盘…');
+        await expect(phone.getByRole('status', { name: '', exact: true })).toHaveText('正在打开 Norel…');
         await expect(phone.locator('.app-shell')).toHaveCount(0);
         releaseConnection(); await pairingRequest;
         if (!cachedHistory) await expect(phone.locator('.app-shell')).toHaveCount(0);

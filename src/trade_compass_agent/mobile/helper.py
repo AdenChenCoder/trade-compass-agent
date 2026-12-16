@@ -34,7 +34,7 @@ def helper_binary(directory: Path) -> Path:
                 or not isinstance(size, int) or not 0 < size <= 128 * 1024 * 1024):
             raise ValueError("invalid helper manifest")
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise RuntimeError("当前安装缺少有效的手机连接组件，请更新或重新安装交易罗盘") from exc
+        raise RuntimeError("当前安装缺少有效的手机连接组件，请更新或重新安装 Norel") from exc
     private_directory(directory)
     private_directory(directory / "bin")
     destination = directory / "bin" / digest
@@ -70,7 +70,7 @@ def helper_binary(directory: Path) -> Path:
             finally:
                 temporary.unlink(missing_ok=True)
     except (OSError, ValueError, KeyError, EOFError) as exc:
-        raise RuntimeError("手机连接组件校验未通过，请重新安装交易罗盘后重试") from exc
+        raise RuntimeError("手机连接组件校验未通过，请重新安装 Norel 后重试") from exc
     return executable
 
 

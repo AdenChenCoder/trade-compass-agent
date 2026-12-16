@@ -91,7 +91,7 @@ it.each([false, true])('never renders pairing while a returning device is loadin
   observer.observe(element, { childList: true, subtree: true });
   try {
     await act(async () => root.render(createElement(App))); await settle();
-    expect(element.textContent).toContain('正在打开交易罗盘');
+    expect(element.textContent).toContain('正在打开 Norel');
     expect(element.querySelector('.app-shell')).toBeNull();
     await act(async () => connectionReply(Response.json(computer))); await settle();
     expect(element.querySelector('.connect-view')).toBeNull();

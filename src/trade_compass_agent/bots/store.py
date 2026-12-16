@@ -1286,13 +1286,13 @@ class BotService:
             kind = self._reminder_kind(bot_id, attention_id) if bot_id and attention_id else None
             if kind == "question":
                 text = "投资幕僚有个问题等你回复，请在已配对的手机或桌面端「我的 Bot」查看。"
-                title = "交易罗盘 · 待你回复"
+                title = "Norel · 待你回复"
             elif kind in {*HUMAN_APPROVAL_KINDS, "order_card"}:
                 text = "投资幕僚有一项待你决定的事项，请在已配对的手机或桌面端「我的 Bot」处理。"
-                title = "交易罗盘 · 待你决定"
+                title = "Norel · 待你决定"
             else:
                 text = "投资幕僚有一条新消息，请在已配对的手机或桌面端「我的 Bot」查看。"
-                title = "交易罗盘 · 进展更新"
+                title = "Norel · 进展更新"
             send_bot_reminder(ChannelMessage(title=title, content=text, severity="info"))
         except Exception as exc:
             logger.debug("IM reminder skipped: %s", exc)

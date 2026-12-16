@@ -62,7 +62,7 @@ export function AgentConnection() {
           </div>
         </div>
         {native ? <p className="text-sm text-muted-foreground">
-          Agent 在运行交易罗盘的电脑上执行，推理可能使用云端服务及账户额度。
+          Agent 在运行 Norel 的电脑上执行，推理可能使用云端服务及账户额度。
           首次使用请在该电脑运行 <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">codex login</code>。
         </p> : null}
         <div className="flex flex-wrap gap-2">

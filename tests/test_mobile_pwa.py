@@ -158,8 +158,8 @@ def test_bot_worker_delivers_current_attention_or_result_without_stale_reminders
     if case in {"pending", "outcome"}:
         assert len(deliveries) == 1
         (payload, headers), = deliveries
-        assert payload == {"id": payload["id"], "kind": "bot_attention", "title": "交易罗盘 Bot 消息",
-                           "body": "投资幕僚有一条新消息。打开交易罗盘查看。"}
+        assert payload == {"id": payload["id"], "kind": "bot_attention", "title": "Norel Bot 消息",
+                           "body": "投资幕僚有一条新消息。打开 Norel 查看。"}
         assert headers["Topic"] == payload["id"]
         assert last["last_task"]["status"] == "accepted" and last["last_task"]["received_at"] is None
         if case == "pending":
@@ -429,6 +429,8 @@ def test_browser_pairing_cookie_history_restart_and_revoke(pwa):
     config, identity, devices, browser, local = pwa
     assert browser.get('/phone/').status_code == 200
     manifest = browser.get('/phone/manifest.webmanifest').json()
+    assert manifest['name'] == manifest['short_name'] == 'Norel'
+    assert manifest['id'] == manifest['scope'] == './'
     assert manifest['display'] == 'standalone'
     assert manifest['start_url'] == './'
     assert browser.get('/phone/sw.js').headers['cache-control'] == 'no-store'
@@ -522,7 +524,7 @@ def test_real_webpush_encryption_acceptance_ack_and_revocation(pwa, monkeypatch)
     response = local.post(endpoint)
     assert response.json()['status'] == 'accepted'
     assert len(sent) == 1
-    assert sent[0]['title'] == '交易罗盘连接测试'
+    assert sent[0]['title'] == 'Norel 连接测试'
     state = browser.get('/mobile/v1/push').json()
     assert state['last_test']['received_at'] is None
     assert browser.post('/mobile/v1/push/received', json={'id': sent[0]['id']}, headers=HEADERS).status_code == 200

@@ -1,4 +1,4 @@
-# Trade Compass Agent（交易罗盘）
+# Norel
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-005571?logo=fastapi)](https://fastapi.tiangolo.com/)
@@ -11,9 +11,9 @@
 
 **一个专为 A 股市场打造的本地优先 AI 投研工作台。**
 
-Trade Compass Agent（交易罗盘）将行情数据、技术面与基本面分析、专业 Agent、模拟组合、自动化工作流和长期记忆整合在一个 Web 与 CLI 应用中。你可以用它研究股票、制定交易计划、跟踪信号、复盘决策，并将自己的投研方法沉淀为一套可重复执行的工作流。
+Norel 将行情数据、技术面与基本面分析、专业 Agent、模拟组合、自动化工作流和长期记忆整合在一个 Web 与 CLI 应用中。你可以用它研究股票、制定交易计划、跟踪信号、复盘决策，并将自己的投研方法沉淀为一套可重复执行的工作流。
 
-![交易罗盘 Web 工作台](docs/assets/trade-compass-workbench.png)
+![Norel Web 工作台](docs/assets/trade-compass-workbench.png)
 
 ## 快速开始
 
@@ -101,7 +101,7 @@ Agent 可以获取行情、计算技术指标、检查基本面与公司公告�
 
 ### 记忆、规则与复盘
 
-交易罗盘会在本地保存会话、研究笔记、用户规则、历史决策和复盘记录。记忆搜索、反思、矛盾检测和决策调和可以将有效上下文带入后续研究。
+Norel 会在本地保存会话、研究笔记、用户规则、历史决策和复盘记录。记忆搜索、反思、矛盾检测和决策调和可以将有效上下文带入后续研究。
 
 ### Web、CLI、API 与外部集成
 
@@ -111,7 +111,7 @@ Agent 可以获取行情、计算技术指标、检查基本面与公司公告�
 
 ```mermaid
 flowchart LR
-    U["Web / CLI / API"] --> A["交易罗盘 Agent"]
+    U["Web / CLI / API"] --> A["Norel Agent"]
     A --> T["行情与研究工具"]
     A --> S["专业 Agent"]
     T --> P["交易计划与信号"]
@@ -213,7 +213,7 @@ uv tool install --force --python 3.12 'trade-compass-agent[forecast]'
 ```
 
 补装依赖不会改动 `~/.trade-compass/` 下的配置、数据、规则或记忆。
-安装完成后请重启 Trade Compass；首次成功预测时可能需要下载 Kronos 模型权重。
+安装完成后请重启 Norel；首次成功预测时可能需要下载 Kronos 模型权重。
 预测结果属于实验性研究辅助，不是交易信号。
 
 ## 文档导航
