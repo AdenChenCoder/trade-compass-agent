@@ -185,7 +185,7 @@ def read_signal_evaluations(
     from trade_compass_agent.ops.audit import JsonAuditLog
 
     capped = max(1, min(int(limit or 30), 100))
-    audit = JsonAuditLog(stack.config.data_dir / "audit.jsonl")
+    audit = JsonAuditLog(stack.config.data_dir / "audit.jsonl", repair_tail=False)
     signals = [
         (event, instrument) for event in audit.events
         if (instrument := signal_observations.audited_signal_symbol(event)) and (not symbol or instrument == symbol)

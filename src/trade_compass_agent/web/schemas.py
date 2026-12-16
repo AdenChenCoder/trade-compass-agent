@@ -432,6 +432,8 @@ class JobRunPayload(_AttrBase):
 
 
 class NotificationPayload(_AttrBase):
+    research_task_id: str | None = None
+    research_check_id: str | None = None
     bot_id: str | None = None
     bot_work_id: str | None = None
     bot_artifact_id: str | None = None

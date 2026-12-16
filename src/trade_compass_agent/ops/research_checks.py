@@ -208,7 +208,7 @@ class ResearchChecks:
                     invalidate(conn, task["id"], now.isoformat(), "requirements_changed")
                     continue
                 token = uuid4().hex
-                seconds = min(task["spec"]["budget"]["max_check_seconds"], self.service.config.llm.agent_timeout)
+                seconds = task["spec"]["budget"]["max_check_seconds"]
                 deadline = min(now.timestamp() + seconds, datetime.fromisoformat(task["spec"]["ends_at"]).timestamp())
                 conn.execute("UPDATE job_runs SET status='running',started_at=? WHERE id=?", (now.isoformat(), row["run_id"]))
                 baseline = self.baseline(conn, task)

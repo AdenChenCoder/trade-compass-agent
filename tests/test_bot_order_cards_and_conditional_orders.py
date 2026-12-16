@@ -675,3 +675,35 @@ def test_lot_feedback_survives_restart_and_never_authorizes_an_order(scene):
     reopened.finish(resumed, context.action, config=config)
     card, = reopened.snapshot(bot)["attentions"]
     assert card["state"] == "open" and card["payload"]["quantity"] == 100 and not ledger(config)
+
+
+@pytest.mark.parametrize("symbol", ["600000", "000001", "920001"])
+def test_default_stack_checks_exchange_before_execution_quote(tmp_path, monkeypatch, symbol):
+    from trade_compass_agent.data import suspensions
+
+    now = datetime(2030, 6, 3, 10, 5)
+    monkeypatch.setattr(portfolio, "_market_now", lambda: now)
+    source = "https://exchange.example/notice"
+    calls = []
+
+    def exchange(venue, day, *, symbol, since):
+        calls.append((venue, symbol))
+        assert venue == suspensions.stock_exchange(symbol)
+        assert day == now.date()
+        start = now.replace(tzinfo=orders.SHANGHAI)
+        notice = SuspensionNotice(venue, symbol, start, start + timedelta(minutes=1), day, source)
+        return SuspensionListing(venue, day, source, (notice,), ())
+
+    monkeypatch.setattr(suspensions, "read_market_suspensions", exchange)
+    def stack(provider):
+        return MarketStack.from_config(AppConfig(data_dir=tmp_path, memory_dir=tmp_path / "memory", data_provider=provider))
+
+    assert stack("sample").suspension_reader is None
+    market = stack("auto")
+    monkeypatch.setattr(market.provider, "get_bars", lambda *a, **kw: [Bar(symbol, now, 10, 11, 9, 10, 100, source="fixture")])
+    with pytest.raises(portfolio.TradeRejected) as error:
+        portfolio.read_execution_quote(market, symbol)
+    assert error.value.payload["code"] == "security_suspended"
+    monkeypatch.setattr(portfolio, "_market_now", lambda: now + timedelta(minutes=1))
+    assert portfolio.read_execution_quote(market, symbol)[0] == 10
+    assert calls == [(suspensions.stock_exchange(symbol), symbol)] * 2

@@ -222,3 +222,35 @@ test('Bot retry window expires without claiming success', async ({ page }) => {
   await expect(notice.locator('time')).toHaveAttribute('datetime', deadline);
   await expect(notice).toHaveCount(0, { timeout: 6000 });
 });
+
+test('same-text research notices open their own checks and never substitute the latest result', async ({ page }) => {
+  const task = 'a6b7fc51-a971-4554-999a-951fb1d818af';
+  const first = '53706c92-e878-41d9-b681-b31dfaf390a1';
+  const next = '53706c92-e878-41d9-b681-b31dfaf390a2';
+  const url = (run: string) => '/research-tasks?task=' + task + '&check=' + run;
+  await page.route('**/api/notifications', route => route.fulfill({ json: [first, next].map(run => ({
+    title: '行业需求变化', message: '核对报告', research_task_id: task, research_check_id: run,
+  })) }));
+  await page.route('**/api/research/tasks/' + task + '/checks/*', route => {
+    const run = route.request().url().split('/').pop();
+    return route.fulfill({ json: {
+      task_id: task, run_id: run, status: run === first ? 'degraded' : 'failed',
+      created_at: '2026-11-20T10:00:00Z', hypotheses: [],
+      result: run === first ? { summary: '尚无可比数据', assessments: [], gaps: ['缺少上期数据'] } : null,
+    } });
+  });
+  await page.goto('/research-tasks');
+  const notices = page.getByRole('link', { name: /行业需求变化/ });
+  await expect(notices).toHaveCount(2);
+  await notices.last().click();
+  await expect(page).toHaveURL(url(first));
+  await page.reload();
+  await expect(page.getByText('缺少上期数据')).toBeVisible();
+  await page.getByRole('link', { name: '全部任务' }).click();
+  await notices.first().click();
+  await expect(page).toHaveURL(url(next));
+  await expect(page.getByText('检查失败')).toBeVisible();
+  await expect(page.getByText('尚无可比数据')).toHaveCount(0);
+  await page.goto('/research-tasks?check=' + next);
+  await expect(page.getByText('检查链接无效。')).toBeVisible();
+});

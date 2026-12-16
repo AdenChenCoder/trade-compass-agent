@@ -43,9 +43,10 @@ def repair_append_log_tail(path: Path) -> None:
             log.write(b"\n")
 
 
-def read_append_log(path: Path, *, skip_invalid: bool = False) -> list[dict]:
+def read_append_log(path: Path, *, skip_invalid: bool = False, repair_tail: bool = True) -> list[dict]:
     with file_transaction(path.with_suffix(".append.lock")):
-        repair_append_log_tail(path)
+        if repair_tail:
+            repair_append_log_tail(path)
         if not path.exists():
             return []
         records = []

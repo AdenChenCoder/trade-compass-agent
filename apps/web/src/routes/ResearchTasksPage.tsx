@@ -6,7 +6,7 @@ import { EmptyState, QueryNotice } from "@/components/layout/WorkspaceState";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ApiError } from "@/lib/agent-api";
-import { fetchResearchTask, fetchResearchTasks, type ResearchTask } from "@/lib/workbench-api";
+import { fetchResearchCheck, fetchResearchNotices, fetchResearchTask, fetchResearchTasks, type ResearchTask } from "@/lib/workbench-api";
 
 const states: Record<string, string> = {
   paused: "已暂停", ended: "已结束", cancelled: "已取消", queued: "等待检查", running: "检查中",
@@ -58,6 +58,69 @@ function TaskDetail({ id }: { id: string }) {
   </Card>;
 }
 
+function ResearchNotices() {
+  const query = useQuery({
+    queryKey: ["research-notices"], queryFn: ({ signal }) => fetchResearchNotices(signal), retry: false,
+  });
+  if (query.isError) return <QueryNotice title="无法读取研究通知" error={query.error} retry={() => void query.refetch()} />;
+  if (!query.data?.length) return null;
+  return <section className="space-y-2">
+    <h2 className="font-medium">最近的研究通知</h2>
+    <Card className="divide-y">
+      {query.data.map(row => <Link key={row.check} to={`?task=${row.task}&check=${row.check}`}
+        className="block p-4 [overflow-wrap:anywhere] hover:bg-muted">
+        <span>{row.title}</span>
+        <p className="line-clamp-2 text-sm text-muted-foreground">{row.message}</p>
+      </Link>)}
+    </Card>
+  </section>;
+}
+
+const checkStates: Record<string, string> = {
+  completed: "检查完成", degraded: "检查存在资料缺口", failed: "检查失败", timed_out: "检查超时",
+  queued: "等待检查", running: "检查中", cancelled: "检查已取消", interrupted: "检查中断",
+};
+
+function CheckDetail({ task, run }: { task: string; run: string }) {
+  const query = useQuery({
+    queryKey: ["research-check", task, run],
+    queryFn: ({ signal }) => fetchResearchCheck(task, run, signal), retry: false,
+  });
+  if (query.error instanceof ApiError && [400, 404].includes(query.error.status)) {
+    return <EmptyState icon={FileSearch} title={query.error.message} />;
+  }
+  if (query.isError) return <QueryNotice title="无法读取检查记录" error={query.error} retry={() => void query.refetch()} />;
+  if (!query.data) return <p role="status">正在读取检查记录…</p>;
+  const { status, created_at, finished_at, result, hypotheses } = query.data;
+  return <Card className="[overflow-wrap:anywhere]">
+    <CardHeader>
+      <CardTitle>{checkStates[status] ?? "检查状态待确认"}</CardTitle>
+      <p className="text-sm text-muted-foreground">{date(finished_at ?? created_at)}</p>
+      <Link to={'?task=' + task} className="text-sm underline">查看所属任务</Link>
+    </CardHeader>
+    <CardContent className="space-y-4">
+      {result ? <>
+        <p>{result.summary}</p>
+        {result.gaps.length > 0 && <ul className="list-disc space-y-1 pl-5 text-sm">
+          {result.gaps.map((gap, i) => <li key={i}>{gap}</li>)}
+        </ul>}
+        {result.assessments.map(item => {
+          const hypothesis = hypotheses.find(h => h.id === item.hypothesis_id);
+          return <section key={item.symbol + item.hypothesis_id} className="space-y-2 border-t pt-4">
+            <h2 className="font-medium">{item.symbol} · {hypothesis?.statement ?? item.hypothesis_id}</h2>
+            <p className="whitespace-pre-wrap">{item.explanation}</p>
+            <ul className="space-y-1 text-sm text-muted-foreground">
+              {item.evidence.map((entry, i) => <li key={i}>
+                {hypothesis?.evidence_requirements[entry.requirement]} {String(entry.value)} · {entry.provider} · {entry.observed_on}
+              </li>)}
+            </ul>
+          </section>;
+        })}
+      </> : <p>本次检查暂无可用结论。</p>}
+    </CardContent>
+  </Card>;
+}
+
 function TaskList() {
   const query = useInfiniteQuery({
     queryKey: ["research-tasks"], initialPageParam: 0, retry: false,
@@ -86,10 +149,12 @@ function TaskList() {
 export function ResearchTasksPage() {
   const [params] = useSearchParams();
   const id = params.get("task");
+  const run = params.get("check");
   return <div className="workspace-page">
     <div className="page-container">
-      <PageHeading icon={FileSearch} title="研究任务" actions={id !== null && <Link to="/research-tasks">全部任务</Link>} />
-      {id === null ? <TaskList /> : <TaskDetail id={id} />}
+      <PageHeading icon={FileSearch} title={run !== null ? "检查记录" : "研究任务"} actions={(id !== null || run !== null) && <Link to="/research-tasks">全部任务</Link>} />
+      {run !== null ? <CheckDetail task={id ?? ""} run={run} />
+        : id === null ? <><ResearchNotices /><TaskList /></> : <TaskDetail id={id} />}
     </div>
   </div>;
 }

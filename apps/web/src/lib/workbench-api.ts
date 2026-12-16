@@ -443,8 +443,44 @@ export type ResearchTask = {
   execution: { state: string; next_check_at: string | null; last_check_at: string | null; checks_used: number };
 };
 
+const taskId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+export async function fetchResearchNotices(signal: AbortSignal) {
+  type Notice = { title: string; message: string; research_task_id: string | null; research_check_id: string | null };
+  const rows = await parseJson<Notice[]>(await fetch("/api/notifications", { signal }));
+  return rows.flatMap(row => {
+    const { research_task_id: task, research_check_id: check } = row;
+    return task && check && taskId.test(task) && taskId.test(check)
+      ? [{ task, check, title: row.title, message: row.message }] : [];
+  }).reverse();
+}
+
+type ResearchCheck = {
+  task_id: string;
+  run_id: string;
+  status: string;
+  created_at: string;
+  finished_at: string | null;
+  hypotheses: ResearchTask["spec"]["hypotheses"];
+  result: null | {
+    summary: string;
+    gaps: string[];
+    assessments: {
+      symbol: string;
+      hypothesis_id: string;
+      explanation: string;
+      evidence: { requirement: number; provider: string; observed_on: string; value: string | number | boolean }[];
+    }[];
+  };
+};
+
+export async function fetchResearchCheck(task: string, check: string, signal: AbortSignal) {
+  if (!taskId.test(task) || !taskId.test(check)) throw new ApiError("检查链接无效。", 400);
+  return parseJson<ResearchCheck>(await fetch(`/api/research/tasks/${task}/checks/${check}`, { signal }));
+}
+
 export async function fetchResearchTask(id: string, signal: AbortSignal) {
-  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) throw new ApiError("任务链接无效。", 400);
+  if (!taskId.test(id)) throw new ApiError("任务链接无效。", 400);
   return parseJson<ResearchTask>(await fetch(`/api/research/tasks/${id}`, { signal }));
 }
 

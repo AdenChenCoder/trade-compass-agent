@@ -84,11 +84,11 @@ class AuditLog:
 
 
 class JsonAuditLog(AuditLog):
-    def __init__(self, path: Path, *, skip_invalid: bool = False) -> None:
+    def __init__(self, path: Path, *, skip_invalid: bool = False, repair_tail: bool = True) -> None:
         super().__init__()
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.events = self._load(skip_invalid=skip_invalid)
+        self.events = self._load(skip_invalid=skip_invalid, repair_tail=repair_tail)
 
     def record(
         self,
@@ -122,9 +122,9 @@ class JsonAuditLog(AuditLog):
     def signal_events(self, limit: int = 50) -> list[AuditEvent]:
         return list(reversed(select_signal_audit_events(self.events, limit=limit)))
 
-    def _load(self, *, skip_invalid: bool) -> list[AuditEvent]:
+    def _load(self, *, skip_invalid: bool, repair_tail: bool) -> list[AuditEvent]:
         events: list[AuditEvent] = []
-        for raw in read_append_log(self.path, skip_invalid=skip_invalid):
+        for raw in read_append_log(self.path, skip_invalid=skip_invalid, repair_tail=repair_tail):
             try:
                 event = AuditEvent(
                     id=str(raw["id"]),

@@ -5,6 +5,7 @@ import logging
 import threading
 from datetime import date
 from pathlib import Path
+from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -1814,6 +1815,14 @@ def notifications_payload(config: AppConfig, limit: int) -> list[s.NotificationP
             task_status=item.get("task_status") if isinstance(item.get("task_status"), str) else None,
         )
         event_id_raw = str(item.get("event_id", ""))
+        if payload.channel.startswith("research:") and event_id_raw.startswith("research-check:"):
+            try:
+                task = UUID(payload.channel.removeprefix("research:"))
+                check = UUID(event_id_raw.removeprefix("research-check:"))
+            except ValueError:
+                pass  # Historical notifications without an identifiable check remain readable.
+            else:
+                payload.research_task_id, payload.research_check_id = str(task), str(check)
         if payload.channel.startswith("bot:") and event_id_raw.startswith(("bot-update:", "bot-attention:", "bot-announcement:", "bot-suspension:")):
             bot_id = payload.channel.removeprefix("bot:")
             if len(bot_id) == 32 and all(ch in "0123456789abcdef" for ch in bot_id):

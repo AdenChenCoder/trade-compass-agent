@@ -70,3 +70,21 @@ def get_research_task(task_id: UUID):
         if exc.detail["code"] != "not_found":
             raise
         raise HTTPException(404, "没有找到这项研究任务。") from exc
+
+
+@router.get("/tasks/{task_id}/checks/{run_id}")
+def get_research_check(task_id: UUID, run_id: UUID):
+    try:
+        check = _tasks().get_check(str(task_id), str(run_id))
+    except ResearchTaskError as exc:
+        if exc.detail["code"] != "not_found":
+            raise
+        raise HTTPException(404, "没有找到这次检查记录。") from exc
+    # Only a published result is a user-facing conclusion. Never expose failed
+    # drafts, provider errors or raw tool receipts through the notification.
+    result = check["result"] if check["publication_state"] == "accepted" else None
+    return {
+        **{key: check[key] for key in ("task_id", "run_id", "status", "created_at", "finished_at")},
+        "hypotheses": check["spec"]["hypotheses"],
+        "result": result,
+    }
