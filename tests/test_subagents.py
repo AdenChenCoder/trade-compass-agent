@@ -234,3 +234,82 @@ def test_work_checkpoints_do_not_cross_research_rounds(tmp_path, monkeypatch):
     assert first.scope != BotSubagentJournal(svc, {**claim, **wednesday}).scope
     assert first.scope != BotSubagentJournal(svc, {**claim, **tuesday,
                                                   "work": {**claim["work"], "continuation_count": 2}}).scope
+
+
+def test_parallel_subagent_receipts_keep_each_market_provider(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from datetime import datetime
+    from trade_compass_agent.data.providers import ChainProvider, ProviderError
+    from trade_compass_agent.domain import Bar
+
+    class Feed:
+        allow_historical = True
+
+        def __init__(self, name, symbol):
+            self.name, self.symbol = name, symbol
+
+        def get_bars(self, symbol, **kwargs):
+            if symbol != self.symbol:
+                raise ProviderError("证券不在本数据源")
+            return [Bar(symbol=symbol, timestamp=datetime(2025, 12, 4),
+                        open=10, high=11, low=9, close=10, volume=100)]
+
+    chain = ChainProvider([Feed("first", "600000"), Feed("second", "600900")])
+    real_get_bars = chain.get_bars
+    both_read = Barrier(2, timeout=5)
+
+    def get_bars(*args, **kwargs):
+        bars = real_get_bars(*args, **kwargs)
+        both_read.wait()
+        return bars
+
+    monkeypatch.setattr(chain, "get_bars", get_bars)
+
+    class Child:
+        def complete(self, messages, *, tools=None):
+            if messages[-1].role == "user":
+                return call("get_bars", {"symbol": messages[1].content, "limit": 1})
+            return call("submit_subagent_result", {"report_markdown": "已读取", "incomplete_reason": None})
+
+    monkeypatch.setattr(asset_runner, "create_chat_client", lambda _: Child())
+    stack = replace(MarketStack.from_config(config(tmp_path)), provider=chain)
+    registry = ToolRegistry(stack)
+    result = json.loads(registry.execute(subagents.TOOL, {"tasks": [
+        {"role": "行情甲", "task": "600000"}, {"role": "行情乙", "task": "600900"},
+    ]}))
+    receipts = [json.loads(item["tool_receipts"][0]["result"]) for item in result["results"]]
+    assert [(r["symbol"], r["provider"], r["bars"][0]["source"]) for r in receipts] == [
+        ("600000", "first", "first"), ("600900", "second", "second"),
+    ]
+
+
+@pytest.mark.parametrize("cut_again", [False, True])
+def test_child_regenerates_only_the_unexecuted_truncated_batch(tmp_path, monkeypatch, cut_again):
+    from trade_compass_agent.runtime.exceptions import TruncatedToolCallError
+
+    queries = []
+    requests = []
+
+    class Child:
+        def complete(self, messages, *, tools=None):
+            requests.append(tuple(m.content for m in messages if m.role == "tool"))
+            if len(requests) == 1:
+                return call("get_bars", {"symbol": "600000"})
+            if len(requests) == 2 or (len(requests) == 3 and cut_again):
+                raise TruncatedToolCallError()
+            if len(requests) == 3:
+                return call("get_bars", {"symbol": "600900"})
+            return call("submit_subagent_result", {"report_markdown": "已读取", "incomplete_reason": None})
+
+    def query(name, args):
+        queries.append(args["symbol"])
+        return args["symbol"]
+
+    monkeypatch.setattr(asset_runner, "create_chat_client", lambda _: Child())
+    output = asset_runner.run_scoped_specialist(
+        subagents._profiles()["risk_advisor"], "核对两只证券", config=config(tmp_path),
+        schemas=[{"function": {"name": "get_bars"}}], execute_tool=query, max_rounds=5,
+    )
+    assert requests[1] == requests[2] == ("600000",)
+    assert queries == (["600000"] if cut_again else ["600000", "600900"])
+    assert bool(output["incomplete_reason"]) is cut_again

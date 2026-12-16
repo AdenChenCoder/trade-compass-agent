@@ -20,7 +20,9 @@ from trade_compass_agent.runtime.activity_events import (
     build_tool_end_payload,
     build_tool_start_payload,
 )
-from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, ModelRateLimited, TurnInterruptedError
+from trade_compass_agent.runtime.exceptions import (
+    LLMIncompleteResponseError, ModelRateLimited, TruncatedToolCallError, TurnInterruptedError,
+)
 
 
 def run_react_loop(
@@ -90,6 +92,7 @@ def run_react_loop(
     if delivery_schema is not None:
         tool_schemas = [*tool_schemas, delivery_schema]
     saved_draft = ""
+    retried_truncated_batch = False
     for round_index in count() if max_rounds is None else range(max_rounds):
         if delivery is not None:
             check_execution_active()
@@ -127,6 +130,12 @@ def run_react_loop(
             if delivery is not None:
                 if isinstance(exc, ModelRateLimited):
                     raise
+                if isinstance(exc, TruncatedToolCallError):
+                    if not retried_truncated_batch and not is_last and not saved_draft:
+                        retried_truncated_batch = True
+                        continue
+                    return json.dumps({"incomplete_reason": "子任务的工具请求输出不完整，已有取证回执已保留",
+                                       "report_markdown": saved_draft}, ensure_ascii=False)
                 return json.dumps({"incomplete_reason": f"子任务模型调用失败：{type(exc).__name__}",
                                    "report_markdown": saved_draft}, ensure_ascii=False)
             return json.dumps(

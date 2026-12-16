@@ -481,14 +481,18 @@ def test_truncated_response_never_executes_even_parseable_tool_arguments(tmp_pat
     assert arguments == [{"symbol": "000002"}]
 
 
-def test_nonstream_length_never_returns_callable_arguments(monkeypatch):
+@pytest.mark.parametrize("has_calls", [False, True])
+def test_nonstream_length_never_returns_callable_arguments(monkeypatch, has_calls):
     from types import SimpleNamespace
 
     from trade_compass_agent.llm.providers import OpenAIChatClient
-    from trade_compass_agent.runtime.exceptions import LLMOutputLimitError
+    from trade_compass_agent.runtime.exceptions import LLMOutputLimitError, TruncatedToolCallError
 
     client = OpenAIChatClient(model="fixture", api_key="fixture")
-    response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length")])
+    message = SimpleNamespace(tool_calls=[SimpleNamespace()] if has_calls else [])
+    response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length", message=message)])
     monkeypatch.setattr(client._client.chat.completions, "create", lambda **kw: response)
-    with pytest.raises(LLMOutputLimitError):
+    expected = TruncatedToolCallError if has_calls else LLMOutputLimitError
+    with pytest.raises(expected) as caught:
         client.complete([])
+    assert type(caught.value) is expected

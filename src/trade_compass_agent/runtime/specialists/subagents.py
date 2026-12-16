@@ -96,10 +96,10 @@ def _profile(task, tools):
     )
 
 
-def run_batch(stack, batch, *, config, schemas, read_tool, on_event=None, journal=None, expected_batch_id=None):
+def run_batch(batch, *, config, schemas, read_tool, on_event=None, journal=None, expected_batch_id=None):
     """Execute only unfinished branches. A journal commits each result before it is returned."""
     check_execution_active()
-    tools = {item["function"]["name"] for item in schemas} & READ_TOOLS
+    tools = {item.get("function", item)["name"] for item in schemas} & READ_TOOLS
     profiles = [_profile(task, tools) for task in batch.tasks]
     batch_key = (batch.model_dump(mode="json"), config.llm.provider, config.llm.model, config.llm.thinking,
                  [(profile.id, profile.version, profile.capabilities.tools) for profile in profiles])

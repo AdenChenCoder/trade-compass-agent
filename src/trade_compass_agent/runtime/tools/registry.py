@@ -1279,7 +1279,7 @@ class ToolRegistry:
                 allowed &= self.allowed_tools
             schemas.extend(schema for schema in BASE_TOOL_SCHEMAS if schema["function"]["name"] in allowed)
         return subagents.run_batch(
-            self.stack, batch, config=self.stack.config, schemas=schemas,
+            batch, config=self.stack.config, schemas=schemas,
             read_tool=self.execute, on_event=self.on_event, journal=journal, expected_batch_id=expected_batch_id,
         )
 
