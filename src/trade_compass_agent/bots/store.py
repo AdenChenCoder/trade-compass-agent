@@ -2410,11 +2410,24 @@ class BotService:
             recover_workflow_work(db)
         stamp = now()
         with self.connect(write=True) as db:
-            expired = db.execute("SELECT r.*,j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE j.status='running' AND (r.lease_until<? OR r.deadline<=?)", (stamp, stamp)).fetchall()
+            # Earlier scheduler versions could close a live lease as an orphan.
+            # Settle its pending event/work once without replaying possible writes.
+            expired = db.execute("""
+                SELECT r.*, j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id
+                WHERE (r.lease_until<? OR r.deadline<=?) AND (
+                    j.status='running' OR (j.status='failed' AND j.error LIKE 'stale run reaped:%'
+                        AND r.lease_token IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM bot_runs newer WHERE newer.rowid>r.rowid AND
+                            (newer.event_id=r.event_id OR newer.work_id=r.work_id))))
+            """, (stamp, stamp)).fetchall()
             for run in expired:
                 review_lab_trade = self._lab_trade_in_run(db, run["run_id"])
-                retry = not review_lab_trade and self._retry_state(db, run)
-                db.execute("UPDATE job_runs SET status='timed_out',finished_at=?,error='执行中断，租约或期限已到' WHERE id=?", (stamp, run["run_id"]))
+                legacy = run["status"] == "failed"
+                retry = not legacy and not review_lab_trade and self._retry_state(db, run)
+                if legacy:
+                    db.execute("UPDATE bot_runs SET lease_token=NULL WHERE run_id=?", (run["run_id"],))
+                else:
+                    db.execute("UPDATE job_runs SET status='timed_out',finished_at=?,error='执行中断，租约或期限已到' WHERE id=?", (stamp, run["run_id"]))
                 message = _LAB_TRADE_REVIEW if review_lab_trade else "执行中断，已有记录已保留"
                 if run["work_id"]:
                     db.execute(

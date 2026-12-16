@@ -382,7 +382,9 @@ class SqliteRunStore:
         ts = now or datetime.now()
         with self._conn() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT job_id FROM job_runs WHERE status = 'running' AND job_id != 'background-review'"
+                # These owners renew database leases, never the scheduler file lock.
+                "SELECT DISTINCT job_id FROM job_runs WHERE status = 'running' AND job_id != 'background-review' "
+                "AND job_id NOT LIKE 'bot:%' AND job_id NOT LIKE 'research:%'"
             ).fetchall()
         reaped = []
         for row in rows:
