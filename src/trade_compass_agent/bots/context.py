@@ -712,7 +712,7 @@ class BotRuntimeContext:
             if name == "fetch_url":
                 error["data_status"] = "unavailable"
                 kind = payload.get("error_type")
-                if kind in ("blocked_destination", "http_error", "timeout", "empty_response", "fetch_failed"):
+                if kind in ("blocked_destination", "dns_failure", "http_error", "timeout", "empty_response", "fetch_failed"):
                     error["error_type"] = kind
                     status = payload.get("http_status")
                     if kind == "http_error" and type(status) is int and 300 <= status <= 599:

@@ -245,3 +245,27 @@ def test_bot_fetch_persists_only_documents(tmp_path, outcome, kind):
         assert result["content"] == "public document" and result["evidence_source_id"]
     with BotService(tmp_path / "data", tmp_path / "memory").connect() as db:
         assert db.execute("SELECT COUNT(*) FROM bot_sources WHERE collection='external'").fetchone()[0] == int(not kind)
+
+
+@pytest.mark.parametrize("resolution", [socket.gaierror("not found"), []])
+def test_dns_failure_is_unavailable_without_becoming_a_policy_block(resolution):
+    from trade_compass_agent.bots.context import BotRuntimeContext
+    from trade_compass_agent.runtime.activity_events import build_tool_end_payload
+
+    with (
+        patch("socket.getaddrinfo", side_effect=resolution if isinstance(resolution, Exception) else None,
+              return_value=resolution),
+        patch("trade_compass_agent.runtime.tools.fetch_url._request_once") as send,
+    ):
+        result = tool_fetch_url("https://unresolved.invalid/report")
+        blocked = tool_fetch_url("http://127.0.0.1/")
+        send.assert_not_called()
+    for raw, kind in ((result, "dns_failure"), (blocked, "blocked_destination")):
+        assert json.loads(raw)["error_type"] == kind
+        assert build_tool_end_payload("fetch_url", 0, raw)["status"] == "error"
+        context = MagicMock()
+        receipt = json.loads(BotRuntimeContext.capture_external_result(context, "fetch_url", raw))
+        assert receipt["error_type"] == kind
+        assert receipt["data_status"] == "unavailable"
+        assert "unresolved.invalid" not in str(receipt)
+        context.service.archive_evidence.assert_not_called()

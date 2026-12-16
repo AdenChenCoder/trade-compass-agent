@@ -31,6 +31,10 @@ _REAL_DNS_SOURCES = frozenset({
 })
 
 
+class _ResolutionError(OSError):
+    """No destination address was obtained for this hostname."""
+
+
 class _BlockedURL(ValueError):
     """Raised when a URL could reach a non-public network destination."""
 
@@ -148,6 +152,8 @@ def fetch_url_content(url: str, *, max_chars: int = _DEFAULT_MAX_CHARS,
         from trade_compass_agent.llm.providers import check_execution_active
 
         check_execution_active()
+        if isinstance(exc, _ResolutionError):
+            return _failure("dns_failure", "(failed to fetch URL: hostname could not be resolved)")
         kind = "timeout" if isinstance(exc, TimeoutError) else "fetch_failed"
         return _failure(kind, f"(failed to fetch URL: {exc})")
 
@@ -206,11 +212,11 @@ def _resolve_public_ips(hostname: str, port: int) -> tuple[str, ...]:
                 proto=socket.IPPROTO_TCP,
             )
         except socket.gaierror as exc:
-            raise _BlockedURL(f"hostname could not be resolved: {hostname}") from exc
+            raise _ResolutionError(f"hostname could not be resolved: {hostname}") from exc
         addresses = tuple(dict.fromkeys(item[4][0] for item in resolved))
 
     if not addresses:
-        raise _BlockedURL(f"hostname could not be resolved: {hostname}")
+        raise _ResolutionError(f"hostname could not be resolved: {hostname}")
     if any(not ipaddress.ip_address(a).is_global for a in addresses):
         # Proxy DNS can return synthetic, non-routable addresses. Known market
         # sources may use a separately authenticated resolver. The socket still
