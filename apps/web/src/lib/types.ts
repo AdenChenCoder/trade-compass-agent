@@ -1,3 +1,5 @@
+import type { TurnActivity } from "../../../shared/turn-activity";
+export type { ActivityEntry, TurnActivity } from "../../../shared/turn-activity";
 import type { ForecastPayload } from "@/lib/forecast";
 
 export interface TurnSection {
@@ -55,24 +57,6 @@ export interface ChatMessage {
   streaming?: boolean;
   turnId?: string;
   activity?: TurnActivity;
-}
-
-export interface ActivityEntry {
-  id: string;
-  label: string;
-  status: "running" | "ok" | "error" | "partial" | "stopped" | "unknown";
-  duration_ms?: number;
-  result_summary?: string;
-}
-
-export interface TurnActivity {
-  turn_id: string;
-  revision: number;
-  entries: ActivityEntry[];
-  phase: string | null;
-  phase_kind?: string | null;
-  data_insufficient?: boolean;
-  outcome: "running" | "done" | "partial" | "failed" | "stopped";
 }
 
 // --- Portfolio / Audit (workbench) ------------------------------------------
