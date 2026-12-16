@@ -254,18 +254,28 @@ def test_signal_replay_and_query_keep_verified_prices_when_alias_series_disagree
     assert {item["evidence"]["horizon"] for item in view if item["outcome"] == "observation_gap"} == {3, 5}
 
 
-def test_signal_review_reports_corrupt_source_then_rejects_sample_and_mixed_prices(scene, client):
+@pytest.mark.parametrize("tail", ['{"unfinished":', "{ invalid\n"])
+def test_signal_review_reports_corrupt_source_then_rejects_sample_and_mixed_prices(scene, client, tail):
     service, bot, config, clock = scene
     grant(service, bot, client, horizons=[1])
     clock[0] = shanghai("2026-11-20", 16)
     log = audit.JsonAuditLog(config.data_dir / "audit.jsonl")
     log.record("recommendation", "固定兼容场景", {"symbol": "600519", "grade_out": "observe", "provider": "baostock"})
     saved = log.path.read_text()
-    log.path.write_text("{ invalid\n")
+    damaged = saved + tail
+    log.path.write_text(damaged)
+    with pytest.raises(ValueError):
+        read_signal_evaluations(SimpleNamespace(config=config))
     signal_observations.maintain_signal_observers(service, config=config)
     gap, = client.get(f"/api/bots/{bot}/why").json()["records"]
     assert gap["evidence"]["reason"] == "signal_log_unavailable"
-    log.path.write_text(saved)
+    assert log.path.read_text() == damaged
+    if tail.endswith("\n"):
+        log.path.write_text(saved)
+    else:
+        repaired = audit.JsonAuditLog(log.path)
+        assert log.path.read_text() == saved and len(repaired.events) == len(log.events)
+        assert any(path.read_text() == tail for path in (log.path.parent / "recovery").glob("audit.jsonl.partial-*"))
 
     clock[0] = shanghai("2026-11-24", 15, 16)
     cache = LocalBarCacheProvider(config.data_dir / "market_cache")

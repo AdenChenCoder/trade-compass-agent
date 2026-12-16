@@ -182,7 +182,7 @@ def maintain_signal_observers(service, *, config=None):
     if checking:
         due = at + timedelta(minutes=5)
         try:
-            events = JsonAuditLog(service.data_dir / "audit.jsonl").events
+            events = JsonAuditLog(service.data_dir / "audit.jsonl", repair_tail=False).events
         except (OSError, ValueError, KeyError, TypeError):
             events = None
         cache = LocalBarCacheProvider(service.data_dir / "market_cache")
