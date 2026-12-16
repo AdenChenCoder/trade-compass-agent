@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 
 test('workbench themes, narrow navigation and failed route loads preserve user work', async ({ page, context }, testInfo) => {
   test.setTimeout(120000);
@@ -66,4 +66,111 @@ test('workbench themes, narrow navigation and failed route loads preserve user w
   }
   expect(errors.filter(message => !message.includes('Failed to fetch dynamically imported module'))).toEqual([]);
   await settings.close(); await inspection.close();
+});
+
+test('Bot work pane resizes without covering the conversation or its draft', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 1360, height: 860 });
+  await page.goto('/bots');
+
+  const input = page.getByRole('textbox', { name: '给 Bot 发消息' });
+  const send = page.getByRole('button', { name: '发送', exact: true });
+  const panel = page.getByRole('dialog', { name: 'Bot 工作与设置' });
+  const divider = page.getByRole('separator', { name: '调整工作与设置面板宽度' });
+  const draft = '这个草稿在调整分屏后也应保留';
+  await input.fill(draft);
+  await page.getByRole('button', { name: 'Bot 工作与设置', exact: true }).click();
+  await expect(divider).toHaveAttribute('aria-valuenow', '42');
+
+  const handle = (await divider.boundingBox())!;
+  await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(handle.x - 100, handle.y + handle.height / 2, { steps: 6 });
+  await page.mouse.up();
+  await expect(divider).not.toHaveAttribute('aria-valuenow', '42');
+  await divider.focus();
+  await divider.press('End');
+  await expect(divider).toHaveAttribute('aria-valuenow', '58');
+  await input.click();
+  await send.click({ trial: true });
+  await divider.press('Home');
+  await expect(divider).toHaveAttribute('aria-valuenow', '36');
+
+  for (const width of [960, 767, 689, 390]) {
+    await page.setViewportSize({ width, height: 700 });
+    await panel.getByRole('tab', { name: '成果', exact: true }).click();
+    await expect(panel.getByRole('tab', { name: '成果', exact: true })).toHaveAttribute('aria-selected', 'true');
+    await input.click();
+    await expect(input).toHaveValue(draft);
+    await send.click({ trial: true });
+
+    const pane = (await panel.boundingBox())!;
+    const composer = (await input.locator('xpath=ancestor::form').boundingBox())!;
+    expect(composer.x + composer.width <= pane.x || pane.y + pane.height <= composer.y).toBe(true);
+    await panel.getByRole('tab', { name: '工作', exact: true }).click();
+  }
+
+  await expect(divider).toBeHidden();
+  await panel.getByRole('button', { name: '关闭', exact: true }).click();
+  await page.reload();
+  await expect(input).toHaveValue(draft);
+});
+
+async function mockObservations(page: Page) {
+  await page.route('**/api/bots/*/why?event=*', route => {
+    const event = new URL(route.request().url()).searchParams.get('event');
+    return route.fulfill({ json: { records: [{
+      event_id: event, observed_at: '2026-11-10T09:00:00+08:00', outcome: 'observation_gap',
+      evidence: { objective: '观察目标 ' + event, condition: { kind: 'holding_announcements' } },
+    }] } });
+  });
+}
+
+test('Bot observation search fields align side by side and wrap within the pane', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 1360, height: 880 });
+  await mockObservations(page);
+  await page.goto('/bots?observation=' + 'a'.repeat(32));
+  const panel = page.getByRole('dialog', { name: 'Bot 工作与设置' });
+  await panel.getByRole('button', { name: '查看事件去向' }).click();
+  const dimension = panel.getByLabel('检索维度');
+  const fields = panel.locator('.bot-why-fields');
+  const id = '9da1cbce44d2408c9474ccc20aff0026';
+  for (const [kind, label] of [['date', '日期'], ['event', '事件编号'], ['work', '工作编号']]) {
+    await dimension.selectOption(kind);
+    const first = (await dimension.boundingBox())!;
+    const second = (await fields.getByLabel(label, { exact: true }).boundingBox())!;
+    expect(second.x).toBeGreaterThan(first.x);
+    expect(second.y).toBeCloseTo(first.y, 0);
+    expect(second.height).toBeCloseTo(first.height, 0);
+  }
+  await fields.getByLabel('工作编号', { exact: true }).fill(id);
+  await page.setViewportSize({ width: 320, height: 760 });
+  const first = (await dimension.boundingBox())!;
+  const field = fields.getByLabel('工作编号', { exact: true });
+  const second = (await field.boundingBox())!;
+  expect(second.x).toBeCloseTo(first.x, 0);
+  expect(second.y).toBeGreaterThan(first.y + first.height);
+  expect(await fields.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await expect(field).toHaveValue(id);
+});
+
+test('observation links update an open Bot without replacing its draft', async ({ page }) => {
+  await mockObservations(page);
+  await page.goto('/bots');
+  const input = page.getByRole('textbox', { name: '给 Bot 发消息' });
+  await input.fill('保留正在编辑的草稿');
+  for (const id of ['a'.repeat(32), 'b'.repeat(32)]) {
+    await page.evaluate(eventId => {
+      const url = new URL(location.href);
+      url.searchParams.set('observation', eventId);
+      history.pushState({}, '', url);
+      dispatchEvent(new PopStateEvent('popstate'));
+    }, id);
+    await expect(page.getByText('观察目标 ' + id, { exact: true })).toBeVisible();
+    await expect(input).toHaveValue('保留正在编辑的草稿');
+  }
+  await page.goBack();
+  await expect(page.getByText('观察目标 ' + 'a'.repeat(32), { exact: true })).toBeVisible();
+  await expect(input).toHaveValue('保留正在编辑的草稿');
 });

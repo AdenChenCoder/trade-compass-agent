@@ -572,3 +572,14 @@ it('structures work briefs, collapsible long outcomes, paginated sources, and se
   await act(async () => memoryRow.click());
   expect(pane.textContent).toContain('当前席位暂无专属记忆');
 });
+
+it('shows only the research capabilities enabled for this Bot', async () => {
+  const capabilities = { ...api.defaultSpec.capabilities, portfolio_readonly: true, web_research: false,
+    quantitative_research: true, experimental_lab: false };
+  const selected = { ...bot, spec: { ...bot.spec, capabilities } };
+  vi.mocked(api.botApi).mockImplementation(async path =>
+    (path ? { ...snapshot, bot: selected } : { bots: [selected], runtime: { running: true } }) as never);
+  await render();
+  const labels = [...container.querySelectorAll('.bot-welcome-caps li')].map(item => item.textContent);
+  expect(labels).toEqual(['只读持仓', '量化分析']);
+});

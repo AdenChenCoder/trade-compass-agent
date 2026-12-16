@@ -200,6 +200,13 @@ const welcomeStarters = [
 ] as const;
 
 function BotWelcome({ bot, onSelectPrompt }: { bot: Bot; onSelectPrompt: (prompt: string) => void }) {
+  const caps = bot.spec.capabilities;
+  const capabilities = [
+    caps.portfolio_readonly && '只读持仓',
+    caps.web_research && '网页研究',
+    caps.quantitative_research && '量化分析',
+    caps.experimental_lab && '模拟实验',
+  ].filter(label => typeof label === 'string');
   const [angle, setAngle] = useState(-34);
   const reduceMotion = useReducedMotion();
   return (
@@ -212,6 +219,11 @@ function BotWelcome({ bot, onSelectPrompt }: { bot: Bot; onSelectPrompt: (prompt
           </div>
           <h2>今天想研究什么？</h2>
           <p>{bot.spec.instructions}</p>
+          {capabilities.length > 0 && (
+            <ul className="bot-welcome-caps" aria-label="已启用能力">
+              {capabilities.map(label => <li key={label}>{label}</li>)}
+            </ul>
+          )}
         </div>
         <div className="bot-welcome-compass" aria-hidden="true">
           <svg viewBox="0 0 240 240" fill="none">
@@ -444,13 +456,14 @@ function BotStation({
     queryFn: ({ signal }) => botApi<Snapshot>(snapshotPath, 'GET', undefined, signal),
     refetchInterval: 2000,
   });
-  const [observation, setObservation] = useState(params.get('observation'));
+  const requestedObservation = params.get('observation');
+  const [observation, setObservation] = useState(requestedObservation);
   const [observationDuty, setObservationDuty] = useState<{ id: string; title: string }>();
   const [whySelection, setWhySelection] = useState<WhySelection>();
-  const [drawer, setDrawer] = useState(params.has('work') || params.has('observation'));
+  const [drawer, setDrawer] = useState(params.has('work') || Boolean(requestedObservation));
   const [hudFolded, setHudFolded] = useState(false);
   const [showAllSources, setShowAllSources] = useState(false);
-  const [tab, setTab] = useState(params.has('observation') ? 'observations' : 'work');
+  const [tab, setTab] = useState(requestedObservation ? 'observations' : 'work');
   const returnControl = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
     if (!drawer || tab !== 'work' || !returnControl.current) return;
@@ -476,6 +489,18 @@ function BotStation({
 
   const [editing, setEditing] = useState(false);
   const [viewing, setViewing] = useState<{ kind: 'artifacts' | 'sources'; id: string } | null>(null);
+  const showObservation = useCallback((eventId: string) => {
+    setViewing(null);
+    setObservationDuty(undefined);
+    setWhySelection(undefined);
+    setObservation(eventId);
+    setTab('observations');
+    setDrawer(true);
+  }, []);
+  useEffect(() => {
+    if (requestedObservation) showObservation(requestedObservation);
+  }, [requestedObservation, showObservation]);
+
   const [resizedPanel, setResizedPanel] = useState<number>();
   const panelSize = resizedPanel ?? (viewing ? 48 : 42);
   const [steer, setSteer] = useState<{ id: string; revision?: number } | null>(null);
@@ -571,13 +596,6 @@ function BotStation({
     setTab('observations');
   }
 
-  function showObservation(eventId: string) {
-    setObservationDuty(undefined);
-    setWhySelection(undefined);
-    setObservation(eventId);
-    setTab('observations');
-    setDrawer(true);
-  }
   const waiting = view.attentions.filter(card => card.state === 'waiting_price' && !card.deadline_reached);
   const live = view.runs.find(run => run.status === 'running' && run.activity);
   const running = view.runs.some(run => run.status === 'running');
@@ -873,10 +891,7 @@ function BotStation({
                             message.metadata.observation_event_id ? (
                               <button
                                 className="bot-text-link bot-source-chip"
-                                onClick={() => {
-                                  setViewing(null);
-                                  showObservation(message.metadata!.observation_event_id!);
-                                }}
+                                onClick={() => showObservation(message.metadata!.observation_event_id!)}
                               >
                                 <ShieldCheck size={13} />
                                 {message.metadata.suspension_alert_event

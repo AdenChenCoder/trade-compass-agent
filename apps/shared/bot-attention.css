@@ -1174,22 +1174,27 @@ html[data-theme="glacier"] {
 
 .bot-why-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  align-items: start;
   gap: 10px;
 }
 
-.bot-why-fields label {
+.bot-why-form .bot-why-fields > label {
   display: grid;
+  min-width: 0;
   gap: 5px;
   margin: 0;
   font-size: 12px;
+  line-height: 1.5;
   color: oklch(var(--muted-foreground));
 }
 
 .bot-why-fields select,
 .bot-why-fields input {
+  box-sizing: border-box;
   width: 100%;
-  min-height: 38px;
+  min-width: 0;
+  min-height: 44px;
   padding: 7px 10px;
   border-radius: 9px;
   border: 1px solid oklch(var(--input));
@@ -1197,6 +1202,7 @@ html[data-theme="glacier"] {
   color: oklch(var(--foreground));
   font: inherit;
   font-size: 13px;
+  line-height: 1.4;
   margin: 0;
 }
 
