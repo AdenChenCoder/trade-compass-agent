@@ -27,11 +27,13 @@ export function TaskMessages({ notices, notificationClick, readState }: { notice
   const close = useCallback(() => { returnToList(); setActive(null); }, [returnToList]);
   useEffect(() => returnToList, [returnToList]);
   useEffect(close, [notificationClick, close]);
-  // The API has no record IDs. Content + occurrence keeps existing card buttons
+  // For notices without stable IDs, content + occurrence keeps existing card buttons
   // mounted during polling, including identical notifications. Never use these as task IDs.
   const occurrences = new Map<string, number>();
   const cards = [...notices].reverse().map(notice => {
-    const content = JSON.stringify([notice.title, notice.message, notice.severity, notice.task_status]);
+    const content = notice.research_task_id && notice.research_check_id
+      ? JSON.stringify([notice.research_task_id, notice.research_check_id])
+      : JSON.stringify([notice.title, notice.message, notice.severity, notice.task_status]);
     const occurrence = occurrences.get(content) ?? 0;
     occurrences.set(content, occurrence + 1);
     return { notice, key: `${content}:${occurrence}`, result: noticeResult(notice) };
