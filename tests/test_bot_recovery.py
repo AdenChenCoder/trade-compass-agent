@@ -89,9 +89,11 @@ def test_activity(tmp_path, monkeypatch):
     )
     BotExecutor(cfg, svc).execute(svc.claim("work"))
     runs = BotService(cfg.data_dir, cfg.memory_dir).snapshot(bot)["runs"]
+    assert calls == [1]
     activity = next(r["activity"] for r in runs if (r.get("activity") or {}).get("entries"))
     assert all(entry["status"] != "running" for entry in activity["entries"])
     assert "编号 abc" not in json.dumps(activity, ensure_ascii=False)
+    assert {"查阅原始资料"} == {entry["label"] for entry in activity["entries"]}
 
 
 def test_revision_feedback(tmp_path):
