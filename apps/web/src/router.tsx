@@ -29,6 +29,13 @@ export const router = createBrowserRouter([
       { index: true, element: <Navigate to="/agent" replace /> },
       { path: "/agent", element: <AgentPage /> },
       {
+        path: "/research-tasks",
+        ...loadPage("/research-tasks", async () => {
+          const { ResearchTasksPage } = await import("@/routes/ResearchTasksPage");
+          return { Component: ResearchTasksPage };
+        }),
+      },
+      {
         path: "/research",
         ...loadPage("/research", async () => {
           const { ResearchPage } = await import("@/routes/ResearchPage");

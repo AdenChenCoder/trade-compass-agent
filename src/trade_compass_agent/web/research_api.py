@@ -1,11 +1,14 @@
 """Research HTTP surface; Agent and CLI use the same store and engine."""
 
+from uuid import UUID
+
 from fastapi import APIRouter, HTTPException, Query
 
 from trade_compass_agent.config import load_app_config
 from trade_compass_agent.evaluation.research import (
     ResearchRequest, ResearchStore, StrategyDefinition, run_strategy_research,
 )
+from trade_compass_agent.ops.research_tasks import ResearchTaskError, ResearchTaskService
 from trade_compass_agent.runtime.market_stack import MarketStack
 
 router = APIRouter(prefix="/research", tags=["research"])
@@ -47,3 +50,23 @@ def run_research(request: ResearchRequest):
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ProviderError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _tasks() -> ResearchTaskService:
+    config = load_app_config()
+    return ResearchTaskService(config.data_dir / "scheduler.db", config=config)
+
+
+@router.get("/tasks")
+def list_research_tasks(after: int = Query(0, ge=0, lt=2**63)):
+    return _tasks().list(after=after)
+
+
+@router.get("/tasks/{task_id}")
+def get_research_task(task_id: UUID):
+    try:
+        return _tasks().get(str(task_id))
+    except ResearchTaskError as exc:
+        if exc.detail["code"] != "not_found":
+            raise
+        raise HTTPException(404, "没有找到这项研究任务。") from exc

@@ -8,6 +8,7 @@ export type AttachmentDraft = {
   request?: {
     id: string;
     text: string;
+    specialistRejected?: boolean;
     questionAnswer?: boolean; reply?: QuestionReply;
     specialist?: BotSpecialist;
     specialist_mentions?: BotMention[];
@@ -74,6 +75,23 @@ export async function forgetBotDrafts(computerId: string): Promise<void> {
       for (const key of keys.result) {
         if (Array.isArray(key) && key[0] === computerId) entries.delete(key);
       }
+    };
+  });
+}
+
+// A different tab may already have replaced or acknowledged this request.
+export function updateRejectedSpecialist(key: AttachmentDraftKey, id: string, action: 'reject' | 'edit'): Promise<AttachmentDraft | null> {
+  return transactBotDraft('readwrite', (entries, result) => {
+    const read = entries.get(key);
+    read.onsuccess = () => {
+      const stored: AttachmentDraft | undefined = read.result;
+      if (!stored?.request || stored.request.id !== id) return result(null);
+      const next = action === 'edit'
+        ? { sources: stored.sources }
+        : { ...stored, request: { ...stored.request, specialistRejected: true } };
+      if (action === 'edit' && !next.sources.length) entries.delete(key);
+      else entries.put(next, key);
+      result(next);
     };
   });
 }

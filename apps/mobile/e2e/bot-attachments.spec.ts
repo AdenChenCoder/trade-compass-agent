@@ -223,6 +223,48 @@ test('a paired phone confirms only the submitted Bot request and preserves attac
     await expect(composer).toHaveValue('');
     await expect(phone.getByRole('button', { name: '移除 原图.png' })).toHaveCount(0);
 
+    // A definite rejection must release the saved specialist without losing the draft.
+    const createSeat = async (name: string) => {
+      const response = await page.request.post('/api/bots', {
+        data: { request_id: 'phone-specialist-' + name, name, instructions: '核对研究资料。' },
+      });
+      expect(response.ok()).toBe(true);
+      return response.json();
+    };
+    const original = await createSeat('原专员');
+    const replacement = await createSeat('替补专员');
+    await phone.reload();
+    await openBot();
+    const picker = phone.getByRole('button', { name: '提及 Bot' });
+    await composer.fill('核对资料');
+    await picker.click();
+    await phone.getByRole('option', { name: /原专员/ }).click();
+    const savedText = await composer.inputValue();
+    await attachments.setInputFiles(upload[0]);
+    expect((await page.request.post(`/api/bots/${original.id}/control`, {
+      data: { action: 'archive', request_id: 'archive-original', expected_revision: original.revision },
+    })).ok()).toBe(true);
+    await send.click();
+    const recover = phone.getByRole('button', { name: '重新选择专员' });
+    await expect(recover).toBeVisible();
+    const rejected = JSON.parse(submissions.at(-1)!);
+    await phone.reload();
+    await openBot();
+    await recover.click();
+    await expect(composer).toHaveValue(savedText);
+    await expect(phone.getByRole('button', { name: '移除 收入核对.md' })).toBeVisible();
+    await expect.poll(() => composer.evaluate((input: HTMLTextAreaElement) =>
+      input.value.slice(input.selectionStart, input.selectionEnd))).toBe('@原专员');
+    await picker.click();
+    await phone.getByRole('option', { name: /替补专员/ }).click();
+    await expect(composer).toHaveValue(savedText.replace('@原专员', '@替补专员'));
+    await send.click();
+    await expect(composer).toHaveValue('');
+    const accepted = JSON.parse(submissions.at(-1)!);
+    expect(accepted.request_id).not.toBe(rejected.request_id);
+    expect(accepted.specialist_mentions.map((item: { id: string }) => item.id)).toEqual([replacement.id]);
+    expect(accepted.sources).toEqual(rejected.sources);
+
     await composer.fill('移除连接时清理这份本地草稿。');
     await attachments.setInputFiles(upload[0]);
     await expect(phone.getByRole('button', { name: '发送', exact: true })).toBeEnabled();

@@ -16,6 +16,7 @@ import { BotFollowupReplay } from '../../shared/BotFollowupReplay';
 import { BotObservationReplay, isBotObservationTrigger } from '../../shared/BotObservationReplay';
 import { BotWhyPanel, type WhySelection } from '../../shared/BotWhyPanel';
 import { BotModelCooldown } from '../../shared/BotModelCooldown';
+import { BotRetryNotice } from '../../shared/BotRetryNotice';
 import { BotDecisions } from '../../shared/BotDecisions';
 import { latestTimestampMs, sortByRecency } from '../../shared/recency';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments } from '../../shared/bot-attachments';
@@ -36,6 +37,7 @@ import '../../shared/bot-attention.css';
 import type { Bot, Snapshot } from '../../web/src/lib/bot-api';
 import {
   acknowledgeAttachmentDraft,
+  updateRejectedSpecialist,
   botDraftPrefix,
   loadAttachmentDraft,
   saveAttachmentDraft,
@@ -285,6 +287,7 @@ function MobileBot({
   const submission = useRef<AttachmentDraft['request']>(undefined);
   const previous = browserBotAttachments ? attachmentDraft?.request : submission.current;
   const pendingRequest = previous?.questionAnswer || previous?.text === draft ? previous : undefined;
+  const specialistRejected = pendingRequest?.specialistRejected;
   const answerId = pendingRequest?.questionAnswer ? pendingRequest.reply?.attention_id : undefined;
   const inlineAnswer = !!answerId && view.attentions.some(card => card.id === answerId && card.choices.length > 0);
   const displayedReply = pendingRequest && !pendingRequest.questionAnswer ? pendingRequest.reply : reply;
@@ -406,7 +409,7 @@ function MobileBot({
     };
   }, [computerId, botId, key, attachmentAttempt]);
 
-  const awaitingReceipt = !busy && !readingFiles && attachmentDraft?.request?.id === pendingRequest?.id ? attachmentDraft?.request : undefined;
+  const awaitingReceipt = !specialistRejected && !busy && !readingFiles && attachmentDraft?.request?.id === pendingRequest?.id ? attachmentDraft?.request : undefined;
   const awaitedId = awaitingReceipt?.id;
   useEffect(() => {
     onReceiptRequest(awaitedId ? { botId, requestId: awaitedId } : null);
@@ -479,7 +482,7 @@ function MobileBot({
   async function send(answer?: NonNullable<AttachmentDraft['request']>) {
     if (sendLock.current || busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
     if (answer ? pendingRequest : !pendingRequest && !draft.trim()) return;
-    if (pendingRequest && pendingRequest.id === rejectedReply) return;
+    if (specialistRejected || (pendingRequest && pendingRequest.id === rejectedReply)) return;
     const lifetime = draftLifetime.current;
     const request = answer ?? pendingRequest ?? {
       text: draft, id: crypto.randomUUID(), reply,
@@ -545,6 +548,17 @@ function MobileBot({
       }
     } catch (e) {
       if (draftLifetime.current === lifetime) {
+        if ((request.specialist || request.specialist_mentions?.length) && e instanceof RequestError &&
+            [400, 403, 404, 409, 422].includes(e.status)) {
+          setAttachmentDraft(current => current?.request?.id === request.id
+            ? { ...current, request: { ...request, specialistRejected: true } } : current);
+          try {
+            if (!await updateRejectedSpecialist(attachmentKey, request.id, 'reject')) throw new Error();
+          } catch {
+            if (draftLifetime.current === lifetime) setAttachmentSaveError(true);
+          }
+          if (draftLifetime.current !== lifetime) return;
+        }
         if (request.reply && e instanceof RequestError && [400, 403, 404, 409, 413, 422].includes(e.status)) setRejectedReply(request.id);
         setError(
           sources.length && e instanceof RequestError && e.status === 413
@@ -552,6 +566,38 @@ function MobileBot({
             : errorText(e),
         );
       }
+    } finally {
+      sendLock.current = false;
+      if (draftLifetime.current === lifetime) setBusy(false);
+    }
+  }
+
+  async function editRejectedSpecialist() {
+    if (!pendingRequest?.specialistRejected || sendLock.current || busy || readingFiles) return;
+    const lifetime = draftLifetime.current;
+    sendLock.current = true;
+    setBusy(true);
+    try {
+      const next = await updateRejectedSpecialist(attachmentKey, pendingRequest.id, 'edit');
+      if (draftLifetime.current !== lifetime) return;
+      if (!next) {
+        setAttachmentAttempt(value => value + 1);
+        return;
+      }
+      setAttachmentDraft(next);
+      setAttachmentSaveError(false);
+      setError('');
+      const target = mention.ranges.find(({ mention }) => !roster.some(seat =>
+        seat.id === mention.id && seat.lifecycle === 'active' && seat.spec.name === mention.name
+      )) ?? mention.ranges[0];
+      requestAnimationFrame(() => {
+        const input = composerInput.current;
+        if (!input || draftLifetime.current !== lifetime) return;
+        input.focus();
+        if (target && input.value === pendingRequest.text) input.setSelectionRange(target.start, target.end);
+      });
+    } catch {
+      if (draftLifetime.current === lifetime) setAttachmentSaveError(true);
     } finally {
       sendLock.current = false;
       if (draftLifetime.current === lifetime) setBusy(false);
@@ -730,6 +776,9 @@ function MobileBot({
         </p>
       ) : null}
 
+      {!readError && view.bot.lifecycle === 'active' && view.execution?.retry_after && !view.execution.limited_until ? (
+        <BotRetryNotice until={view.execution.retry_after} className="notice mobile-bot-banner" />
+      ) : null}
       {view.execution?.limited_until ? (
         <BotModelCooldown
           until={view.execution.limited_until}
@@ -932,7 +981,7 @@ function MobileBot({
             onNewTopic={!pendingRequest || pendingRequest.id === rejectedReply ? () => void chooseReply(null) : undefined}
           />
         ) : null}
-        {!busy && !error && !attachmentSaveError && pendingRequest && !inlineAnswer ? (
+        {!busy && !specialistRejected && !error && !attachmentSaveError && pendingRequest && !inlineAnswer ? (
           <p className="notice" role="status">
             发送状态待确认，可直接重试。
           </p>
@@ -1020,12 +1069,15 @@ function MobileBot({
             </label>
           ) : null}
           {mention.trigger}
-          <button
+          {specialistRejected ? (
+            <button type="button" className="secondary" disabled={busy || readingFiles || archived}
+              onClick={() => void editRejectedSpecialist()}>重新选择专员</button>
+          ) : <button
             className="primary mobile-bot-send"
             disabled={busy || readingFiles || !attachmentDraft || (!pendingRequest && !draft.trim()) || archived || inlineAnswer}
           >
             {busy ? '正在保存' : '发送'}
-          </button>
+          </button>}
         </div>
       </form>
 
