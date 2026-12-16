@@ -137,6 +137,11 @@ def review_report_evidence(text, task, tool_results, llm_call) -> list[str]:
 def _quality_queries(name, data):
     """A corrected single/batch query resolves only the same symbol and period."""
     timeframe = data.get("timeframe", "1d" if name in {"get_bars", "batch_get_bars"} or name.startswith("compute_") else "")
+    if (name == "bot_decide" and isinstance(data.get("watch_key"), str) and isinstance(data.get("symbol"), str)
+            and (data.get("code") == "invalid_watch_shape" or data.get("state") == "registered")):
+        # Only an accepted registration of these exact conditions supersedes a malformed proposal.
+        yield (name, data["symbol"], data["watch_key"]), data
+        return
     if name == "write_memory":
         if data.get("error_type") == "invalid_scope":
             timeframe = f"invalid_scope:{data.get('content_hash', '')}"
@@ -215,6 +220,9 @@ def assess_data_quality(
                 result.reject("memory_validation_failed", result.warnings[-1], name, scope)
             continue
         if data.get("error") or data.get("unavailable") is True:
+            if name == "bot_decide" and data.get("code") == "invalid_watch_shape":
+                result.warnings.append(f"盘中提醒（{scope}）未登记，观察条件格式有误。")
+                continue
             if name == "write_memory":
                 result.warnings.append(f"归档记忆未保存{'（' + scope + '）' if scope else ''}：{data.get('error') or '未确认写入结果'}")
                 continue

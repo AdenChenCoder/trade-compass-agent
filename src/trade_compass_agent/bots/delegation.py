@@ -11,7 +11,6 @@ from pydantic import Field
 
 from trade_compass_agent.bots.models import Contract
 
-from trade_compass_agent.bots import cascades
 from trade_compass_agent.bots.delegation_artifacts import read_bound, verified
 from trade_compass_agent.bots.store import BotError, encode, now
 from trade_compass_agent.concurrency import atomic_write
@@ -228,8 +227,8 @@ def approve(service, db, main, attention_id, proposal):
             raise BotError("delegation_source_unavailable", "委派资料暂时无法读取，请重新附上原始资料。") from exc
     for binding in scope.get("artifacts", []):
         read_bound(service, db, main["id"], binding)
-    if not 1 <= scope["hop_count"] < cascades.MAX_HOPS:
-        raise BotError("cascade_stopped", cascades.STOPPED_MESSAGE)
+    if scope["hop_count"] < 1:
+        raise BotError("delegation_scope", "委派来源无效。")
     stamp = now()
     seconds = min(bot["spec"]["budget"]["run_seconds"] for bot in (main, specialist))
     deadline = (datetime.fromisoformat(stamp) + timedelta(seconds=seconds)).isoformat()

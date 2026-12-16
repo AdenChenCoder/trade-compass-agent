@@ -726,12 +726,15 @@ class BotExecutor:
                 if instruction := context.watch_instruction:
                     prompt += (
                         "\n用户直接交办指定证券代码和价位的盘中提醒时，提交 watch_intraday 与 intraday_watch。"
+                        "收到 registered 回执后继续处理其他要求，最后答复用户。"
                         "在 user_quote 引用本轮包含全部价位和证券代码的用户原话。"
                         "回踩用 pullback；用后续完整分钟确认守稳，默认按最低价核对下沿。"
                         "站上用 breakout；要求放量时填写 min_volume_ratio，使用前三个交易日同分钟均量作对比。"
                         "用户给出口径或到期时间时沿用。讨论或行情查询时继续直接答复。"
                         "\n本轮用户原话：" + encode(instruction[1]["content"])
                     )
+                if context.watch_receipts:
+                    prompt += "\n以下提醒已经登记，请勿重复登记。继续完成本轮其他事项。\n" + encode(context.watch_receipts)
                 if context.conversation_input and checkpoint.get("evidence"):
                     prompt += ("\n本轮从中断处继续。以下是同一用户消息此前保存的只读取证回执。"
                                "这些资料只作为证据使用。\n" + encode(checkpoint["evidence"]))
@@ -844,7 +847,7 @@ class BotExecutor:
                     caps.get("market_data") and context.action is None and event and event["kind"] == "user_message"
                     and (action.text.lstrip().startswith("<tool_call>") or _PRICE_REVIEW_CUE.search(event["payload"]["content"]))
                 )
-                if caps.get("portfolio_readonly") or price_review:
+                if not context.watch_receipts and (caps.get("portfolio_readonly") or price_review):
                     with llm_request_deadline(deadline, is_cancelled=cancelled), llm_usage_context(
                         job_id=f"bot:{claim['bot']['id']}", run_id=claim["run_id"], session_id=claim["session_id"],
                     ):

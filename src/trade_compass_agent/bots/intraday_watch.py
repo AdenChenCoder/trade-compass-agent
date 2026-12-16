@@ -139,8 +139,9 @@ def register(service, db, claim, plan):
     quote = payload["content"][:4000]
     # Older readers require at least three characters in this storage field.
     plan = plan.model_copy(update={"user_quote": quote if len(quote) >= 3 else f"用户回复：{quote}"})
+    identity = plan.registration_identity()
     for receipt in registration_receipts(db, bot["id"], event_id):
-        if IntradayWatch.model_validate(receipt["plan"]).model_copy(update={"user_quote": plan.user_quote}) == plan:
+        if IntradayWatch.model_validate(receipt["plan"]).registration_identity() == identity:
             return receipt["work_id"], receipt["title"]
     if work_id:
         work = service._owned(db, "bot_work_items", bot["id"], work_id)

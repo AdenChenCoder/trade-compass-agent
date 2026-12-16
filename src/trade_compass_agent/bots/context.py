@@ -8,13 +8,15 @@ from functools import cached_property
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import ValidationError
+
 from trade_compass_agent.bots.evidence_boundary import AUTHORITY_ACTIONS, PUBLIC_TEXT_TOOLS, SCOPED_TEXT_TOOLS
 from trade_compass_agent.bots.tracking import WORK_ACTIONS as TRACKING_WORK_ACTIONS
 from trade_compass_agent.bots.experiments import ExperimentIntent, ExperimentRequest, run_experiment
 from trade_compass_agent.bots.labs import (
     CreateLabInput, ReadLabInput, TradeLabInput, create_lab, read_lab_trade_records, read_labs, trade_lab,
 )
-from trade_compass_agent.bots.models import Action, DelegationResearchAction, WorkflowResearchAction
+from trade_compass_agent.bots.models import Action, DelegationResearchAction, IntradayWatch, WorkflowResearchAction
 from trade_compass_agent.bots.orders import order_card_block_reason
 from trade_compass_agent.bots.scoped_tools import (
     inspect_pdf_source,
@@ -28,6 +30,10 @@ from trade_compass_agent.runtime.specialists import subagents
 
 MARKET_TOOLS = frozenset({"get_bars", "get_fundamentals", "get_events", "compute_ma", "compute_rsi", "compute_macd", "compute_bollinger", "compute_volume_ratio", "sina_realtime_quote"})
 WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_announcements", "search_research_reports"})
+
+
+def _watch_identity(plan: IntradayWatch):
+    return {"symbol": plan.symbol, "watch_key": digest(plan.registration_identity())}
 
 
 def schema(name, description, parameters):
@@ -111,6 +117,16 @@ class BotRuntimeContext:
 
         with self.service.connect() as db:
             return direct_instruction(db, self.claim)
+
+    @cached_property
+    def watch_receipts(self):
+        if not self.conversation_input or not (instruction := self.watch_instruction):
+            return {}
+        from trade_compass_agent.bots.intraday_watch import registration_receipts
+
+        with self.service.connect() as db:
+            return {row["work_id"]: row["title"]
+                    for row in registration_receipts(db, self.claim["bot"]["id"], instruction[0])}
 
     @property
     def private_memory_root(self) -> Path:
@@ -477,7 +493,19 @@ class BotRuntimeContext:
                 args = DelegationResearchAction.model_validate(args).model_dump()
             elif self.is_task_research:
                 args = WorkflowResearchAction.model_validate(args).model_dump()
-            action = Action.model_validate(args)
+            try:
+                action = Action.model_validate(args)
+            except ValidationError:
+                if not isinstance(args, dict) or args.get("kind") != "watch_intraday" or "intraday_watch" in args:
+                    raise
+                # Correlate a misplaced plan with a later receipt. Never execute a repaired input.
+                fields = {key: args[key] for key in IntradayWatch.model_fields if key in args}
+                if isinstance(fields.get("symbol"), int):
+                    fields["symbol"] = str(fields["symbol"])
+                plan = IntradayWatch.model_validate(fields)
+                return encode({"error": "请将观察条件放入 intraday_watch，证券代码使用六位字符串。",
+                               "code": "invalid_watch_shape", "execution": "not_applied", "tool": name,
+                               **_watch_identity(plan)})
             if action.requested_data_quotes and not self.claim.get("delegation"):
                 raise BotError("delegation_scope", "当前并非专员委派。", 403)
             if self.claim.get("close_review"):
@@ -519,14 +547,38 @@ class BotRuntimeContext:
                     action = action.model_copy(update={"kind": "finish_work"})
                 elif action.kind in {"start_work", "create_responsibility", "propose_rules", "propose_skill", "revise_work", "remember"}:
                     raise BotError("invalid_action", "后台工作需要明确完成、出卡、等待或下一步")
+            if action.kind in {"remember", "schedule_wakeup"}:
+                from trade_compass_agent.bots import store
+
+                try:
+                    if action.kind == "remember":
+                        with self.service.connect() as db:
+                            self.service.validate_memory_source(db, self.claim, action)
+                    else:
+                        self.service.validate_wakeup(self.claim, action, store.now())
+                except BotError as exc:
+                    if exc.code not in {"invalid_evidence", "invalid_wakeup"}:
+                        raise
+                    return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if action.kind == "watch_intraday":
                 if not self.watch_instruction:
                     raise BotError("watch_scope", "当前执行范围无法登记盘中提醒。", 403)
-                from trade_compass_agent.bots.intraday_watch import validate_registration
+                from trade_compass_agent.bots.intraday_watch import register, validate_registration
 
-                with self.service.connect() as db:
+                # A conversation may run several independent actions before its
+                # final decision. Store the watch without consuming the turn.
+                with self.service.connect(write=self.conversation_input) as db:
+                    if not self.service._valid(db, self.claim):
+                        raise BotError("stale_run", "当前执行已失效。", 409)
                     self.service.require_internal_authority(db, self.claim)
-                    validate_registration(self.service, db, self.claim, action.intraday_watch)
+                    if self.conversation_input:
+                        work_id, receipt = register(self.service, db, self.claim, action.intraday_watch)
+                    else:
+                        validate_registration(self.service, db, self.claim, action.intraday_watch)
+                if self.conversation_input:
+                    self.watch_receipts[work_id] = receipt
+                    return encode({"state": "registered", "work_id": work_id, "message": receipt,
+                                   **_watch_identity(action.intraday_watch)})
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)

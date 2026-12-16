@@ -167,7 +167,7 @@ def _suspension_issues(db, bot, at):
 
 
 def _backlog_issues(db, bot, stamp, cutoff, cooling):
-    from trade_compass_agent.bots import announcement_review, cascades, work_events
+    from trade_compass_agent.bots import announcement_review, work_events
 
     bot_id = bot["id"]
     busy_events, busy_work = set(), set()
@@ -201,7 +201,7 @@ def _backlog_issues(db, bot, stamp, cutoff, cooling):
         "WHERE w.bot_id=? AND w.state NOT IN ('cancelled','completed') AND x.state IN ('pending','attached') AND x.ready_at<=?",
         (bot_id, cutoff),
     ):
-        if not work_events.live_batch(db, row["id"]) or cascades.stopped(db, {"bot_id": bot_id, "id": row["work_id"]}):
+        if not work_events.live_batch(db, row["id"]):
             continue
         yield _issue(f"batch:{row['id']}", row["ready_at"], row["title"],
                      f"{row['symbol']} 的订阅事件仍未完成核对。可打开原工作查看进度。", work_id=row["work_id"],

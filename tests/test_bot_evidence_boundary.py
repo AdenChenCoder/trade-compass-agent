@@ -297,3 +297,20 @@ def test_reuse_requires_same_run_session_body_and_immutable_report(bot):
     response.summary = answer
     (service.data_dir / "report_artifacts" / f"{reference['artifact_id']}.json").write_text("{}")
     assert engine._response_publication(claim, response) is None
+
+
+def test_memory_rejection_stays_in_the_loop_until_literal_record_is_corrected(bot):
+    service, bot_id = bot
+    preference = "样例报告使用周线"
+    request = service.send(bot_id, MessageInput(request_id=uuid4().hex, content=f"记住：{preference}"))
+    claim = service.claim("coordinate")
+    context = BotRuntimeContext(service, claim)
+    action = {"kind": "remember", "memory_source_id": request["source_ids"][0], "memory_quote": "样例报告使用日线"}
+    rejected = json.loads(context.execute("bot_decide", action, None))
+    assert rejected["code"] == "invalid_evidence" and rejected["execution"] == "not_applied"
+    assert context.action is None and not service.snapshot(bot_id)["memory"]
+    action["memory_quote"] = preference
+    assert json.loads(context.execute("bot_decide", action, None))["state"] == "proposed"
+    service.finish(claim, context.action)
+    memory, = BotService(service.data_dir, service.memory_dir).snapshot(bot_id)["memory"]
+    assert preference in memory.values()
