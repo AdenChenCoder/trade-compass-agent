@@ -42,7 +42,7 @@ export function AppLayout() {
       desktop.removeEventListener("change", onResize);
     };
   }, [closeMenu, menuOpen]);
-  const current = navigation.flatMap(group => group.items).find(item => item.path === pathname || pathname.startsWith(`${item.path}/`));
+  const current = pathname === "/research-tasks" ? { path: pathname, label: "研究任务" } : navigation.flatMap(group => group.items).find(item => item.path === pathname || pathname.startsWith(`${item.path}/`));
   const childLabel = breadcrumb?.path === pathname ? breadcrumb.label : null;
 
   return (

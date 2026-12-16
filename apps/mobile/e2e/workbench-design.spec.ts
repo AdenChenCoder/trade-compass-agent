@@ -174,3 +174,45 @@ test('observation links update an open Bot without replacing its draft', async (
   await expect(page.getByText('观察目标 ' + 'a'.repeat(32), { exact: true })).toBeVisible();
   await expect(input).toHaveValue('保留正在编辑的草稿');
 });
+
+test('research task receipts open the requested record and distinguish missing and empty', async ({ page }) => {
+  const id = '19477001-aaa1-41fb-990a-41a52aa19768';
+  const task = {
+    id, title: '观察行业需求', status: 'active', deadline_passed: false,
+    spec: { symbols: ['SZ000001'], hypotheses: [{ id: 'a', statement: '核对需求变化', evidence_requirements: ['月度报告'] }],
+      schedule: { time: '13:00', timezone: 'Asia/Shanghai' }, ends_at: '2030-01-01T00:00:00Z' },
+    execution: { state: 'scheduler_stopped', checks_used: 0 },
+  };
+  await page.goto('/research-tasks');
+  await expect(page.getByText('暂无研究任务')).toBeVisible();
+  await page.goto('/research-tasks?task=' + id);
+  await expect(page.getByText('没有找到这项研究任务。')).toBeVisible();
+  await page.route('**/api/research/tasks?after=0', route => route.fulfill({ json: { tasks: [task], next_cursor: null } }));
+  await page.route('**/api/research/tasks/' + id, route => route.fulfill({ json: task }));
+  await page.route('**/api/research/tasks/' + id, route => route.fulfill({
+    status: 503, json: { detail: '读取失败' },
+  }), { times: 1 });
+  await page.reload();
+  await expect(page.getByText('无法读取研究任务')).toBeVisible();
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await expect(page.getByText('核对需求变化')).toBeVisible();
+  await expect(page.getByText('自动检查未运行')).toBeVisible();
+  await page.getByRole('link', { name: '全部任务' }).click();
+  await page.getByRole('link', { name: /观察行业需求/ }).click();
+  await expect(page.getByText('月度报告')).toBeVisible();
+  await expect(page).toHaveURL('/research-tasks?task=' + id);
+});
+
+test('Bot retry window expires without claiming success', async ({ page }) => {
+  const deadline = new Date(Date.now() + 4000).toISOString();
+  await page.route('**/api/bots/*', async route => {
+    const response = await route.fetch();
+    const snapshot = await response.json();
+    await route.fulfill({ response, json: { ...snapshot, execution: { ...snapshot.execution, retry_after: deadline } } });
+  });
+  await page.goto('/bots');
+  const notice = page.getByText(/最早可在/);
+  await expect(notice).toBeVisible();
+  await expect(notice.locator('time')).toHaveAttribute('datetime', deadline);
+  await expect(notice).toHaveCount(0, { timeout: 6000 });
+});

@@ -428,3 +428,28 @@ export async function updateSchedulerConfig(
   });
   return parseJson<SchedulerConfigUpdateResponse>(res);
 }
+
+export type ResearchTask = {
+  id: string;
+  title: string;
+  status: "active" | "paused" | "cancelled" | "ended";
+  deadline_passed: boolean;
+  spec: {
+    symbols: string[];
+    hypotheses: { id: string; statement: string; evidence_requirements: string[] }[];
+    schedule: { time: string; timezone: string };
+    ends_at: string;
+  };
+  execution: { state: string; next_check_at: string | null; last_check_at: string | null; checks_used: number };
+};
+
+export async function fetchResearchTask(id: string, signal: AbortSignal) {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id)) throw new ApiError("任务链接无效。", 400);
+  return parseJson<ResearchTask>(await fetch(`/api/research/tasks/${id}`, { signal }));
+}
+
+export async function fetchResearchTasks(after: number, signal: AbortSignal) {
+  return parseJson<{ tasks: ResearchTask[]; next_cursor: number | null }>(
+    await fetch(`/api/research/tasks?after=${after}`, { signal }),
+  );
+}

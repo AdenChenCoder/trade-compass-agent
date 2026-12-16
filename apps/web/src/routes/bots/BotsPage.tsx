@@ -70,6 +70,7 @@ import { BotFollowupReplay } from '../../../../shared/BotFollowupReplay';
 import { BotObservationReplay, isBotObservationTrigger } from '../../../../shared/BotObservationReplay';
 import { BotWhyPanel, type WhySelection } from '../../../../shared/BotWhyPanel';
 import { BotModelCooldown } from '../../../../shared/BotModelCooldown';
+import { BotRetryNotice } from '../../../../shared/BotRetryNotice';
 import { BotDecisions } from '../../../../shared/BotDecisions';
 import { latestTimestampMs, sortByRecency } from '../../../../shared/recency';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments, type BotAttachment } from '../../../../shared/bot-attachments';
@@ -779,6 +780,9 @@ function BotStation({
           <div className="bot-notice">
             <span>同步中断，当前显示最近一次记录。</span>
           </div>
+        ) : null}
+        {bot.lifecycle === 'active' && !query.isError && view.execution?.retry_after && !view.execution.limited_until ? (
+          <BotRetryNotice until={view.execution.retry_after} className="bot-notice" />
         ) : null}
         {view.execution?.limited_until ? (
           <BotModelCooldown
