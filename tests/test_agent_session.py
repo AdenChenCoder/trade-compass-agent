@@ -110,7 +110,7 @@ def test_tool_registry_returns_error_json_on_provider_failure() -> None:
     assert "cninfo failed" in payload["error"]
 
 
-def test_scheduled_agent_session_fails_on_tool_round_limit(
+def test_scheduled_agent_session_keeps_empty_answer_incomplete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -146,10 +146,10 @@ def test_scheduled_agent_session_fails_on_tool_round_limit(
 
     text = session.run("请复盘今天表现", timeout=5)
     assert session.degraded and session.verification["status"] == "incomplete"
-    assert "分析轮次上限" in text
+    assert "尚未生成完整答复" in text
 
 
-def test_scheduled_agent_session_forces_summary_on_tool_round_limit(
+def test_scheduled_agent_session_summarizes_empty_model_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

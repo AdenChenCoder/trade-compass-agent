@@ -496,6 +496,12 @@ class BotRuntimeContext:
             try:
                 action = Action.model_validate(args)
             except ValidationError:
+                if (self.claim["purpose"] == "coordinate" and isinstance(args, dict)
+                        and args.get("kind") == "reply" and (args.get("related_inputs") or args.get("work_reference"))):
+                    return encode({"code": "invalid_reply_reference", "execution": "not_applied",
+                                   "tool": name, "kind": "reply",
+                                   "message": "回复未提交。请只提交 kind=reply 和 text，移除 related_inputs 和 work_reference。"
+                                              "沿用已有回执，不要重复执行已完成的操作。"})
                 if not isinstance(args, dict) or args.get("kind") != "watch_intraday" or "intraday_watch" in args:
                     raise
                 # Correlate a misplaced plan with a later receipt. Never execute a repaired input.
@@ -547,6 +553,20 @@ class BotRuntimeContext:
                     action = action.model_copy(update={"kind": "finish_work"})
                 elif action.kind in {"start_work", "create_responsibility", "propose_rules", "propose_skill", "revise_work", "remember"}:
                     raise BotError("invalid_action", "后台工作需要明确完成、出卡、等待或下一步")
+            if action.kind == "revise_work" and action.work_reference and action.work_id:
+                from trade_compass_agent.bots import handoff
+
+                bot_id = self.claim["bot"]["id"]
+                with self.service.connect() as db:
+                    row = db.execute("SELECT revision FROM bot_work_items WHERE id=? AND bot_id=?",
+                                     (action.work_id, bot_id)).fetchone()
+                    if row and row["revision"] != action.work_reference.revision:
+                        current = action.work_reference.model_copy(update={"revision": row["revision"]})
+                        if linked_work == action.work_id or (not linked_work and handoff.work_named_by_user(
+                                db, bot_id, self.claim["event"], current, action.work_id)):
+                            return encode({"code": "stale_work_revision", "execution": "not_applied",
+                                           "work_id": action.work_id, "revision": row["revision"],
+                                           "message": "工作版本已更新，请核对后重新提交。"})
             if action.kind in {"remember", "schedule_wakeup"}:
                 from trade_compass_agent.bots import store
 

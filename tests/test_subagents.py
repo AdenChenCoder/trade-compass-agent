@@ -313,3 +313,31 @@ def test_child_regenerates_only_the_unexecuted_truncated_batch(tmp_path, monkeyp
     assert requests[1] == requests[2] == ("600000",)
     assert queries == (["600000"] if cut_again else ["600000", "600900"])
     assert bool(output["incomplete_reason"]) is cut_again
+
+
+@pytest.mark.parametrize("stuck", [False, True])
+def test_child_tracks_own_progress_past_legacy_ceiling(tmp_path, monkeypatch, stuck):
+    from trade_compass_agent.runtime import turn_health
+
+    clock = [0]
+    monkeypatch.setattr(turn_health, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    class Child:
+        calls = 0
+
+        def complete(self, messages, *, tools=None):
+            self.calls += 1
+            clock[0] += 500
+            if self.calls <= 61:
+                return call("get_bars", {"limit": 1 if stuck else self.calls})
+            return call("submit_subagent_result", {"report_markdown": "完成核对", "incomplete_reason": None})
+
+    child = Child()
+    monkeypatch.setattr(asset_runner, "create_chat_client", lambda _: child)
+    output = asset_runner.run_scoped_specialist(
+        subagents._profiles()["risk_advisor"], "核对资料", config=config(tmp_path),
+        schemas=[{"function": {"name": "get_bars"}}], execute_tool=lambda name, args: json.dumps(args),
+        max_rounds=None,
+    )
+    assert bool(output["incomplete_reason"]) is stuck
+    assert child.calls == (4 if stuck else 62)

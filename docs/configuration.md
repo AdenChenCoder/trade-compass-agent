@@ -123,9 +123,9 @@ llm:
   timeout: 900  # seconds waiting for model activity
 ```
 
-`agent.max_tool_rounds` controls the application-managed API or local-model
-loop. Its default is 60, including the final response. A round can request
-several tools. Native Codex keeps its conversation across successful turns
+The API and local-model Agent loops and their autonomous read-only subtasks
+continue while making progress. Existing `agent.max_tool_rounds` values are
+read for compatibility and no longer cap execution. Native Codex keeps its conversation across successful turns
 and has no application-wide tool-call ceiling. See the
 [Agent execution policy](agent-execution-policy.md) for waiting and recovery.
 

@@ -330,7 +330,9 @@ it('renders concise animated live activity with work context and elapsed time wh
     ...snapshot,
     messages: [{ message_id: 'u1', role: 'user', content: '核对 510300 配置空间', timestamp: startedAt }],
     work: [{ id: 'w-live', title: '沪深300ETF 区间核对', objective: '核实模拟仓现金与日线支撑带', state: 'active', revision: 1, outcome: '', updated_at: startedAt }],
-    runs: [{ run_id: 'r-live', work_id: 'w-live', purpose: 'work', status: 'running', error: null, created_at: startedAt }],
+    runs: [{ run_id: 'r-live', work_id: 'w-live', purpose: 'work', status: 'running', error: null, created_at: startedAt,
+      activity: { turn_id: 'r-live', revision: 1, phase: null, outcome: 'running',
+        entries: [{ id: 'read', label: '查询历史行情', status: 'running' }] } }],
   };
   vi.mocked(api.botApi).mockImplementation(async (path='') => (path ? view : {
     bots: [bot], runtime: { running: true, model_configured: true, automatic: true },
@@ -338,6 +340,7 @@ it('renders concise animated live activity with work context and elapsed time wh
   await render();
   const live = container.querySelector('.bot-live-activity')!;
   expect(live).not.toBeNull();
+  expect(container.textContent).toContain('查询历史行情');
   expect(live.textContent).toContain('正在研究 · 沪深300ETF 区间核对');
   expect(live.textContent).toContain('核实模拟仓现金与日线支撑带');
   expect(live.querySelector('.bot-live-elapsed')?.textContent).toMatch(/^\d+s$/);

@@ -110,7 +110,7 @@ def test_continued_api_session_receives_only_current_rules_and_keeps_history(tmp
     ]
 
 
-def test_final_round_keeps_tool_definitions(tmp_path, monkeypatch):
+def test_legacy_round_setting_does_not_disable_tools(tmp_path, monkeypatch):
     seen = []
 
     def stream(messages, **kwargs):
@@ -124,7 +124,7 @@ def test_final_round_keeps_tool_definitions(tmp_path, monkeypatch):
     _, agent = _agent(tmp_path, stream, max_tool_rounds=1)
     assert "继续观察" in agent.run_turn("今天怎么看", session_id="final-round").summary
     choice, tools = seen[0]
-    assert choice == "none"
+    assert choice is None
     assert any(item.get("function", {}).get("name") == "get_bars" for item in tools)
 
 
@@ -229,3 +229,22 @@ def test_local_debate_research_does_not_overlap(monkeypatch):
         client=object(), registry=object(), variables={},
     )
     assert peak == 1 and set(result) == {"one", "two"}
+
+
+def test_qwen_textual_reply_marker_is_consumed_before_publication(tmp_path, monkeypatch):
+    seen = []
+
+    def stream(messages, **kwargs):
+        seen.append(kwargs.get("tools"))
+        if len(seen) == 1:
+            return ChatCompletion(content="<tool_call>\n<function=prepare_chat_reply>\n</function>\n</tool_call>\nnull")
+        return ChatCompletion(content="已完成可读汇总。")
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(
+        stream_complete=stream, name="lmstudio", model="qwen3.8-27b",
+    ))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    _, agent = _agent(tmp_path, stream)
+    result = agent.run_turn("请汇报核对结果", session_id="textual-reply")
+    assert result.summary == "已完成可读汇总。"
+    assert seen[0] and seen[1] is None

@@ -61,6 +61,7 @@ import {
   type StoredSubmission,
 } from './bot-submission-store';
 import { BotAttentionCard, BotConditionalOrders, BotConversationAttention, BotDelegationReceipt, LabSummary, type QuestionAnswerDelivery } from '../../../../shared/BotAttentionCard';
+import { ActivityTimeline } from "@/components/agent/ActivityTimeline";
 import { BotLiveActivity } from '../../../../shared/BotLiveActivity';
 import { BotQuestionReply } from '../../../../shared/BotQuestionReply';
 import { useBotQuestionDraft } from '../../../../shared/use-bot-question-draft';
@@ -578,6 +579,7 @@ function BotStation({
     setDrawer(true);
   }
   const waiting = view.attentions.filter(card => card.state === 'waiting_price' && !card.deadline_reached);
+  const live = view.runs.find(run => run.status === 'running' && run.activity);
   const running = view.runs.some(run => run.status === 'running');
   const inProgress = view.work.filter(work => ['queued', 'active', 'waiting_specialist'].includes(work.state)).length;
   const activeResponsibilities = view.responsibilities.filter(item => item.state === 'active').length;
@@ -927,6 +929,7 @@ function BotStation({
                 );
               })
             )}
+            {live?.activity ? <ActivityTimeline activity={live.activity} running /> : null}
             <BotLiveActivity
               botName={bot.spec.name}
               runs={view.runs}
@@ -1055,6 +1058,7 @@ function BotStation({
                 ) : (
                   <div className="bot-card-stack">
                     {orderedWork.map(work => {
+                      const run = view.runs.find(item => item.work_id === work.id && item.activity);
                       const artifact = orderedArtifacts.find(item => item.work_id === work.id);
                       const labs = [...view.labs, ...unavailableLabs].filter(item => item.work_id === work.id);
                       const duty = view.responsibilities.find(item => item.id === work.responsibility_id && isBotObservationTrigger(item.spec.trigger.kind));
@@ -1076,6 +1080,12 @@ function BotStation({
                         <WorkObjective text={work.objective} />
                         {work.task_context ? <TaskOrigin context={work.task_context} /> : null}
                         {work.outcome ? <WorkOutcome text={work.outcome} /> : null}
+                        {run?.activity ? (
+                          <details className="bot-work-telemetry">
+                            <summary>执行记录</summary>
+                            <ActivityTimeline activity={run.activity} running={run.status === 'running'} />
+                          </details>
+                        ) : null}
                         {work.has_followup_history ? (
                           <div className="bot-work-telemetry">
                             <BotFollowupReplay workId={work.id} request={request} />

@@ -42,7 +42,7 @@ def primary_capabilities() -> Capabilities:
 
 
 class Budget(Contract):
-    """Retain the legacy settings format. Only run_seconds governs execution."""
+    """Retain the legacy settings format. run_seconds only bounds explicitly approved delegations."""
 
     runs_per_day: int = Field(24, ge=1, le=200)
     run_seconds: int = Field(900, ge=10, le=900)
@@ -633,7 +633,7 @@ class Action(Contract):
     tracking: ResearchTracking | None = Field(default=None, description="明确交办的持续只读研究。仅 start_work 时提交。")
     next_review_focus: ResearchReviewFocus | None = Field(default=None, description="仅在完成持续研究一轮且有新证据时，提交下一轮检查重点及调整依据。")
     offered_research: FollowUpOffer | None = Field(default=None, description="仅 offer_follow_up 时提交")
-    related_inputs: UserMessageIds = Field(default_factory=list, description="该工作依赖的较早用户消息，填写 recent_conversation 里的 message_id")
+    related_inputs: UserMessageIds = Field(default_factory=list, description="仅 start_work 或 offer_follow_up 可填写依赖的较早用户消息 ID，取自 recent_conversation。普通 reply 省略此字段。")
     work_reference: WorkReference | None = Field(default=None, description="修改或停止工作时填写该工作的当前版本")
 
     @model_serializer(mode="wrap")

@@ -734,7 +734,7 @@ Regression entry points:
 
 ## Execution budgets and sessions
 
-The [Agent execution policy](agent-execution-policy.md) defines turn limits,
+The [Agent execution policy](agent-execution-policy.md) defines progress checks,
 operation timeouts, health observation and recovery for Agent tasks.
 
 - Parent deadlines and cancellation reach nested tools, research, memory review,
@@ -742,7 +742,9 @@ operation timeouts, health observation and recovery for Agent tasks.
   An HTTP read timeout alone is not a wall-clock budget. Avoid unbounded thread
   joins, reject late worker results and check the budget at trade and learning
   publication boundaries. Terminal states must remain visible.
-- Native tool-call limits and API model-round limits have distinct meanings.
+- Keep normal Agent loops, autonomous read-only children and Bot runs free of
+  fixed round counts and generic elapsed-time caps. Track stalled work per
+  loop. Preserve explicit authorization windows and inherited deadlines.
   Scheduled work needs multiple tool rounds and an output reserve for the selected
   model. Verify supported inference profiles after a model switch. Scope tools to
   the task without relaxing evidence checks. Budget exhaustion retains receipts

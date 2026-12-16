@@ -513,7 +513,7 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
         "用户重问现状时须创建一次新核查，只有本轮工具回执能证实当前数据，历史成果可供定位。"
         "必须调用 bot_decide 提交明确动作，再给用户可读的简短说明；工具仅接收提议，未返回实际执行回执的动作不能称为已完成。"
         "用户说「就按刚才说的做」等明确开工指令时，恢复前几轮已商定的对象、目标与限制，使用 start_work。"
-        "填写 related_inputs，列出实际影响任务的较早用户消息的 message_id。使用用户原话，跳过无关对话。"
+        "仅 start_work 和 offer_follow_up 可用 related_inputs 引用实际影响任务的较早用户消息的 message_id。普通 reply 只需提交 kind 和 text。使用用户原话，跳过无关对话。"
         "在 objective 写清准备核对什么和如何取证。用户还在讨论时，先回答当下的问题。"
         "讨论呈现具体悬而未决的投资判断、事件或跟进需要时，可以用 offer_follow_up 主动建议后续研究。"
         "text 写原本要给用户的答复，标题、计划和 offered_research 单独提交。subject 要逐字来自用户对话。"
@@ -590,17 +590,22 @@ class BotExecutor:
                     context.discovered_tools.add(json.loads(raw)["function"]["name"])
                 except (ValueError, KeyError, TypeError):
                     pass
-        timeout = claim["bot"]["spec"]["budget"]["run_seconds"]
         config = replace(
             bot_config,
-            llm=replace(bot_config.llm, timeout=timeout, max_retries=0),
+            llm=replace(bot_config.llm, max_retries=0),
             agent=replace(bot_config.agent, learning_enabled=False, llm_session_titles=False),
             allow_external_llm_memory=False,
         )
-        deadline = time.monotonic() + max(0, (datetime.fromisoformat(claim["deadline"]) - datetime.now(timezone.utc)).total_seconds())
+        deadline = None
+        if claim["deadline"] is not None:
+            remaining = datetime.fromisoformat(claim["deadline"]) - datetime.now(timezone.utc)
+            deadline = time.monotonic() + max(0, remaining.total_seconds())
+
+        def expired():
+            return deadline is not None and time.monotonic() >= deadline
 
         def cancelled():
-            return service_stopping() or stopped() or time.monotonic() >= deadline or not self.service.valid(claim)
+            return service_stopping() or stopped() or expired() or not self.service.valid(claim)
 
         lease_stop = threading.Event()
 
@@ -681,7 +686,16 @@ class BotExecutor:
                     return
                 if context.conversation_input:
                     context.authorize_launch = lambda action: self._authorize_launch(config, event, action, cancelled)
-                loop = AgentLoop.from_config(config, memory_actor="bot", skill_actor="bot", bot_context=context)
+                from trade_compass_agent.runtime.turn_activity import TurnActivity
+
+                activity = TurnActivity(claim["run_id"])
+
+                def capture_event(event):
+                    if activity.record(event):
+                        self.service.record_activity(claim, activity.snapshot())
+
+                loop = AgentLoop.from_config(config, memory_actor="bot", skill_actor="bot", bot_context=context,
+                                             on_event=capture_event)
                 loop.verify_report_grounding = claim["purpose"] == "work"
                 restored_receipts = []
                 if context.can_dispatch_subagents:
@@ -749,10 +763,10 @@ class BotExecutor:
             if context.stop_committed:
                 return
             if response.interrupted or cancelled():
-                if service_stopping() and not stopped() and time.monotonic() < deadline:
+                if service_stopping() and not stopped() and not expired():
                     self.service.interrupt_for_shutdown(claim)
                     return
-                timed_out = time.monotonic() >= deadline
+                timed_out = expired()
                 self.service.fail(claim, "本轮处理超时，已有记录已保留。" if timed_out else "处理已停止，已有记录已保留。", cancelled=not timed_out, timed_out=timed_out)
                 return
             action = context.action
@@ -865,7 +879,7 @@ class BotExecutor:
                     action = self._authorize_launch(config, event, action, cancelled)
             self.service.finish(claim, action, degraded=response.degraded, verification=response.verification, config=config)
         except BotCheckpoint as progress:
-            if service_stopping() and not stopped() and time.monotonic() < deadline:
+            if service_stopping() and not stopped() and not expired():
                 self.service.interrupt_for_shutdown(claim)
                 return
             mapped_new = []
@@ -893,13 +907,13 @@ class BotExecutor:
         except (Exception, LLMExecutionCancelled) as exc:
             if context.stop_committed:
                 return
-            if service_stopping() and not stopped() and time.monotonic() < deadline:
+            if service_stopping() and not stopped() and not expired():
                 self.service.interrupt_for_shutdown(claim)
                 return
             if isinstance(exc, ModelRateLimited) and not cancelled() and self.service.defer_model(claim, config, exc):
                 return
             logger.warning("Bot run failed bot=%s run=%s cause=%s", claim["bot"]["id"], claim["run_id"], type(exc).__name__)
-            timed_out = time.monotonic() >= deadline
+            timed_out = expired()
             cancelled_run = not timed_out and (stopped() or not self.service.valid(claim))
             reason = "处理已停止或要求已改变，已有记录已保留。" if cancelled_run else "本轮处理未完成，已有资料与记录已保留。可在工作中继续，或补充消息重试。"
             cause = f"BotError:{exc.code}" if isinstance(exc, BotError) else type(exc).__name__

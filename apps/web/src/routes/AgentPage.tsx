@@ -31,6 +31,7 @@ import {
   patchAgentSessionTitle,
   postAgentControl,
   postAgentTurn,
+  type AgentSessionMessagePage,
   type AgentSessionSummary,
   type SessionMessage,
   type TurnAttachment,
@@ -104,12 +105,21 @@ function messagesFromSession(
       content: message.content,
       sections: sections.length > 0 ? sections : undefined,
       toolCalls,
-      turnId: message.turn_id ?? undefined,
+      turnId: message.role === "assistant" ? message.turn_id ?? undefined : undefined,
       activity: message.activity ?? undefined,
       timestamp: message.timestamp ? Date.parse(message.timestamp) : Date.now(),
     });
   }
   return result;
+}
+
+function readPendingOutput(detail: AgentSessionMessagePage) {
+  const turnId = detail.pending_output_turn_id;
+  if (!turnId) return null;
+  const original = detail.messages.find(
+    (message) => message.role === "user" && message.turn_id === turnId,
+  );
+  return original ? { turnId, message: original.content } : null;
 }
 
 function appendTurnError(
@@ -155,6 +165,7 @@ export function AgentPage() {
   const closeSidebar = useCallback(() => setSidebarOpen(false), []);
   const [streaming, setStreaming] = useState(false);
   const [remoteBusy, setRemoteBusy] = useState(false);
+  const [pendingOutput, setPendingOutput] = useState<{ turnId: string; message: string } | null>(null);
   const [activity, setActivity] = useState<TurnActivity | null>(null);
   const activityRef = useRef<TurnActivity | null>(null);
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -302,6 +313,7 @@ export function AgentPage() {
 
   const clearMissingStoredSession = useCallback(() => {
     clearStoredSessionId();
+    setPendingOutput(null);
     setSessionId(null);
     setMessages([]);
     setNextBefore(null);
@@ -325,6 +337,7 @@ export function AgentPage() {
             before => fetchAgentSessionMessagePage(sessionId!, { limit: MESSAGE_PAGE_SIZE, before, signal: controller.signal }),
             controller.signal);
           if (cancelled) return;
+          setPendingOutput(readPendingOutput(detail));
           setRemoteBusy(!!detail.has_active_turn);
           if (detail.has_active_turn) {
             turnEndedRef.current = false;
@@ -377,6 +390,7 @@ export function AgentPage() {
         if (cancelled) return;
         initialScrollPendingRef.current = true;
         setSessionId(detail.session_id);
+        setPendingOutput(readPendingOutput(detail));
         setMessages(messagesFromSession(detail.messages, detail.page.start_index));
         setNextBefore(detail.page.next_before);
         if (detail.has_active_turn) {
@@ -573,6 +587,7 @@ export function AgentPage() {
         if (controller.signal.aborted) return;
         const stillFollowing = detail.has_active_turn && (!turnId || detail.active_turn_id === turnId);
         if (!stillFollowing) {
+          setPendingOutput(readPendingOutput(detail));
           setMessages(previous => {
             const earlier = previous.filter(message => {
               const index = /^history-(\d+)$/.exec(message.id);
@@ -634,11 +649,10 @@ export function AgentPage() {
     }
   }, [sessionId, streaming]);
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    const originalInput = input.trim();
+  const submitTurn = async (resume?: { turnId: string; message: string }) => {
+    const originalInput = resume?.message ?? input.trim();
     if (!originalInput || streaming || remoteBusy || attachmentReadRef.current) return;
-    const text = sendSkillMessage(originalInput);
+    const text = resume ? originalInput : sendSkillMessage(originalInput);
 
     const urlAttachments = extractUrls(text).map((url) => ({ type: "url" as const, url }));
     const existingUrls = new Set(
@@ -650,12 +664,16 @@ export function AgentPage() {
     ];
     const turnAttachments = mergedAttachments.length > 0 ? mergedAttachments : undefined;
 
-    setInput("");
-    setAttachments([]);
-    setMessages((prev) => [
-      ...prev.filter(message => message.role !== "error"),
-      { id: nextId(), role: "user", content: text, timestamp: Date.now() },
-    ]);
+    if (resume) {
+      setMessages(stripErrorsAfterLastUser);
+    } else {
+      setInput("");
+      setAttachments([]);
+      setMessages((prev) => [
+        ...prev.filter(message => message.role !== "error"),
+        { id: nextId(), role: "user", content: text, timestamp: Date.now() },
+      ]);
+    }
     setStreaming(true);
     clearLiveTurn();
     resetTurnOutcomeRefs(turnOutcomeRef.current);
@@ -682,7 +700,8 @@ export function AgentPage() {
         {
           message: text,
           session_id: sid,
-          attachments: turnAttachments,
+          attachments: resume ? undefined : turnAttachments,
+          resume_turn_id: resume?.turnId,
           stream_key: streamKey,
         },
         { signal: abortController.signal },
@@ -697,13 +716,16 @@ export function AgentPage() {
       }
       void refreshSessions();
 
+      setPendingOutput(null);
       settleTurn({ ...response, ok: true }, response.interrupted, response.activity);
       disconnect();
     } catch (err) {
       if (abortController.signal.aborted || abortTurnRef.current !== abortController) return;
       if (!shouldShowGlobalFailure(turnOutcomeRef.current, "http")) return;
-      setInput(current => current.trim() ? current : originalInput);
-      setAttachments(current => current.length ? current : attachments);
+      if (!resume) {
+        setInput(current => current.trim() ? current : originalInput);
+        setAttachments(current => current.length ? current : attachments);
+      }
       setStreaming(false);
       sseUrlRef.current = null;
       disconnect();
@@ -726,12 +748,18 @@ export function AgentPage() {
     }
   };
 
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    void submitTurn();
+  };
+
   const resetChatState = useCallback(() => {
     disconnect();
     cancelFollowFrame();
     sseUrlRef.current = null;
     streamKeyRef.current = null;
     setResumeStream(null);
+    setPendingOutput(null);
     setMessages([]);
     setInput("");
     setAttachments([]);
@@ -784,6 +812,7 @@ export function AgentPage() {
       initialScrollPendingRef.current = true;
       setSessionId(detail.session_id);
       setStoredSessionId(detail.session_id);
+      setPendingOutput(readPendingOutput(detail));
       setMessages(messagesFromSession(detail.messages, detail.page.start_index));
       setNextBefore(detail.page.next_before);
       if (detail.has_active_turn) {
@@ -1071,6 +1100,11 @@ export function AgentPage() {
                 <Paperclip className="h-4 w-4" /><span>附件</span>
               </Button>
 
+              {pendingOutput && !streaming && !remoteBusy ? (
+                <Button type="button" variant="ghost" onClick={() => void submitTurn(pendingOutput)}>
+                  继续回复
+                </Button>
+              ) : null}
               <div className="skill-composer-field">
                 <ComposerHighlights className="skill-composer-highlights" input={textareaRef} text={input} ranges={skillPicker.ranges} />
                 <ComposerTextarea

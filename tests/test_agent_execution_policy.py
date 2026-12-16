@@ -18,8 +18,8 @@ from trade_compass_agent.runtime.turn_control import TurnRegistry
 from trade_compass_agent.runtime.turn_health import TurnHealth
 
 
-@pytest.mark.parametrize("finish_on, fail_final", [(3, False), (60, False), (60, True)])
-def test_api_round_budget_and_backend_only_diagnostics(tmp_path, monkeypatch, finish_on, fail_final):
+@pytest.mark.parametrize("finish_on, fail_final", [(3, False), (62, False), (62, True)])
+def test_api_agent_keeps_working_past_the_legacy_round_budget(tmp_path, monkeypatch, finish_on, fail_final):
     from report_contract_helpers import report_reply
 
     class Client:
@@ -62,12 +62,9 @@ def test_api_round_budget_and_backend_only_diagnostics(tmp_path, monkeypatch, fi
         assert events[-1].event == "done"
     assert model.calls == finish_on and len(calls) == finish_on - 1
     path = config.data_dir / "diagnostics" / "agent-execution.jsonl"
-    if finish_on == 60:
-        row, = [json.loads(line) for line in path.read_text().splitlines()]
-        assert (row["turn_id"], row["reason"], row["used"], row["limit"]) == ("cap-run", "round_limit", 60, 60)
-        assert row["outcome"] == ("failed" if fail_final else "completed")
-    else:
-        assert not path.exists()
+    assert not path.exists() or all(
+        json.loads(line)["reason"] != "round_limit" for line in path.read_text().splitlines()
+    )
 
 
 def test_watchdog_keeps_progressing_phase_and_records_idle_once(tmp_path):
@@ -88,7 +85,7 @@ def test_watchdog_keeps_progressing_phase_and_records_idle_once(tmp_path):
 
 
 @pytest.mark.parametrize("draft_round", [1, 2])
-def test_candidate_supplement_reserves_api_final_round(tmp_path, monkeypatch, draft_round):
+def test_candidate_supplement_can_finish_past_legacy_api_reserve(tmp_path, monkeypatch, draft_round):
     from trade_compass_agent.runtime.tools.short_stock_review import TOOL, ShortStockReview
 
     class Model:
@@ -124,15 +121,10 @@ def test_candidate_supplement_reserves_api_final_round(tmp_path, monkeypatch, dr
 
     monkeypatch.setattr(loop._tools, "_execute", execute)
     response = loop.run_turn("整理样例", turn_id="supplement")
-    assert model.calls == 2
-    assert ("000001" in review.decisions) is (draft_round == 1)
-    assert response.degraded is (draft_round == 2)
-    path = config.data_dir / "diagnostics" / "agent-execution.jsonl"
-    if draft_round == 2:
-        row, = [json.loads(line) for line in path.read_text().splitlines()]
-        assert (row["reason"], row["used"], row["limit"], row["outcome"]) == ("round_limit", 2, 3, "incomplete")
-    else:
-        assert not path.exists()
+    assert model.calls == draft_round + 1
+    assert not response.degraded
+    assert not review.pending_symbols()
+    assert "放量不足" in response.summary
 
 
 def test_health_distinguishes_slow_operation_from_repeated_unproductive_calls(tmp_path, monkeypatch):
@@ -496,3 +488,96 @@ def test_nonstream_length_never_returns_callable_arguments(monkeypatch, has_call
     with pytest.raises(expected) as caught:
         client.complete([])
     assert type(caught.value) is expected
+
+
+def test_resumed_turn_uses_persisted_text_and_returns_to_original_history(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from datetime import datetime
+    from uuid import uuid4
+
+    from report_contract_helpers import report_reply
+
+    from trade_compass_agent.runtime.output_recovery import OutputCheckpoint
+    from trade_compass_agent.runtime.session import SessionMessageRecord
+    from trade_compass_agent.web.agent_api import session_messages_payload
+
+    class Client:
+        name, model = "lmstudio", "qwen3.6-35b-a3b"
+
+        def stream_complete(self, messages, *, tools=None, **kwargs):
+            if response := report_reply(messages):
+                return response
+            assert tools is None
+            assert "这是已保存的前半段。" in messages[-1].content
+            assert all("prepare_chat_reply" not in (message.content or "") for message in messages)
+            assert any("isolated receipt" in message.content for message in messages)
+            return ChatCompletion("这是续写的后半段。")
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Client())
+    monkeypatch.setattr(AgentLoop, "_maybe_background_review", lambda *a, **kw: None)
+    loop = AgentLoop.from_config(config)
+    session = loop.session_store.create()
+    turn_id = str(uuid4())
+    task = "继续整理我的原始材料"
+    loop.session_store.append(session, SessionMessageRecord(
+        role="user", content=task, timestamp=datetime.now(), turn_id=turn_id))
+    loop.session_store.append(session, SessionMessageRecord(
+        role="assistant", content="", timestamp=datetime.now(),
+        tool_calls=[{"id": "read", "type": "function", "function": {"name": "get_bars", "arguments": "{}"}}]))
+    loop.session_store.append(session, SessionMessageRecord(
+        role="tool", name="get_bars", tool_call_id="read", content="isolated receipt", timestamp=datetime.now()))
+    checkpoint = OutputCheckpoint.scoped(config.data_dir, f"{session.session_id}:{turn_id}",
+                                         sha256(task.encode()).hexdigest())
+    checkpoint.save("这是已保存的前半段。")
+
+    restarted = AgentLoop.from_config(config)
+    restarted.activity_snapshot = lambda *args: None
+    page = session_messages_payload(restarted.session_store, session.session_id, 50, None, include_activity=True)
+    assert page.pending_output_turn_id == turn_id
+    response = restarted.run_turn(task, session_id=session.session_id, turn_id=turn_id, resume_output=True)
+    assert response.summary.split("\n", 1)[0] == "这是已保存的前半段。这是续写的后半段。"
+    page = session_messages_payload(restarted.session_store, session.session_id, 50, None, include_activity=True)
+    assert page.pending_output_turn_id is None
+    assert [(record.role, record.turn_id) for record in page.messages if record.turn_id] == [
+        ("user", turn_id), ("assistant", turn_id),
+    ]
+
+
+
+def test_text_checkpoint_leaves_interrupted_line_for_the_model_to_finish():
+    from trade_compass_agent.runtime.output_recovery import TextContinuation
+
+    progress = TextContinuation()
+    assert progress.add_cutoff("第一段写完。\n第二段写到一半") == "第一段写完。\n"
+    assert progress.request()[-1].content.endswith(progress.text)
+    assert progress.add("\n第二段补齐。") == "第二段补齐。"
+    assert progress.text == "第一段写完。\n第二段补齐。"
+
+
+def test_repeated_unproductive_tools_stop_the_actual_loop(tmp_path, monkeypatch):
+    from trade_compass_agent.runtime import turn_health
+    from trade_compass_agent.runtime.exceptions import AgentTurnError
+
+    clock = [0.]
+    calls = []
+
+    class Client:
+        name = model = "fixture"
+
+        def stream_complete(self, messages, **kwargs):
+            calls.append(1)
+            assert len(calls) <= 4
+            clock[0] += 500
+            return ChatCompletion(None, tool_calls=[ToolCall(str(len(calls)), "get_bars", '{"limit": 2}')])
+
+    monkeypatch.setattr(turn_health, "time", type("Clock", (), {"monotonic": lambda: clock[0]}))
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Client())
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample")
+    loop = AgentLoop.from_config(replace(config, agent=replace(config.agent, llm_session_titles=False)))
+    monkeypatch.setattr(loop._tools, "_execute", lambda *_: '{"error":"source unavailable"}')
+    with pytest.raises(AgentTurnError, match="未取得新结果"):
+        loop.run_turn("核对资料", turn_id="stall")
+    assert len(calls) == 3
+    log = config.data_dir / "diagnostics" / "agent-execution.jsonl"
+    assert any(json.loads(line).get("operation") == "repeated_tools" for line in log.read_text().splitlines())

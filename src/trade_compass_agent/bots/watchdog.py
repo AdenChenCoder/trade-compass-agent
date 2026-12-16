@@ -173,7 +173,7 @@ def _backlog_issues(db, bot, stamp, cutoff, cooling):
     busy_events, busy_work = set(), set()
     for run in db.execute(
         "SELECT r.event_id,r.work_id FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.bot_id=? "
-        "AND ((j.status='running' AND r.lease_until>=? AND r.deadline>=?) OR r.retry_after>?)", (bot_id, stamp, stamp, stamp),
+        "AND ((j.status='running' AND r.lease_until>=? AND (r.deadline IS NULL OR r.deadline>?)) OR r.retry_after>?)", (bot_id, stamp, stamp, stamp),
     ):
         busy_events.add(run["event_id"])
         busy_work.add(run["work_id"])

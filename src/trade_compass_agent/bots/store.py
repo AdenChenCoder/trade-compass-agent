@@ -123,6 +123,7 @@ CREATE TABLE IF NOT EXISTS bot_work_items(
 CREATE TABLE IF NOT EXISTS bot_work_revisions(
  work_id TEXT NOT NULL, revision INTEGER NOT NULL, snapshot TEXT NOT NULL,
  created_at TEXT NOT NULL, PRIMARY KEY(work_id,revision));
+CREATE TABLE IF NOT EXISTS bot_run_activity(run_id TEXT PRIMARY KEY, activity TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bot_runs(
  run_id TEXT PRIMARY KEY REFERENCES job_runs(id), bot_id TEXT NOT NULL,
  work_id TEXT, purpose TEXT NOT NULL, bot_revision INTEGER NOT NULL,
@@ -993,9 +994,10 @@ class BotService:
                 except (OSError, ValueError, KeyError, TypeError):
                     result.setdefault("unavailable_labs", []).append({"id": lab["id"], "name": lab["name"], "work_id": lab["work_id"]})
             result["runs"] = [
-                dict(r)
+                self._snapshot_run(r)
                 for r in db.execute(
-                    "SELECT r.run_id,r.work_id,r.purpose,r.execution_session_id,j.status,j.created_at,j.finished_at,j.error,j.message "
+                    "SELECT (SELECT activity FROM bot_run_activity WHERE run_id=r.run_id) AS activity,"
+                    "r.run_id,r.work_id,r.purpose,r.execution_session_id,j.status,j.created_at,j.finished_at,j.error,j.message "
                     "FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.bot_id=? ORDER BY j.created_at DESC LIMIT 60",
                     (bot_id,),
                 )
@@ -2408,7 +2410,7 @@ class BotService:
             recover_workflow_work(db)
         stamp = now()
         with self.connect(write=True) as db:
-            expired = db.execute("SELECT r.*,j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE j.status='running' AND (r.lease_until<? OR r.deadline<?)", (stamp, stamp)).fetchall()
+            expired = db.execute("SELECT r.*,j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE j.status='running' AND (r.lease_until<? OR r.deadline<=?)", (stamp, stamp)).fetchall()
             for run in expired:
                 review_lab_trade = self._lab_trade_in_run(db, run["run_id"])
                 retry = not review_lab_trade and self._retry_state(db, run)
@@ -2615,18 +2617,20 @@ class BotService:
                     db.execute("UPDATE bot_work_items SET state=?,updated_at=? WHERE id=?",
                                (ACTIVE if assignment else "active", stamp, work["id"]))
                 run_id, token = uuid4().hex, uuid4().hex
-                seconds = bot["spec"]["budget"]["run_seconds"]
-                deadline = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+                # Renewable leases establish ownership. Only business and parent
+                # deadlines can expire an otherwise healthy execution.
+                deadlines = []
                 if price_assessment and not assessment_parts:
-                    deadline = min(deadline, candidate["expiry"])
+                    deadlines.append(candidate["expiry"])
                 if assignment:
-                    deadline = min(deadline, assignment["deadline"])
+                    deadlines.append(assignment["deadline"])
                 if parent_deadline:
-                    deadline = min(deadline, parent_deadline)
+                    deadlines.append(parent_deadline)
                 if close:
                     local = datetime.fromisoformat(stamp).astimezone(ZoneInfo("Asia/Shanghai"))
                     midnight = (local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(timezone.utc)
-                    deadline = min(deadline, midnight.isoformat())
+                    deadlines.append(midnight.isoformat())
+                deadline = min(deadlines, default=None)
                 lease = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
                 db.execute("INSERT INTO job_runs(id,job_id,trigger,status,started_at,created_at) VALUES(?,?,?,'running',?,?)", (run_id, f"bot:{bot['id']}", "agent", stamp, stamp))
                 db.execute(
@@ -2759,7 +2763,7 @@ class BotService:
             "SELECT r.*,j.status,b.revision,b.lifecycle,b.spec AS current_spec FROM bot_runs r JOIN job_runs j ON j.id=r.run_id JOIN bots b ON b.id=r.bot_id WHERE r.run_id=?",
             (claim["run_id"],),
         ).fetchone()
-        if not row or row["status"] != "running" or row["lease_token"] != claim["token"] or row["lease_until"] < now() or row["deadline"] < now() or row["lifecycle"] == "archived":
+        if not row or row["status"] != "running" or row["lease_token"] != claim["token"] or row["lease_until"] < now() or (row["deadline"] is not None and row["deadline"] <= now()) or row["lifecycle"] == "archived":
             return False
         current_spec = BotSpec.model_validate_json(row["current_spec"]).model_dump()
         previous_spec = claim["bot"]["spec"]
@@ -2863,6 +2867,32 @@ class BotService:
         if batch_id := claim.get("event_batch"):
             policy = {**policy, "event_batch": batch_id}
         return digest(policy)
+
+    @staticmethod
+    def _snapshot_run(row):
+        run = dict(row)
+        if not run["activity"]:
+            run["activity"] = None
+            return run
+        activity = json.loads(run["activity"])
+        if run["status"] != "running" and activity["outcome"] == "running":
+            outcome = {
+                "completed": "done", "degraded": "partial", "interrupted": "stopped",
+                "skipped": "stopped", "model_limited": "stopped",
+            }.get(run["status"], "failed")
+            activity.update(outcome=outcome, revision=activity["revision"] + 1, phase=None, phase_kind=None)
+            for entry in activity["entries"]:
+                if entry["status"] == "running":
+                    entry["status"] = "unknown"
+        run["activity"] = activity
+        return run
+
+    def record_activity(self, claim, activity):
+        if not activity:
+            return
+        with self.connect(write=True) as db:
+            if self._valid(db, claim):
+                db.execute("INSERT OR REPLACE INTO bot_run_activity(activity,run_id) VALUES (?,?)", (encode(activity), claim["run_id"]))
 
     def save_active_evidence(self, claim, evidence):
         with self.connect(write=True) as db:
@@ -3530,6 +3560,8 @@ class BotService:
             elif action.kind == "revise_work":
                 if not work or not event or event["kind"] != "user_message":
                     raise BotError("scope_violation", "修订需要用户输入和明确工作")
+                if action.work_reference and action.work_reference.revision != work["revision"]:
+                    raise BotError("stale_work_revision", "工作版本已更新，请重新核对")
                 if event["payload"].get("work_id") != work["id"]:
                     self._revise_work(db, work, event["payload"]["content"])
                 self._event(db, bot["id"], "work_instruction", f"instruction:{event['id']}", {"work_id": work["id"], "event_id": event["id"]}, state="consumed")

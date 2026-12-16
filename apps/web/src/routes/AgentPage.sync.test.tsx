@@ -18,12 +18,14 @@ let root: Root; let element: HTMLDivElement; let count: number;
 let failBefore: number | null; let cursors: number[];
 let extraMessages: { role: string; content: string; turn_id?: string; activity?: TurnActivity }[];
 let active: boolean;
+let pending: string | undefined;
 let activeTurnId: string | undefined;
 const contents = (size: number) => Array.from({ length: size }, (_, i) => `历史消息 ${i}`);
 const rendered = () => [...element.querySelectorAll('[data-testid="agent-message-list"] [data-message-index]')].map(node => node.textContent?.trim());
 const sync = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(2000); }); };
 
 beforeEach(async () => {
+  pending = undefined;
   vi.useFakeTimers(); count = 50; failBefore = null; cursors = []; extraMessages = []; active = false; activeTurnId = undefined;
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
@@ -36,7 +38,7 @@ beforeEach(async () => {
       if (query.has("before")) cursors.push(end);
       if (query.has("before") && end === failBefore) return new Response("Unavailable", { status: 503 });
       const start = Math.max(0, end - Number(query.get("limit")));
-      return Response.json({ session_id: "original", updated_at: "2026-09-14", has_active_turn: active, active_turn_id: activeTurnId,
+      return Response.json({ session_id: "original", updated_at: "2026-09-14", has_active_turn: active, active_turn_id: activeTurnId, pending_output_turn_id: pending,
         messages: transcript.slice(start, end),
         page: { start_index: start, next_before: start || null, total_messages: transcript.length } });
     }
@@ -607,4 +609,18 @@ it.each([
   await draft(`请用 ${token}检查今天的记录。`);
   await submit();
   expect(requests[0].message).toBe(`请用 [请使用 ${name} 技能]检查今天的记录。`);
+});
+
+it("offers continuation only for the pending question and preserves an unrelated draft", async () => {
+  await draft("稍后再问");
+  extraMessages = [{ role: "user", content: "原问题", turn_id: "original-turn" }];
+  pending = "original-turn";
+  await sync();
+  expect(element.textContent).toContain("继续回复");
+  pending = undefined;
+  extraMessages.push({ role: "assistant", content: "完整答复", turn_id: "original-turn" });
+  await sync();
+  expect(element.textContent).not.toContain("继续回复");
+  expect(rendered().slice(-2)).toEqual(["原问题", "完整答复"]);
+  expect(element.querySelector("textarea")?.value).toBe("稍后再问");
 });

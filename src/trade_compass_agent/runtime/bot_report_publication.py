@@ -697,23 +697,30 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
                 # A composition repair consumes the spare publication call.
                 # Only an unfinished generation may use one bounded continuation.
                 review_options = {"final_output_reserve": 6144} if timed_premarket else {}
-                with (_report_review_window(audit_reserve, check_active),
-                      llm_review_generation(max_tokens=8192, allow_finalization=allow_audit_finalization,
-                                            **review_options) as generation):
+                with _report_review_window(audit_reserve, check_active):
                     try:
-                        raw_audit = call(audit_prompt, audit_payload)
+                        with llm_review_generation(max_tokens=8192, allow_finalization=allow_audit_finalization,
+                                                   **review_options) as generation:
+                            try:
+                                raw_audit = call(audit_prompt, audit_payload)
+                            except (LLMIncompleteResponseError, LLMOutputLimitError):
+                                if not generation.can_finalize:
+                                    raise
+                                check_active()
+                                audit_stage = "audit_finalization"
+                                attempts.append({"factual_audit_finalization": {
+                                    "initial_output_limit": generation.initial_limit,
+                                    "final_output_limit": generation.remaining_limit,
+                                    "total_output_limit": generation.total_limit}})
+                                with llm_review_finalization(generation) as prefix:
+                                    raw_audit = prefix + call(audit_prompt, audit_payload)
+                        factual_audit = FactAudit.model_validate(_json_value(raw_audit))
                     except (LLMIncompleteResponseError, LLMOutputLimitError):
-                        if not generation.can_finalize:
+                        if delegation is None or len(audit_items) < 2:
                             raise
-                        check_active()
-                        audit_stage = "audit_finalization"
-                        attempts.append({"factual_audit_finalization": {
-                            "initial_output_limit": generation.initial_limit,
-                            "final_output_limit": generation.remaining_limit,
-                            "total_output_limit": generation.total_limit}})
-                        with llm_review_finalization(generation) as prefix:
-                            raw_audit = prefix + call(audit_prompt, audit_payload)
-                factual_audit = FactAudit.model_validate(_json_value(raw_audit))
+                        audit_stage = "delegated_audit_parts"
+                        factual_audit = _recover_delegated_audit(
+                            audit_input, extraction, audit_prompt, call, check_active, attempts)
                 check_active()
                 audit_errors = audit_findings(factual_audit, audit_items, catalog, extraction,
                     separate_observations=separate_observations or brief is not None or weekly_strategy,
@@ -1012,6 +1019,55 @@ def _repair_delegation_coverage(original, author_turn, continue_author, publishe
         "original_factual_audit": artifact["factual_audit"], "original_extraction": artifact["factual_extraction"],
     }
     return revised
+
+
+def _recover_delegated_audit(payload, extraction, prompt, call, check_active, attempts):
+    """Partition only failed read-only reviews, keeping the original evidence and deadline."""
+    from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError, LLMOutputLimitError
+    from trade_compass_agent.runtime.report_audit import (
+        ClaimExtraction, FactAudit, UnavailableAuditRow, item_coverage_schema,
+    )
+
+    remaining = 6
+    reviews = []
+
+    def split(items):
+        middle = len(items) // 2
+        visit(items[:middle])
+        visit(items[middle:])
+
+    def visit(items):
+        nonlocal remaining
+        check_active()
+        ids = [item["id"] for item in items]
+        if remaining:
+            remaining -= 1
+            subset = ClaimExtraction(rows=[row for row in extraction.rows if row.id in ids])
+            part = {**payload, "audit_items": items, "extracted_numbers": subset.for_audit(),
+                    "audit_schema": item_coverage_schema(FactAudit, "reviews", items, extracted=subset)}
+            attempt = {"item_ids": ids}
+            attempts.append({"delegated_audit_part": attempt})
+            try:
+                with llm_review_generation(max_tokens=8192, allow_finalization=False):
+                    raw = call(prompt, json.dumps(part, ensure_ascii=False))
+            except (LLMIncompleteResponseError, LLMOutputLimitError):
+                attempt["status"] = "incomplete"
+                if len(items) > 1:
+                    return split(items)
+            else:
+                try:
+                    audit = FactAudit.model_validate(_json_value(raw))
+                    if sorted(row.id for row in audit.reviews) == sorted(ids):
+                        reviews.extend(audit.reviews)
+                        attempt["status"] = "received"
+                        return
+                except ValueError:
+                    pass
+                attempt["status"] = "invalid"
+        reviews.extend(UnavailableAuditRow(id=item_id) for item_id in ids)
+
+    split(payload["audit_items"])
+    return FactAudit(reviews=reviews)
 
 
 def publish_report(*, task, draft, tool_results, run_scope, call, run_id="", current_tool_results=None,

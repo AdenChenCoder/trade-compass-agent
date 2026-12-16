@@ -18,6 +18,40 @@ from trade_compass_agent.concurrency import file_transaction
 logger = logging.getLogger(__name__)
 
 
+class ToolProgress:
+    """Progress is local to one loop. Parallel siblings cannot reset it."""
+
+    def __init__(self, idle: float):
+        self.idle = idle
+        self._tool_history: deque[tuple[str, str]] = deque(maxlen=20)
+        self._first_unproductive_tool: float | None = None
+        self._unproductive_tools = 0
+
+    def observe(self, name: str, arguments: str | dict, result: str):
+        try:
+            args = json.loads(arguments) if isinstance(arguments, str) else arguments
+            value = json.loads(result)
+        except (TypeError, ValueError):
+            args, value = arguments, result
+        key = (name, sha256(json.dumps([args, value], sort_keys=True, default=str).encode()).hexdigest())
+        failed = isinstance(value, dict) and bool(value.get("error") or value.get("trade_rejected"))
+        repeats = self._tool_history.count(key) + 1
+        self._tool_history.append(key)
+        productive = repeats == 1 and not failed
+        if productive:
+            self._first_unproductive_tool = None
+            self._unproductive_tools = 0
+        else:
+            if self._first_unproductive_tool is None:
+                self._first_unproductive_tool = time.monotonic()
+            self._unproductive_tools += 1
+        return repeats, productive, value
+
+    def stalled(self) -> bool:
+        return (self._unproductive_tools >= 3 and self._first_unproductive_tool is not None
+                and time.monotonic() - self._first_unproductive_tool >= self.idle)
+
+
 class TurnHealth:
     def __init__(self, data_dir: Path, *, turn_id: str, session_id: str, provider: str, model: str, idle: float):
         self.turn_id = turn_id
@@ -33,9 +67,7 @@ class TurnHealth:
         self._activity = time.monotonic()
         self._progress = self._activity
         self._seen: set[tuple[str, str]] = set()
-        self._tool_history: deque[tuple[str, str]] = deque(maxlen=20)
-        self._first_unproductive_tool: float | None = None
-        self._unproductive_tools = 0
+        self._tools = ToolProgress(self.idle)
 
     def cancelled(self) -> bool:
         return self.stalled.is_set() or self._closed.is_set()
@@ -53,25 +85,11 @@ class TurnHealth:
 
     def tool_result(self, name: str, arguments: str | dict, result: str) -> int:
         """Count recent identical outcomes without retaining their contents."""
-        try:
-            args = json.loads(arguments) if isinstance(arguments, str) else arguments
-            value = json.loads(result)
-        except (TypeError, ValueError):
-            args, value = arguments, result
-        key = (name, sha256(json.dumps([args, value], sort_keys=True, default=str).encode()).hexdigest())
-        failed = isinstance(value, dict) and bool(value.get("error") or value.get("trade_rejected"))
         with self._lock:
-            repeats = self._tool_history.count(key) + 1
-            self._tool_history.append(key)
+            repeats, productive, value = self._tools.observe(name, arguments, result)
             self._activity = time.monotonic()
-            if repeats == 1 and not failed:
+            if productive:
                 self._progress = self._activity
-                self._first_unproductive_tool = None
-                self._unproductive_tools = 0
-            else:
-                if self._first_unproductive_tool is None:
-                    self._first_unproductive_tool = self._activity
-                self._unproductive_tools += 1
         if isinstance(value, dict) and value.get("timed_out"):
             self.record("operation_timeout", operation=name)
         # A dispatch rejection implies an earlier success with the same arguments.
@@ -82,8 +100,7 @@ class TurnHealth:
     def tool_loop_stalled(self) -> bool:
         """Assess unproductive calls only between operations, not during a slow call."""
         with self._lock:
-            return (self._unproductive_tools >= 3 and self._first_unproductive_tool is not None
-                    and time.monotonic() - self._first_unproductive_tool >= self.idle)
+            return self._tools.stalled()
 
     def record(self, reason: str, *, operation: str = "", **counts: int | str) -> None:
         with self._lock:

@@ -138,7 +138,7 @@ def run_batch(batch, *, config, schemas, read_tool, on_event=None, journal=None,
             try:
                 output = run_scoped_specialist(
                     profile, task.task, config=config, schemas=schemas, execute_tool=read_tool,
-                    max_rounds=None if journal is not None else config.agent.max_tool_rounds,
+                    max_rounds=None,
                 )
             except (ModelRateLimited, TurnInterruptedError):
                 raise

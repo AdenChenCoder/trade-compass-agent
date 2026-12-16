@@ -550,19 +550,17 @@ def test_original_source_download_checks_ownership(client):
     assert client.get(f'/api/bots/{two}/sources/{source}/original').status_code == 404
 
 
-def test_new_bot_uses_900_seconds_for_coordinate_and_work(bots):
+def test_bot_progress_has_no_fixed_deadline_for_coordinate_or_work(bots):
     bot = create(bots)
     assert bot['spec']['budget']['run_seconds'] == 900
     bots.send(bot['id'], MessageInput(request_id=key(), content='研究'))
     coordinate = bots.claim('coordinate')
-    with bots.connect() as db:
-        started = db.execute('SELECT started_at FROM job_runs WHERE id=?', (coordinate['run_id'],)).fetchone()[0]
-    assert (datetime.fromisoformat(coordinate['deadline']) - datetime.fromisoformat(started)).total_seconds() == pytest.approx(900, abs=.1)
+    assert coordinate['deadline'] is None
+    assert bots.valid(coordinate)
     bots.finish(coordinate, Action(kind='start_work', title='研究', objective='研究', text='收到'))
     worker = bots.claim('work')
-    with bots.connect() as db:
-        started = db.execute('SELECT started_at FROM job_runs WHERE id=?', (worker['run_id'],)).fetchone()[0]
-    assert (datetime.fromisoformat(worker['deadline']) - datetime.fromisoformat(started)).total_seconds() == pytest.approx(900, abs=.1)
+    assert worker['deadline'] is None
+    assert bots.valid(worker)
 
 
 def test_budget_upgrade_preserves_history_checkpoint_and_later_user_choice(bots):
@@ -601,7 +599,7 @@ def test_budget_upgrade_preserves_history_checkpoint_and_later_user_choice(bots)
     assert reopened.execution_checkpoint({**continued, 'bot': reopened.get(bot['id'])}) == {}
 
 
-def test_bot_model_timeout_uses_own_budget_and_preserves_parent_deadline(bots, monkeypatch):
+def test_bot_model_timeout_uses_config_and_preserves_parent_deadline(bots, monkeypatch):
     import time
     from dataclasses import replace
     from types import SimpleNamespace
@@ -614,7 +612,7 @@ def test_bot_model_timeout_uses_own_budget_and_preserves_parent_deadline(bots, m
     config = AppConfig(data_dir=bots.data_dir, memory_dir=bots.memory_dir)
     config = replace(config, llm=replace(config.llm, timeout=60))
     def factory(actual, **kwargs):
-        assert actual.llm.timeout == 900
+        assert actual.llm.timeout == 60
         def turn(*args, **kwargs):
             assert 0 < _remaining_request_time() <= 30
             return SimpleNamespace(summary='你好', interrupted=False, degraded=False, verification={})
@@ -668,3 +666,34 @@ def test_bot_reply_keeps_internal_action_out_of_visible_history(bots, monkeypatc
     BotExecutor(config, bots).execute(bots.claim("coordinate", config=config))
     messages = BotService(bots.data_dir, bots.memory_dir).snapshot(bot_id)["messages"]
     assert [m["content"] for m in messages if m["role"] == "assistant"] == [answer]
+
+
+def test_bot_can_finish_after_fifteen_minutes_but_expired_parent_fences_writes(bots, monkeypatch):
+    from datetime import timezone
+    from trade_compass_agent.bots import store
+
+    class Clock(datetime):
+        elapsed = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            return super().now(tz) + timedelta(seconds=cls.elapsed)
+
+    monkeypatch.setattr(store, 'datetime', Clock)
+    bot = create(bots)
+    bots.send(bot['id'], MessageInput(request_id=key(), content='研究'))
+    claim = bots.claim('coordinate')
+    for _ in range(46):
+        Clock.elapsed += 20
+        assert bots.heartbeat(claim)
+    bots.maintain(automatic=False)
+    assert bots.valid(claim)
+    bots.finish(claim, Action(kind='start_work', title='分析', objective='核实资料', text='已接收'))
+    until = (Clock.now(timezone.utc) + timedelta(seconds=10)).isoformat()
+    work = bots.claim('work', parent_deadline=until)
+    assert work['deadline'] == until
+    Clock.elapsed += 11
+    assert not bots.heartbeat(work)
+    bots.maintain(automatic=False)
+    assert not bots.valid(work)
+    assert not bots.snapshot(bot['id'])['artifacts']

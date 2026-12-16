@@ -70,7 +70,8 @@ def test_assignment_is_explicit_versioned_idempotent_and_scope_checked(setup):
     assert risk["participant"]["name"] == bot["spec"]["name"]
 
 
-def test_real_workflow_boundary_uses_bot_claims_and_preserves_history(setup, monkeypatch):
+@pytest.mark.parametrize("seconds", [10, None])
+def test_real_workflow_boundary_uses_bot_claims_and_preserves_history(setup, monkeypatch, seconds):
     config, service, bot, job = setup
     assignment(setup)
     store = SqliteRunStore(config.data_dir / "scheduler.db")
@@ -87,9 +88,11 @@ def test_real_workflow_boundary_uses_bot_claims_and_preserves_history(setup, mon
         assert claim["bot"]["id"] == bot["id"]
         assert service.claim("work") is None  # Supervisor cannot steal the stage.
         assert service.work_input(bot["id"], claim["work"]["id"])["instructions"]
-        assert datetime.fromisoformat(claim["deadline"]) < datetime.now(timezone.utc).replace(
-            year=2030
-        )
+        if seconds is None:
+            assert claim["deadline"] is None
+        else:
+            remaining = datetime.fromisoformat(claim["deadline"]) - datetime.now(timezone.utc)
+            assert 0 < remaining.total_seconds() <= seconds
         executor.service.finish(
             claim,
             Action(
@@ -103,7 +106,7 @@ def test_real_workflow_boundary_uses_bot_claims_and_preserves_history(setup, mon
         "trade_compass_agent.runtime.workflows.engine.run_specialist",
         lambda *a, **k: pytest.fail("assigned role called builtin specialist"),
     )
-    with llm_request_deadline(time.monotonic() + 10):
+    with llm_request_deadline(time.monotonic() + seconds if seconds else None):
         result = run_workflow_asset_by_id(
             "risk_advisor",
             {"as_of": "2026-11-13", "task": "基于候选研究复核风险，当前持仓资料缺失。"},
