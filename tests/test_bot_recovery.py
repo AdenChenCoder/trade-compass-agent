@@ -167,7 +167,7 @@ def test_split_exhaustion_never_approves_missing_rows():
         part = json.loads(raw)
         ids = [item["id"] for item in part["audit_items"]]
         assert ids == [row["id"] for row in part["extracted_numbers"]["rows"]]
-        calls.append(ids)
+        calls.append((ids, part.get("audit_step")))
         if "b" in ids:
             raise LLMOutputLimitError()
         return json.dumps({"reviews": [{"id": ids[0], "claims": []}]})
@@ -175,7 +175,7 @@ def test_split_exhaustion_never_approves_missing_rows():
     result = _recover_delegated_audit(
         {"audit_items": items}, extraction, "", review, lambda: None, []
     )
-    assert calls == [["a"], ["b", "c"], ["b"], ["c"]]
+    assert calls == [(["a"], None), (["b", "c"], None), (["b"], None), (["c"], None), (["b"], "inventory")]
     assert [r.id for r in result.reviews if isinstance(r, UnavailableAuditRow)] == ["b"]
     errors = audit_findings(
         result, items, NS(receipts=[], facts={}, derived={}, fact_references={}), extraction

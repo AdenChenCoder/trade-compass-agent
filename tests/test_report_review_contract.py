@@ -163,3 +163,94 @@ def test_bot_study_commits_verified_report_reference_or_preserves_failure(study_
         saved = json.loads((service.data_dir / 'report_artifacts' / (reference + '.json')).read_text())
         assert saved['run_id'] == claim['run_id'] and artifact['verification']['run_id'] == claim['run_id']
         assert view['messages'][-1]['metadata']['artifact_id'] == view['artifacts'][0]['id']
+
+
+@pytest.mark.parametrize("defect,expected", [
+    (None, None), ("changed_count", "factual_audit_rejected"), ("wrong_unit", "factual_audit_rejected"),
+    ("swapped_id", "factual_audit_unavailable"), ("missing", "factual_audit_rejected"),
+    ("denied", "factual_audit_rejected"),
+])
+def test_single_delegated_audit_checks_original_number_identity_and_evidence(defect, expected):
+    from trade_compass_agent.runtime.bot_report_contract import EvidenceCatalog
+    from trade_compass_agent.runtime.bot_report_publication import _recover_delegated_audit
+    from trade_compass_agent.runtime.report_audit import AUDIT_PROMPT, audit_findings
+
+    results = capture("bot_report_precision.json")["tool_results"]
+    if defect == "changed_count":
+        for entry in results:
+            if entry[0] == "bot_run_experiment":
+                data = json.loads(entry[1])
+                data["coverage"]["bar_count"] = 47
+                entry[1] = json.dumps(data)
+    catalog = EvidenceCatalog.build(results, run_scope="delegated")
+    fact = next(f for f in catalog.facts.values() if f.pointer == "/coverage/bar_count")
+    text = "实际覆盖 46 个样本。假如增加 20%，再评估代表性。"
+    items = [{"id": "coverage", "text": text}]
+    claims = ClaimExtraction(rows=[dict(id="coverage", numbers=[
+        dict(statement=text, value=46, unit="元" if defect == "wrong_unit" else "", role="evidence_coverage"),
+        dict(statement=text, value=20, unit="%"),
+    ])])
+    phases = []
+
+    def review(prompt, raw):
+        payload = json.loads(raw)
+        assert payload["extracted_numbers"] == claims.for_audit()
+        phase = payload["audit_step"]
+        phases.append(phase)
+        if phase == "inventory":
+            return json.dumps({"assertions": ["实际覆盖 46 个样本。"]})
+        if phase == "assertion":
+            return json.dumps({**payload["selected_assertion"], "kind": "observation",
+                               "verdict": "contradicted" if defect == "denied" else "supported",
+                               "refs": [fact.id], "reason": "记录相互冲突" if defect == "denied" else ""})
+        number_id = payload["selected_number"]["number_id"]
+        if number_id == "coverage/number/0":
+            binding = (dict(type="unavailable", reason="缺少样本记录") if defect == "missing"
+                       else dict(type="fact", ref=fact.id, field="value"))
+        else:
+            binding = dict(type="not_asserted", reason="条件假设。")
+            if defect == "swapped_id":
+                number_id = "coverage/number/0"
+        return json.dumps({"number_id": number_id, "binding": binding})
+
+    result = _recover_delegated_audit({"audit_items": items, "receipts": catalog.receipts}, claims,
+                                      AUDIT_PROMPT, review, lambda: None, [])
+    assert phases == ["inventory", "assertion", "number_bindings", "number_bindings"]
+    findings = audit_findings(result, items, catalog, claims)
+    assert [finding.code for finding in findings] == ([expected] if expected else [])
+
+
+def test_interrupted_item_shares_split_budget_and_parent_cancellation():
+    from trade_compass_agent.llm.providers import LLMExecutionCancelled
+    from trade_compass_agent.runtime.bot_report_publication import _recover_delegated_audit
+    from trade_compass_agent.runtime.exceptions import LLMIncompleteResponseError
+    from trade_compass_agent.runtime.report_audit import UnavailableAuditRow
+
+    items = [{"id": item, "text": item} for item in ("a", "b", "c")]
+    extraction = ClaimExtraction(rows=[{"id": item["id"], "numbers": []} for item in items])
+    calls = []
+
+    def model(prompt, raw):
+        payload = json.loads(raw)
+        step = payload.get("audit_step")
+        calls.append(step)
+        if step == "inventory":
+            return '{"assertions":["a"]}'
+        if step == "assertion":
+            return json.dumps({**payload["selected_assertion"], "kind": "analysis",
+                               "refs": [], "verdict": "supported", "reason": ""})
+        raise LLMIncompleteResponseError("审阅输出中断")
+
+    result = _recover_delegated_audit({"audit_items": items}, extraction, "", model, lambda: None, [])
+    assert calls == [None] * 4 + ["inventory", "assertion"]
+    assert [r.id for r in result.reviews if isinstance(r, UnavailableAuditRow)] == ["b", "c"]
+
+    calls.clear()
+
+    def cancel():
+        if "inventory" in calls:
+            raise LLMExecutionCancelled()
+
+    with pytest.raises(LLMExecutionCancelled):
+        _recover_delegated_audit({"audit_items": items}, extraction, "", model, cancel, [])
+    assert calls == [None] * 4 + ["inventory"]
