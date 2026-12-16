@@ -725,6 +725,7 @@ class AgentLoop:
                 if m.image_paths else m for m in history]
         self._tools.set_trade_context(
             message, attachments=enriched[len(message.strip()):].strip() if attachments else "",
+            request_id=json.dumps([session.session_id, turn_id]) if turn_id else None,
             previous_reply=next((m.content for m in reversed(history) if m.role == "assistant" and m.content), ""),
         )
         model_request = enriched
