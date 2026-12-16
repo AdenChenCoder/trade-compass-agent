@@ -3320,7 +3320,26 @@ class BotService:
             detail = "请先在确认卡上同意持仓公告观察。\n\n" + detail
         return announcement_id if announcement_new else None, None, announcement_new, detail
 
-    def finish(self, claim, action: Action, *, degraded=False, verification=None, config=None,
+    def prepare_order_card(self, claim, action, config=None):
+        from dataclasses import replace
+        from trade_compass_agent.bots.orders import OrderProposal, PreparedOrder, build_order_card_payload
+        from trade_compass_agent.config import load_app_config
+        from trade_compass_agent.runtime.market_stack import MarketStack
+
+        app_cfg = config or load_app_config()
+        if Path(app_cfg.data_dir).resolve() != self.data_dir.resolve():
+            app_cfg = replace(app_cfg, data_dir=self.data_dir, memory_dir=self.memory_dir)
+        stack = MarketStack.from_config(app_cfg)
+        draft = action.order.model_dump_json()
+        proposal = OrderProposal.model_validate_json(draft)
+        try:
+            card = build_order_card_payload(stack, proposal, bot_id=claim["bot"]["id"],
+                                            work_id=(claim.get("work") or {}).get("id"))
+        except ValueError as exc:
+            raise BotError("invalid_order_card", str(exc), 422) from exc
+        return PreparedOrder(claim["run_id"], draft, card.model_dump_json())
+
+    def finish(self, claim, action: Action, *, degraded=False, verification=None, config=None, prepared_order=None,
                skill_proposal=None, paired_drawdown=None, file_lab_report=False, accepted_follow_up=False, flush=True):
         from trade_compass_agent.bots.close_review import settle as settle_close
         from trade_compass_agent.bots.work_events import end_work_subscriptions, finish_batch, run_batch
@@ -3360,32 +3379,19 @@ class BotService:
         if proposes_order:
             with self.connect() as db:
                 self.require_internal_authority(db, claim)
-            from trade_compass_agent.bots.orders import order_card_block_reason
+            from trade_compass_agent.bots.orders import OrderCardPayload, order_card_block_reason
             from trade_compass_agent.portfolio.trading_policy import portfolio_transaction
 
             order_block = order_card_block_reason(self.data_dir)
             # Serialize publication with the switch update, after the market read.
             order_lock = portfolio_transaction(self.data_dir / "paper_trades.jsonl")
         if proposes_order and order_block is None:
-            from dataclasses import replace
-            from trade_compass_agent.bots.orders import OrderProposal, build_order_card_payload
-            from trade_compass_agent.config import load_app_config
-            from trade_compass_agent.runtime.market_stack import MarketStack
-
-            app_cfg = config or load_app_config()
-            if Path(app_cfg.data_dir).resolve() != self.data_dir.resolve():
-                app_cfg = replace(app_cfg, data_dir=self.data_dir, memory_dir=self.memory_dir)
-            stack = MarketStack.from_config(app_cfg)
-            proposal = OrderProposal.model_validate(action.order.model_dump())
-            try:
-                built_order_card = build_order_card_payload(
-                    stack,
-                    proposal,
-                    bot_id=claim["bot"]["id"],
-                    work_id=claim["work"]["id"] if claim.get("work") else None,
-                )
-            except ValueError as exc:
-                raise BotError("invalid_order_card", str(exc), 422) from exc
+            prepared = prepared_order or self.prepare_order_card(claim, action, config)
+            built_order_card = OrderCardPayload.model_validate_json(prepared.payload_json)
+            if (prepared.run_id != claim["run_id"] or prepared.draft_json != action.order.model_dump_json()
+                    or built_order_card.bot_id != claim["bot"]["id"]
+                    or built_order_card.work_id != (claim.get("work") or {}).get("id")):
+                raise BotError("stale_order_proposal", "拟单要求已改变，请重新核对。")
 
         with order_lock, self.connect(write=True) as db:
             if not self._valid(db, claim):

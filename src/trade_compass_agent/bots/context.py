@@ -17,7 +17,7 @@ from trade_compass_agent.bots.labs import (
     CreateLabInput, ReadLabInput, TradeLabInput, create_lab, read_lab_trade_records, read_labs, trade_lab,
 )
 from trade_compass_agent.bots.models import Action, DelegationResearchAction, IntradayWatch, WorkflowResearchAction
-from trade_compass_agent.bots.orders import order_card_block_reason
+from trade_compass_agent.bots.orders import PreparedOrder, order_card_block_reason, validate_order_quantity
 from trade_compass_agent.bots.scoped_tools import (
     inspect_pdf_source,
     read_portfolio_snapshot,
@@ -71,6 +71,7 @@ class BotRuntimeContext:
     close_receipts: list[tuple[str, str]] = field(default_factory=list)
     authorize_launch: Callable[[Action], Action] | None = None
     launch_feedback: str = ""
+    prepared_order: PreparedOrder | None = None
 
     @staticmethod
     def proposal_feedback(checkpoint):
@@ -653,23 +654,24 @@ class BotRuntimeContext:
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)
-                from trade_compass_agent.bots.orders import validate_order_quantity
-
-                # Revisions may fix quantity, never silently switch accounts, sides or instruments.
+                # Corrections must not silently switch accounts, sides or instruments.
                 identity = action.order.model_dump(include={"symbol", "side", "account"})
                 if self.rejected_order and identity != self.rejected_order:
                     return encode({"code": "order_identity_changed", "order": self.rejected_order,
-                                   "error": "数量修正不能改变原证券、账户或方向。", "execution": "not_applied", "tool": name})
+                                   "error": "拟单修正不能改变原证券、账户或方向。", "execution": "not_applied", "tool": name})
                 if action.study or (action.work_id and action.work_id != self.claim["work"]["id"]):
                     code, error = (("invalid_order_card", "拟单和研究归档需要分别提交。") if action.study
                                    else ("scope_violation", "拟单只能关联当前工作，请核对工作编号。"))
                     return encode({"code": code, "error": error, "execution": "not_applied", "tool": name,
                                    **({"order": self.rejected_order} if self.rejected_order else {})})
                 try:
+                    # Reject a malformed lot before opening (and possibly seeding) the account store.
                     validate_order_quantity(stack, action.order)
-                except BotError:
-                    raise
+                    if self._order_card_block is None:
+                        self.prepared_order = self.service.prepare_order_card(self.claim, action, stack.config)
                 except ValueError as exc:
+                    if isinstance(exc, BotError) and exc.code != "invalid_order_card":
+                        raise
                     self.rejected_order = identity
                     return encode({"code": "invalid_order_card", "error": str(exc), "quantity": action.order.quantity,
                                    "order": identity, "execution": "not_applied", "tool": name})

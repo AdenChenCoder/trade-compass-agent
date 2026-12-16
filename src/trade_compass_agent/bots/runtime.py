@@ -449,7 +449,8 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
         if feedback:
             facts["proposal_feedback"] = feedback
         if feedback.get("order"):
-            facts["correction"] = ("上次拟单未生效。仅在用户原始要求允许时修正数量，否则询问用户。"
+            facts["correction"] = ("上次拟单未生效。按拒绝原因核对用户原始要求，只修正偏离原要求的参数。"
+                                   "需改变用户指定的条件时先询问。缺少有效行情时说明缺口，不得臆造或重复提交。"
                                    "按 proposal_feedback.order 保留原账户、方向、证券代码及前导零。"
                                    "用 bot_decide 提交 kind=propose_order，订单字段嵌套在 order 内。")
         if claim.get("work_plan"):
@@ -877,7 +878,8 @@ class BotExecutor:
                     job_id=f"bot:{claim['bot']['id']}", run_id=claim["run_id"], session_id=claim["session_id"],
                 ):
                     action = self._authorize_launch(config, event, action, cancelled)
-            self.service.finish(claim, action, degraded=response.degraded, verification=response.verification, config=config)
+            self.service.finish(claim, action, degraded=response.degraded, verification=response.verification,
+                                config=config, prepared_order=context.prepared_order)
         except BotCheckpoint as progress:
             if service_stopping() and not stopped() and not expired():
                 self.service.interrupt_for_shutdown(claim)
@@ -891,7 +893,7 @@ class BotExecutor:
                     mapped_new.append((t_name, t_raw))
             try:
                 if progress.action and progress.action.kind in {"ask_user", "propose_order", "schedule_wakeup", "watch_intraday"}:
-                    self.service.finish(claim, progress.action, config=config)
+                    self.service.finish(claim, progress.action, config=config, prepared_order=context.prepared_order)
                 else:
                     previous_evidence = checkpoint.get("evidence", [])
                     evidence = [*previous_evidence, *mapped_new]
