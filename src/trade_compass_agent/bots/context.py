@@ -17,7 +17,7 @@ from trade_compass_agent.bots.labs import (
     CreateLabInput, ReadLabInput, TradeLabInput, create_lab, read_lab_trade_records, read_labs, trade_lab,
 )
 from trade_compass_agent.bots.models import Action, DelegationResearchAction, IntradayWatch, WorkflowResearchAction
-from trade_compass_agent.bots.orders import order_card_block_reason
+from trade_compass_agent.bots.orders import PreparedOrder, order_card_block_reason, validate_order_quantity
 from trade_compass_agent.bots.scoped_tools import (
     inspect_pdf_source,
     read_portfolio_snapshot,
@@ -30,6 +30,9 @@ from trade_compass_agent.runtime.specialists import subagents
 
 MARKET_TOOLS = frozenset({"get_bars", "get_fundamentals", "get_events", "compute_ma", "compute_rsi", "compute_macd", "compute_bollinger", "compute_volume_ratio", "sina_realtime_quote"})
 WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_announcements", "search_research_reports"})
+
+WORK_READ_TOOLS = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source", "bot_read_artifact", subagents.TOOL}
+SCOPED_READ_TOOLS = frozenset(SCOPED_TEXT_TOOLS) | {"bot_read_portfolio_snapshot", "bot_read_signal_evaluations", "bot_read_lab"}
 
 
 def _watch_identity(plan: IntradayWatch):
@@ -68,6 +71,7 @@ class BotRuntimeContext:
     close_receipts: list[tuple[str, str]] = field(default_factory=list)
     authorize_launch: Callable[[Action], Action] | None = None
     launch_feedback: str = ""
+    prepared_order: PreparedOrder | None = None
 
     @staticmethod
     def proposal_feedback(checkpoint):
@@ -88,7 +92,7 @@ class BotRuntimeContext:
     @cached_property
     def rejected_order(self):
         feedback = self.proposal_feedback(self.service.execution_checkpoint(self.claim))
-        if feedback.get("code") in {"invalid_order_card", "order_identity_changed"}:
+        if feedback.get("code") in {"invalid_order_card", "order_identity_changed", "scope_violation"}:
             return feedback.get("order")
         return None
 
@@ -461,13 +465,47 @@ class BotRuntimeContext:
         # Never expose general nested execution, session_search, global memory, arbitrary
         # filesystem, direct main-account trading or unadapted MCP tools.
 
+    def validate_study(self, db, action):
+        work = self.claim.get("work")
+        if not work or self.claim["purpose"] != "work":
+            raise BotError("work_required", "研究成果需要关联当前工作", 422)
+        if action.work_id not in (None, work["id"]):
+            raise BotError("scope_violation", "研究成果只能保存到当前工作", 403)
+        self.service.validate_study_references(db, self.claim["bot"]["id"], action.study)
+
+    def rejected_study(self, checkpoint, action):
+        """Only reopen a saved read-only draft. A ledger or publication has its own recovery path."""
+        if (action.kind != "finish_work" or not action.study or checkpoint.get("publication") is not None
+                or self.is_task_research or any(self.claim.get(key) for key in
+                    ("event_batch", "close_review", "delegation", "lab_trade_review", "research_tracking"))):
+            return None
+        evidence = checkpoint["evidence"]
+        resumable = WORK_READ_TOOLS | SCOPED_READ_TOOLS | {"bot_tool_info", "bot_decide", "bot_read_skill"}
+        if any(name not in resumable for name, _ in evidence):
+            return None
+        with self.service.connect() as db:
+            try:
+                self.validate_study(db, action)
+            except BotError as exc:
+                if exc.code not in {"not_found", "invalid_evidence", "missing_experiment", "source_changed", "invalid_path"}:
+                    raise
+                # The last checkpoint may omit a write from an earlier run of this revision.
+                work = self.claim["work"]
+                if db.execute(
+                    "SELECT 1 FROM bot_operations o JOIN bot_runs r ON r.run_id=o.run_id "
+                    "WHERE r.work_id=? AND r.work_revision=? LIMIT 1", (work["id"], work["revision"]),
+                ).fetchone():
+                    raise
+                feedback = encode({"code": exc.code, "error": str(exc), "kind": "study",
+                                   "execution": "not_applied", "tool": "bot_decide"})
+                if any(name == "bot_decide" and raw == feedback for name, raw in evidence):
+                    raise
+                return feedback
+
     def save_read_progress(self, receipts):
-        read_tools = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source", "bot_read_artifact", subagents.TOOL}
+        read_tools = WORK_READ_TOOLS
         if self.conversation_input:
-            read_tools |= SCOPED_TEXT_TOOLS.keys() | {
-                "bot_read_portfolio_snapshot", "bot_read_signal_evaluations",
-                "bot_read_watchlists_and_catalysts", "bot_read_lab",
-            }
+            read_tools |= SCOPED_READ_TOOLS
         dispatched = iter(self.dispatched_use_tools)
         recent = [(next(dispatched, name) if name == "bot_use_tool" else name, raw) for name, raw in receipts]
         evidence = [(name, raw) for name, raw in recent if name in read_tools and name in self.allowed_tools]
@@ -541,6 +579,17 @@ class BotRuntimeContext:
             linked_work = (self.claim["event"] or {}).get("payload", {}).get("work_id")
             if action.kind == "start_work" and linked_work:
                 raise BotError("work_already_linked", f"这条补充已关联工作 {linked_work}，请答复或使用 revise_work 继续该工作")
+            if action.kind == "offer_follow_up" or (action.kind == "start_work" and action.related_inputs):
+                from trade_compass_agent.bots import handoff
+
+                try:
+                    with self.service.connect() as db:
+                        if action.kind == "start_work":
+                            handoff.user_inputs(db, self.claim["event"], action.related_inputs)
+                        elif not self.service.offer_is_reply_only(db, self.claim, action):
+                            handoff.offer_inputs(db, self.claim["event"], action)
+                except BotError as exc:
+                    return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if action.kind == "start_work" and self.authorize_launch is not None:
                 authorized = self.authorize_launch(action)
                 if authorized.kind != "start_work":
@@ -553,27 +602,23 @@ class BotRuntimeContext:
                     action = action.model_copy(update={"kind": "finish_work"})
                 elif action.kind in {"start_work", "create_responsibility", "propose_rules", "propose_skill", "revise_work", "remember"}:
                     raise BotError("invalid_action", "后台工作需要明确完成、出卡、等待或下一步")
-            if action.kind == "create_responsibility":
+            if action.kind in {"create_responsibility", "revise_work"}:
                 try:
                     with self.service.connect() as db:
-                        bot = self.service._bot(db, self.claim["bot"]["id"])
-                        self.service.validate_responsibility_proposal(db, bot, action.responsibility)
+                        if action.kind == "create_responsibility":
+                            bot = self.service._bot(db, self.claim["bot"]["id"])
+                            self.service.validate_responsibility_proposal(db, bot, action.responsibility)
+                        else:
+                            revision, reference = self.service.revision_target(db, self.claim, action)
+                            if action.work_reference and action.work_reference.revision != revision:
+                                feedback = {"code": "stale_work_revision", "execution": "not_applied", "tool": name,
+                                            "work_id": action.work_id, "revision": revision,
+                                            "message": "工作版本已更新，请先核对变更。仍需修订时沿用已核对的工作编号和名称引用。"}
+                                if reference:
+                                    feedback["work_reference"] = reference.model_dump()
+                                return encode(feedback)
                 except BotError as exc:
                     return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
-            if action.kind == "revise_work" and action.work_reference and action.work_id:
-                from trade_compass_agent.bots import handoff
-
-                bot_id = self.claim["bot"]["id"]
-                with self.service.connect() as db:
-                    row = db.execute("SELECT revision FROM bot_work_items WHERE id=? AND bot_id=?",
-                                     (action.work_id, bot_id)).fetchone()
-                    if row and row["revision"] != action.work_reference.revision:
-                        current = action.work_reference.model_copy(update={"revision": row["revision"]})
-                        if linked_work == action.work_id or (not linked_work and handoff.work_named_by_user(
-                                db, bot_id, self.claim["event"], current, action.work_id)):
-                            return encode({"code": "stale_work_revision", "execution": "not_applied",
-                                           "work_id": action.work_id, "revision": row["revision"],
-                                           "message": "工作版本已更新，请核对后重新提交。"})
             if action.kind in {"remember", "schedule_wakeup"}:
                 from trade_compass_agent.bots import store
 
@@ -609,28 +654,32 @@ class BotRuntimeContext:
             if action.kind == "propose_order":
                 if self.claim["purpose"] != "work" or not self.claim["bot"]["spec"]["capabilities"].get("portfolio_readonly"):
                     raise BotError("tool_denied", "当前未获授权提议主账户订单卡片", 403)
-                from trade_compass_agent.bots.orders import validate_order_quantity
-
-                # Revisions may fix quantity, never silently switch accounts, sides or instruments.
+                # Corrections must not silently switch accounts, sides or instruments.
                 identity = action.order.model_dump(include={"symbol", "side", "account"})
                 if self.rejected_order and identity != self.rejected_order:
                     return encode({"code": "order_identity_changed", "order": self.rejected_order,
-                                   "error": "数量修正不能改变原证券、账户或方向。", "execution": "not_applied", "tool": name})
+                                   "error": "拟单修正不能改变原证券、账户或方向。", "execution": "not_applied", "tool": name})
+                if action.study or (action.work_id and action.work_id != self.claim["work"]["id"]):
+                    code, error = (("invalid_order_card", "拟单和研究归档需要分别提交。") if action.study
+                                   else ("scope_violation", "拟单只能关联当前工作，请核对工作编号。"))
+                    return encode({"code": code, "error": error, "execution": "not_applied", "tool": name,
+                                   **({"order": self.rejected_order} if self.rejected_order else {})})
                 try:
+                    # Reject a malformed lot before opening (and possibly seeding) the account store.
                     validate_order_quantity(stack, action.order)
-                except BotError:
-                    raise
+                    if self._order_card_block is None:
+                        self.prepared_order = self.service.prepare_order_card(self.claim, action, stack.config)
                 except ValueError as exc:
+                    if isinstance(exc, BotError) and exc.code != "invalid_order_card":
+                        raise
                     self.rejected_order = identity
                     return encode({"code": "invalid_order_card", "error": str(exc), "quantity": action.order.quantity,
                                    "order": identity, "execution": "not_applied", "tool": name})
-            if action.study and self.claim["purpose"] == "work" and not self.claim.get("lab_trade_review"):
+            if action.study:
                 try:
                     with self.service.connect() as db:
-                        self.service.validate_study_references(db, self.claim["bot"]["id"], action.study)
+                        self.validate_study(db, action)
                 except BotError as exc:
-                    if exc.code not in {"not_found", "invalid_evidence", "missing_experiment"}:
-                        raise
                     return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if not action.text.strip():
                 action.text = {

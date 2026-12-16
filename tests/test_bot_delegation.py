@@ -814,3 +814,62 @@ def test_delegated_reads_survive_interrupt_without_replaying_decisions(scene, sh
         ctx.save_read_progress([("bot_read_source", encode(source))])
     with pytest.raises(BotError):
         restored.guard("bot_trade_lab", {})
+
+
+@pytest.mark.parametrize("mode", ["single", "mixed", "cut_again", "wrong_id", "wrong_quote", "malformed"])
+def test_interrupted_delegation_audits_only_unfinished_assertions(scene, monkeypatch, mode):
+    from trade_compass_agent.runtime.exceptions import LLMOutputLimitError
+
+    card, sent = prepare(scene)
+    assert resolve(scene, card).status_code == 200
+    work = scene.service.claim("work")
+    evidence = BotRuntimeContext(scene.service, work).read_source(sent["source_ids"][1])
+    scene.service.checkpoint(work, [("bot_read_source", encode(evidence))], Action(kind="finish_work", text=EXCERPT))
+    steps = []
+    inference = "需要结合后续公告继续核对审批结果。"
+
+    def review(messages, **kwargs):
+        assert kwargs["tools"] is None and not receipts(scene)
+        payload = json.loads(messages[-1].content)
+        if "schema" in payload and "facts" in payload:
+            draft = json.loads(report_reply(messages, inference=inference).content)
+            if mode == "mixed":
+                item = next(i for i in draft["items"] if i["type"] == "inference")
+                draft["items"].append({**item, "id": "other", "text": "应以最终收到的表决记录为准。"})
+            return ChatCompletion(content=json.dumps(draft))
+        if "audit_items" in payload:
+            ids = [item["id"] for item in payload["audit_items"]]
+            phase = payload.get("audit_step")
+            steps.append((ids, phase))
+            if phase == "inventory":
+                assert ids == ["judgment"]
+                if mode == "cut_again":
+                    raise LLMOutputLimitError()
+                return ChatCompletion(content=json.dumps({"assertions": ["另一个结论" if mode == "wrong_quote" else inference]}))
+            if phase == "assertion":
+                selected = payload["selected_assertion"]
+                assert selected["statement"] == inference and payload["receipts"]
+                return ChatCompletion(content=json.dumps({
+                    "id": "other" if mode == "wrong_id" else selected["id"],
+                    "kind": "analysis", "verdict": "supported", "reason": "", "refs": [],
+                }))
+            if "judgment" in ids:
+                if mode == "malformed":
+                    return ChatCompletion(content='{"reviews":[{"id":"judgment"}]}')
+                raise LLMOutputLimitError()
+        return report_reply(messages)
+
+    monkeypatch.setattr("trade_compass_agent.llm.providers.create_chat_client",
+                        lambda *_: SimpleNamespace(stream_complete=review))
+    reopened = BotService(scene.config.data_dir, scene.config.memory_dir)
+    BotExecutor(scene.config, reopened).execute(reopened.claim("work"))
+    result, = receipts(scene)
+    assert result["state"] == ("verified" if mode in {"single", "mixed"} else "incomplete")
+    if mode == "malformed":
+        assert steps == [(["judgment"], None)]
+    else:
+        assert (["judgment"], "inventory") in steps
+        assert steps.count((["judgment"], "assertion")) == int(mode not in {"cut_again", "wrong_quote"})
+    if mode == "mixed":
+        assert steps.count((["other"], None)) == 1
+        assert steps.index((["other"], None)) < steps.index((["judgment"], "inventory"))

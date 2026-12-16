@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -109,6 +110,15 @@ class OrderCardPayload(Contract):
     bot_id: str
     work_id: str | None = None
     supersedes_attention_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PreparedOrder:
+    """One worker's market read, never a tool argument or a saved authorization."""
+
+    run_id: str
+    draft_json: str
+    payload_json: str
 
 
 def default_order_expiry(account_kind: str, now_utc: datetime | None = None) -> datetime:

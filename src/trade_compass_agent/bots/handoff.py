@@ -10,6 +10,8 @@ def user_inputs(db, event, references):
     wanted = {ref.removeprefix("input:") for ref in references}
     if not wanted:
         return []
+    if not event or event["kind"] != "user_message":
+        raise BotError("invalid_task_context", "这项工作没有可引用的用户对话", 422)
     marks = ",".join("?" for _ in wanted)
     rows = db.execute(
         f"SELECT id,payload FROM bot_events WHERE bot_id=? AND kind='user_message' AND seq<=? "
@@ -21,6 +23,18 @@ def user_inputs(db, event, references):
     if any(item.get("taint") == "external" for item in inputs):
         raise BotError("invalid_task_context", "外部资料不能作为用户交办")
     return inputs
+
+
+def offer_inputs(db, event, action):
+    from trade_compass_agent.bots.store import BotError
+
+    if not event or event["kind"] != "user_message":
+        raise BotError("follow_up_scope", "只在当前用户对话中建议后续研究", 403)
+    related = user_inputs(db, event, action.related_inputs)
+    subject = action.offered_research.subject.strip()
+    if not subject or not any(subject in item["content"] for item in [*related, event["payload"]]):
+        raise BotError("invalid_task_context", "跟进建议需要对应本次讨论的对象")
+    return related
 
 
 def offered_research(db, event):

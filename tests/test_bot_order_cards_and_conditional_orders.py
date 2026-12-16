@@ -659,6 +659,7 @@ def test_lot_feedback_survives_restart_and_never_authorizes_an_order(scene):
     }}
     stack = MarketStack.from_config(config)
     raw = context.execute("bot_decide", proposal, stack)
+    assert not (config.data_dir / "accounts.json").exists()
     assert json.loads(raw)["execution"] == "not_applied" and context.action is None
     assert not service.snapshot(bot)["attentions"] and not ledger(config)
     service.checkpoint(claim, [("bot_decide", raw)])
@@ -666,13 +667,20 @@ def test_lot_feedback_survives_restart_and_never_authorizes_an_order(scene):
     resumed = reopened.claim("work")
     context = BotRuntimeContext(reopened, resumed)
     assert "invalid_order_card" in build_prompt(context, reopened.execution_checkpoint(resumed))
+    misdirected = {**proposal, "work_id": uuid4().hex, "order": {**proposal["order"], "quantity": 100}}
+    conflict = context.execute("bot_decide", misdirected, stack)
+    assert json.loads(conflict)["code"] == "scope_violation" and context.action is None
+    reopened.checkpoint(resumed, [("bot_decide", raw), ("bot_decide", conflict)])
+    reopened = BotService(config.data_dir, config.memory_dir)
+    resumed = reopened.claim("work")
+    context = BotRuntimeContext(reopened, resumed)
     for change in ({"symbol": "600519"}, {"side": "sell"}, {"account": "mid_term"}):
         changed = {**proposal, "order": {**proposal["order"], "quantity": 100, **change}}
         assert json.loads(context.execute("bot_decide", changed, stack))["code"] == "order_identity_changed"
         assert context.action is None
     proposal["order"]["quantity"] = 100
     assert json.loads(context.execute("bot_decide", proposal, stack))["state"] == "proposed"
-    reopened.finish(resumed, context.action, config=config)
+    reopened.finish(resumed, context.action, config=config, prepared_order=context.prepared_order)
     card, = reopened.snapshot(bot)["attentions"]
     assert card["state"] == "open" and card["payload"]["quantity"] == 100 and not ledger(config)
 
@@ -707,3 +715,134 @@ def test_default_stack_checks_exchange_before_execution_quote(tmp_path, monkeypa
     monkeypatch.setattr(portfolio, "_market_now", lambda: now + timedelta(minutes=1))
     assert portfolio.read_execution_quote(market, symbol)[0] == 10
     assert calls == [(suspensions.stock_exchange(symbol), symbol)] * 2
+
+
+@pytest.mark.parametrize("defect", ["different_work", "study"])
+def test_order_proposal_rejects_foreign_targets_and_study_before_preparing_a_card(scene, defect):
+    import json
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    service, config, bot, _ = scene
+    request = "请先准备一张模拟订单卡，等我确认。"
+    sent = service.send(bot, MessageInput(request_id=uuid4().hex, content=request))
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="模拟方案", objective=request))
+    worker = service.claim("work")
+    context = BotRuntimeContext(service, worker)
+    registry = ToolRegistry(MarketStack.from_config(config), bot_context=context, memory_actor="bot")
+    order = dict(symbol="000001", quantity=100, side="buy", account="short_stock", rationale="模拟核对",
+                 price_min=9.9, price_max=10.1)
+    action = dict(kind="propose_order", order=order, work_id=worker["work"]["id"])
+    if defect == "different_work":
+        invalid = {**action, "work_id": uuid4().hex}
+        code = "scope_violation"
+    else:
+        item = dict(id="claim", statement=request, quote=request, source_id=sent["source_ids"][0],
+                    testability="source_check", assessment="insufficient", reason="缺少数据")
+        invalid = {**action, "study": dict(title="笔记", claims=[item])}
+        code = "invalid_order_card"
+    result = json.loads(registry.execute("bot_decide", invalid))
+    assert result["code"] == code and result["execution"] == "not_applied" and context.action is None
+    assert not service.snapshot(bot)["attentions"] and not service.snapshot(bot)["artifacts"]
+    assert json.loads(registry.execute("bot_decide", action))["state"] == "proposed"
+    service.finish(worker, context.action, config=config, prepared_order=context.prepared_order)
+    view = BotService(config.data_dir, config.memory_dir).snapshot(bot)
+    card, = view["attentions"]
+    assert card["state"] == "open" and card["work_id"] == worker["work"]["id"]
+    assert not view["artifacts"] and not ledger(config)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ("band", "涨跌停"), ("expired", "截止时间"), ("sample", "参考行情"),
+])
+def test_order_rejection_reaches_worker_after_restart_without_replaying_the_proposal(scene, monkeypatch, change, reason):
+    import json
+    from trade_compass_agent.bots.context import BotCheckpoint
+    from trade_compass_agent.bots.runtime import AgentLoop, BotExecutor
+    from trade_compass_agent.runtime.tools.registry import ToolRegistry
+
+    service, config, bot, clock = scene
+    request = "请拟一张短线账户模拟买入 000001 的订单卡，100 股，价格 9.9 至 10.1 元，等待我确认。"
+    service.send(bot, MessageInput(request_id=uuid4().hex, content=request))
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="拟单", objective=request))
+    worker = service.claim("work")
+    order = dict(symbol="000001", quantity=100, side="buy", account="short_stock", rationale="模拟核对",
+                 price_min=9.9, price_max=10.1)
+    invalid = dict(order)
+    if change == "band":
+        invalid.update(price_min=20, price_max=21)
+    elif change == "expired":
+        invalid.update(expires_at="2030-06-03T09:58:00+08:00")
+    else:
+        clock.source = "sample"
+    calls, responses, prompts = [], [], []
+    build = orders.build_order_card_payload
+
+    def trace(*args, **kwargs):
+        calls.append(kwargs["work_id"])
+        return build(*args, **kwargs)
+
+    class Loop:
+        def __init__(self, context):
+            self.context = context
+
+        def run_turn(self, prompt, **kwargs):
+            prompts.append(prompt)
+            registry = ToolRegistry(MarketStack.from_config(config), bot_context=self.context, memory_actor="bot")
+            proposal = invalid if not responses else order
+            raw = registry.execute("bot_decide", {"kind": "propose_order", "order": proposal})
+            responses.append(json.loads(raw))
+            raise BotCheckpoint([("bot_decide", raw)], self.context.action)
+
+    monkeypatch.setattr(orders, "build_order_card_payload", trace)
+    monkeypatch.setattr(AgentLoop, "from_config", lambda *args, **kwargs: Loop(kwargs["bot_context"]))
+    BotExecutor(config, service).execute(worker)
+    rejected, = responses
+    assert rejected["code"] == "invalid_order_card" and rejected["execution"] == "not_applied"
+    assert reason in rejected["error"] and rejected["order"]["symbol"] == "000001"
+    assert not service.snapshot(bot)["attentions"] and not ledger(config)
+    assert calls == [worker["work"]["id"]]
+
+    resumed = BotService(config.data_dir, config.memory_dir)
+    claim = resumed.claim("work")
+    assert BotRuntimeContext(resumed, claim).rejected_order == rejected["order"]
+    clock.source = "fixture"
+    BotExecutor(config, resumed).execute(claim)
+    assert reason in prompts[1] and responses[1]["state"] == "proposed"
+    assert calls == [worker["work"]["id"]] * 2
+    card, = resumed.snapshot(bot)["attentions"]
+    assert card["state"] == "open" and card["work_id"] == worker["work"]["id"]
+    assert card["payload"]["quantity"] == 100 and card["payload"]["price_max"] == 10.1
+    assert not ledger(config)
+
+
+@pytest.mark.parametrize("change", ["switch", "quantity", "run", "authority"])
+def test_prepared_order_is_bound_to_one_unchanged_authorized_proposal(scene, change):
+    from dataclasses import replace
+
+    service, config, bot, _ = scene
+    service.send(bot, MessageInput(request_id=uuid4().hex, content="准备一张待确认的模拟订单卡"))
+    service.finish(service.claim("coordinate"), Action(kind="start_work", title="拟单", objective="核对数量"))
+    claim = service.claim("work")
+    context = BotRuntimeContext(service, claim)
+    proposal = {"kind": "propose_order", "order": {
+        "symbol": "600000", "side": "buy", "quantity": 100, "rationale": "模拟核对",
+    }}
+    context.execute("bot_decide", proposal, MarketStack.from_config(config))
+    prepared = context.prepared_order
+    assert prepared is not None and not service.snapshot(bot)["attentions"]
+    if change == "switch":
+        AutonomousTradingStore(config.data_dir).set_enabled(True)
+        service.finish(claim, context.action, config=config, prepared_order=prepared)
+        assert service.snapshot(bot)["work"][0]["state"] == "paused"
+    else:
+        if change == "quantity":
+            context.action.order.quantity = 200
+        elif change == "run":
+            prepared = replace(prepared, run_id=uuid4().hex)
+        else:
+            claim["taint"] = "external"
+        with pytest.raises(BotError) as caught:
+            service.finish(claim, context.action, config=config, prepared_order=prepared)
+        assert caught.value.code == ("external_taint" if change == "authority" else "stale_order_proposal")
+    assert not BotService(config.data_dir, config.memory_dir).snapshot(bot)["attentions"]
+    assert not ledger(config)
