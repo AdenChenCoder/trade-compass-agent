@@ -31,7 +31,7 @@ WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_a
 
 
 def _watch_identity(plan: IntradayWatch):
-    return {"symbol": plan.symbol, "watch_key": digest(plan.model_dump(mode="json", exclude={"user_quote"}))}
+    return {"symbol": plan.symbol, "watch_key": digest(plan.registration_identity())}
 
 
 def schema(name, description, parameters):

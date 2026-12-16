@@ -247,7 +247,31 @@ def test_only_matching_watch_receipt_resolves_rejected_plan(scene):
     assert json.loads(rejected)["execution"] == "not_applied"
     assert not service.snapshot(bot)["work"]
     other = context.execute("bot_decide", {**flat, "rules": flat["rules"][:1]}, None)
+    plan["intraday_watch"]["rules"].reverse()
     registered = context.execute("bot_decide", plan, None)
     assert json.loads(registered)["state"] == "registered"
     assert not assess_data_quality([("bot_decide", raw) for raw in (rejected, registered)]).warnings
     assert assess_data_quality([("bot_decide", raw) for raw in (other, registered)]).warnings
+
+
+def test_reordered_watch_after_restart(scene):
+    service, bot, _, _, client = scene
+    text = "请观察 510300 回踩7.17-7.20 或站上7.662放量时提醒我"
+    _send(client, bot, text)
+    claim = service.claim("coordinate")
+    plan = _plan(text, symbol="510300")
+    plan["intraday_watch"]["expires_at"] = "2026-12-07T15:00:00+08:00"
+    first = json.loads(BotRuntimeContext(service, claim).execute("bot_decide", plan, None))
+    service.interrupt_for_shutdown(claim)
+    reopened = BotService(service.data_dir, service.memory_dir)
+    resumed = reopened.claim("coordinate")
+    plan["intraday_watch"]["rules"].reverse()
+    plan["intraday_watch"]["expires_at"] = "2026-12-07T07:00:00Z"
+    context = BotRuntimeContext(reopened, resumed)
+    again = json.loads(context.execute("bot_decide", plan, None))
+    assert len(client.get(f"/api/bots/{bot}").json()["work"]) == 1
+    assert again == first
+    plan["intraday_watch"]["rules"][0]["confirmation_bars"] = 3
+    distinct = json.loads(context.execute("bot_decide", plan, None))
+    assert distinct["work_id"] != first["work_id"]
+    assert len(client.get(f"/api/bots/{bot}").json()["work"]) == 2
