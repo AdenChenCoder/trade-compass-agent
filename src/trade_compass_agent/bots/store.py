@@ -1133,10 +1133,16 @@ class BotService:
         return target(self, event_id)
 
     def validate_study_references(self, db, bot_id, study):
-        for item in study.claims:
-            source = self._owned(db, "bot_sources", bot_id, item.source_id)
-            if item.quote not in self._read_verified(source):
-                raise BotError("invalid_evidence", "观点引文无法在原始资料中找到")
+        for index, item in enumerate(study.claims, start=1):
+            try:
+                source = self._owned(db, "bot_sources", bot_id, item.source_id)
+                original = self._read_verified(source)
+            except BotError as exc:
+                raise BotError(exc.code, f"第 {index} 条观点的原始资料不可核对：{exc}", exc.status) from exc
+            except (OSError, UnicodeError) as exc:
+                raise BotError("source_unavailable", f"第 {index} 条观点的原始资料无法读取", 422) from exc
+            if item.quote not in original:
+                raise BotError("invalid_evidence", f"第 {index} 条观点的引文无法在原始资料中找到")
             for experiment_id in item.experiment_ids:
                 receipt = db.execute(
                     "SELECT receipt FROM bot_operations o JOIN bot_runs r ON r.run_id=o.run_id WHERE o.id=? AND r.bot_id=? AND o.state='completed'",
@@ -1551,6 +1557,10 @@ class BotService:
             from trade_compass_agent.bots.work_events import validate_subscription
 
             return validate_subscription(self, db, bot, spec.trigger)
+        if isinstance(spec.trigger, (RiskTrigger, HoldingSuspensionTrigger)) and spec.trigger.account is not None:
+            from trade_compass_agent.bots.risk_observations import bind_account
+
+            return bind_account(self, spec.trigger)
 
     def _responsibility(self, db, bot_id, spec: ResponsibilitySpec, *, risk_scope=None):
         self._check_once_time(spec.trigger)
@@ -2736,6 +2746,36 @@ class BotService:
             (run_id, run_id),
         ).fetchone() is not None
 
+    def offer_is_reply_only(self, db, claim, action):
+        # An external source may inform a reply, but cannot grant a new follow-up.
+        return (action.kind == "offer_follow_up" and action.text.strip() and claim["purpose"] == "coordinate"
+                and (claim.get("event") or {}).get("kind") == "user_message"
+                and (claim.get("taint") == "external" or self._evidence_tainted(db, claim["run_id"])))
+
+    def revision_target(self, db, claim, action):
+        from trade_compass_agent.bots.delegation import for_work
+
+        event = claim["event"]
+        if not event or event["kind"] != "user_message":
+            raise BotError("scope_violation", "修订需要当前用户输入", 403)
+        linked = event["payload"].get("work_id")
+        if linked and linked != action.work_id:
+            raise BotError("scope_violation", "这条补充已绑定另一项工作")
+        bot_id = claim["bot"]["id"]
+        work = self._owned(db, "bot_work_items", bot_id, action.work_id)
+        if work["state"] in {"cancelled", "completed"}:
+            raise BotError("work_closed", "这项工作已结束")
+        if for_work(db, work["id"]):
+            raise BotError("delegation_scope", "这项委派只能按你同意的范围继续。", 403)
+        if not linked:
+            if not action.work_reference:
+                raise BotError("missing_work_revision", "请提供工作名称和当前版本", 422)
+            # Only disclose the latest revision after binding the user's own words.
+            current = action.work_reference.model_copy(update={"revision": work["revision"]})
+            if not handoff.work_named_by_user(db, bot_id, event, current, work["id"]):
+                raise BotError("scope_violation", "请向用户确认要调整的工作。")
+        return work
+
     def validate_memory_source(self, db, claim, action):
         bot, event = claim["bot"], claim["event"]
         if not bot["spec"]["capabilities"]["private_memory"] or not event or event["kind"] != "user_message" or action.memory_source_id not in event["payload"].get("source_ids", []):
@@ -3171,7 +3211,7 @@ class BotService:
         return aid, None, True
 
     def _responsibility_attention(self, db, bot, run_id, spec):
-        subscribed_work = self.validate_responsibility_proposal(db, bot, spec)
+        target = self.validate_responsibility_proposal(db, bot, spec)
         feedback = None
         title = "确认新增长期职责"
         proposal = spec.model_dump(mode="json")
@@ -3201,7 +3241,7 @@ class BotService:
                 f"实验仓「{self._owned(db, 'bot_labs', bot['id'], trigger.lab_id)['name']}」的实际持仓"
                 if trigger.lab_id else "、".join(trigger.symbols)
             )
-            detail = f"{subject}的观察事件将送入「{subscribed_work['title']}」，核对结果保存在原工作。"
+            detail = f"{subject}的观察事件将送入「{target['title']}」，核对结果保存在原工作。"
         elif isinstance(spec.trigger, SignalReviewTrigger):
             title = "确认观察到期信号"
             proposal["objective"] = "观察信号到期后的价格表现"
@@ -3212,12 +3252,12 @@ class BotService:
             detail = f"交易日 15:15（北京时间）后复查。只在同一判断有变化时更新。\n\n{spec.objective}"
             feedback = "请确认要持续复查的命题。"
         elif isinstance(spec.trigger, HoldingSuspensionTrigger):
-            from trade_compass_agent.bots.risk_observations import bind_account, supersede_changed_account_drafts
+            from trade_compass_agent.bots.risk_observations import supersede_changed_account_drafts
 
             trigger = spec.trigger
             subject = "全部模拟账户"
             if trigger.account is not None:
-                scope = bind_account(self, trigger)
+                scope = target
                 supersede_changed_account_drafts(db, bot["id"], trigger, scope, now())
                 proposal["risk_scope"] = scope
                 subject = scope["account_name"]
@@ -3226,10 +3266,10 @@ class BotService:
             detail = "按当前股票持仓核对交易所公布的停牌时段。覆盖缺口也会记入回放。"
             feedback = "请确认停牌观察的账户范围。"
         elif isinstance(spec.trigger, RiskTrigger):
-            from trade_compass_agent.bots.risk_observations import bind_account, supersede_changed_account_drafts
+            from trade_compass_agent.bots.risk_observations import supersede_changed_account_drafts
 
             trigger = spec.trigger
-            scope = bind_account(self, trigger)
+            scope = target
             supersede_changed_account_drafts(db, bot["id"], trigger, scope, now())
             proposal["risk_scope"] = scope
             title = "确认观察账户风控"
@@ -3364,10 +3404,7 @@ class BotService:
                 if order_block is None and built_order_card is None:
                     order_block = "拟单期间自主交易设置发生变化。可以继续这项工作重新拟单。"
             bot, event, work = claim["bot"], claim["event"], claim["work"]
-            # An external source may inform a reply, but cannot grant a new follow-up.
-            if (action.kind == "offer_follow_up" and action.text.strip() and claim["purpose"] == "coordinate"
-                    and event and event["kind"] == "user_message"
-                    and (claim.get("taint") == "external" or self._evidence_tainted(db, claim["run_id"]))):
+            if self.offer_is_reply_only(db, claim, action):
                 action = Action(kind="reply", text=action.text)
             offer = handoff.offered_research(db, event)
             accepted_offer = None
@@ -3388,6 +3425,8 @@ class BotService:
                 if not (claim.get("accepted_inline_offer") and not offer["sessions"] and action.kind == "ask_user"):
                     raise BotError("follow_up_scope", "先明确是否接受这项只读研究", 403)
             if action.kind == "revise_work" and event and event["payload"].get("work_id") != action.work_id:
+                if event["payload"].get("work_id"):
+                    raise BotError("scope_violation", "这条补充已绑定另一项工作")
                 if not handoff.work_named_by_user(db, bot["id"], event, action.work_reference, action.work_id):
                     action = Action(kind="reply", text="你想调整的是哪一项工作？可以直接说它的名称。")
             # New work receives its ID from this store. Only actions on existing work may select it.
@@ -3417,12 +3456,8 @@ class BotService:
                     raise BotError("follow_up_scope", "只在当前用户对话中建议后续研究", 403)
                 self.require_internal_authority(db, claim)
                 offered = action.offered_research
-                related = handoff.user_inputs(db, event, action.related_inputs)
-                earlier = [item["content"] for item in related]
-                current = event["payload"]["content"]
+                related = handoff.offer_inputs(db, event, action)
                 subject = offered.subject.strip()
-                if not subject or not any(subject in text for text in [*earlier, current]):
-                    raise BotError("invalid_task_context", "跟进建议需要对应本次讨论的对象")
                 can_research = bot["spec"]["capabilities"]["market_data"] or bot["spec"]["capabilities"]["web_research"]
                 stamp = now()
                 threshold = (datetime.fromisoformat(stamp) - timedelta(hours=24)).isoformat()
@@ -3589,6 +3624,8 @@ class BotService:
             elif action.kind == "revise_work":
                 if not work or not event or event["kind"] != "user_message":
                     raise BotError("scope_violation", "修订需要用户输入和明确工作")
+                if work["state"] in {"cancelled", "completed"}:
+                    raise BotError("work_closed", "这项工作已结束")
                 if action.work_reference and action.work_reference.revision != work["revision"]:
                     raise BotError("stale_work_revision", "工作版本已更新，请重新核对")
                 if event["payload"].get("work_id") != work["id"]:

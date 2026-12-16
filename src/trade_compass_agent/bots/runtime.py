@@ -1438,12 +1438,17 @@ class BotExecutor:
         if action.kind in {"ask_user", "propose_order", "schedule_wakeup"}:
             self.service.finish(context.claim, action, config=config)
             return
-        client = create_chat_client(config)
 
         def check():
             check_execution_active()
             if cancelled():
                 raise LLMExecutionCancelled()
+
+        if checkpoint.get("stage") == "review" and (feedback := context.rejected_study(checkpoint, action)):
+            check()
+            self.service.checkpoint(context.claim, [*checkpoint["evidence"], ("bot_decide", feedback)])
+            return
+        client = create_chat_client(config)
 
         def complete(messages):
             check()
