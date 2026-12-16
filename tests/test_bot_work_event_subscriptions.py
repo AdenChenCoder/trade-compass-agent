@@ -267,3 +267,48 @@ def test_subscription_keeps_the_same_batch_past_retired_limit(scene):
     assert len(events) == 1 and events[0]["price"] == 10.5
     service.finish(resumed, Action(kind="finish_work", text="已核对本批价格。"), verification=verification_result([]))
     assert service.snapshot(bot_id)["work"][0]["state"] == "waiting_source"
+
+
+def assert_rejected_proposal(service, bot, trigger, code):
+    before = service.snapshot(bot)["attentions"]
+    service.send(bot, MessageInput(request_id=uuid4().hex, content="请安排复查"))
+    claim = service.claim("coordinate")
+    context = BotRuntimeContext(service, claim)
+    result = json.loads(context.execute("bot_decide", {
+        "kind": "create_responsibility",
+        "responsibility": {"objective": "复查", "trigger": trigger},
+    }, None))
+    assert result["execution"] == "not_applied" and result["code"] == code
+    assert context.action is None
+    service.finish(claim, Action(kind="reply", text=result["error"]))
+    assert service.snapshot(bot)["attentions"] == before
+
+
+def test_once_checks_both_proposal_and_approval_but_keeps_authorized_catchup(scene):
+    service, bot, market, config = scene
+    trigger = {"kind": "once", "at": market.at.isoformat()}
+    assert_rejected_proposal(service, bot, trigger, "schedule_expired")
+    trigger["at"] = (market.at + timedelta(minutes=1)).isoformat()
+    card = propose(service, bot, trigger)
+    turn_clock(market)
+    with pytest.raises(BotError, match="时间已过"):
+        approve(service, bot, card)
+    assert not service.snapshot(bot)["responsibilities"]
+    trigger["at"] = (market.at + timedelta(minutes=1)).isoformat()
+    approve(service, bot, propose(service, bot, trigger))
+    service.maintain(config=config)
+    assert not service.claim("coordinate")
+    turn_clock(market)
+    restarted = BotService(config.data_dir, config.memory_dir)
+    restarted.maintain(config=config)
+    assert restarted.claim("coordinate")["event"]["kind"] == "trigger"
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_invalid_event_subscriptions_never_offer_approval(scene, completed):
+    service, bot, _, _ = scene
+    target, _ = work(service, bot, wait="finish_work" if completed else "wait")
+    if not completed:
+        subscribe(service, bot, target, symbols=["600036"])
+    assert_rejected_proposal(service, bot, {"kind": "work_events", "work_id": target, "symbols": ["000002"]},
+                             "work_not_subscribable" if completed else "work_already_subscribed")

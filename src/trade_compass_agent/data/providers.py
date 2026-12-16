@@ -69,7 +69,7 @@ def _market_now() -> datetime:
 def split_symbol(symbol: str) -> tuple[str, str]:
     """Resolve a provider code without changing the caller's instrument identity."""
     value = symbol.strip().lower()
-    match = re.fullmatch(r"(sh|sz|bj)\.?([0-9]{6})", value)
+    match = re.fullmatch(r"(sh|sz|bj)[.:]?([0-9]{6})", value)
     if match:
         return match.group(1), match.group(2)
     match = re.fullmatch(r"([0-9]{6})\.(sh|sz|bj)", value)

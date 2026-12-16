@@ -553,6 +553,13 @@ class BotRuntimeContext:
                     action = action.model_copy(update={"kind": "finish_work"})
                 elif action.kind in {"start_work", "create_responsibility", "propose_rules", "propose_skill", "revise_work", "remember"}:
                     raise BotError("invalid_action", "后台工作需要明确完成、出卡、等待或下一步")
+            if action.kind == "create_responsibility":
+                try:
+                    with self.service.connect() as db:
+                        bot = self.service._bot(db, self.claim["bot"]["id"])
+                        self.service.validate_responsibility_proposal(db, bot, action.responsibility)
+                except BotError as exc:
+                    return encode({"code": exc.code, "error": str(exc), "execution": "not_applied", "tool": name})
             if action.kind == "revise_work" and action.work_reference and action.work_id:
                 from trade_compass_agent.bots import handoff
 

@@ -189,6 +189,28 @@ def resume(db, work, stamp):
     return True
 
 
+def resume_observation(db, bot):
+    def enabled(lifecycle, spec):
+        return (lifecycle == "active" and spec.get("autonomy_enabled", True)
+                and spec.get("capabilities", {}).get("market_data", True))
+
+    if not enabled(bot["lifecycle"], bot["spec"]):
+        return
+    # Schema migrations also save records owned by other accounts. Compare
+    # against the same persisted owner, independent of the initiating session.
+    previous = db.execute("SELECT lifecycle,spec FROM bots WHERE id=? AND owner_id=?",
+                          (bot["id"], bot["owner_id"])).fetchone()
+    if enabled(previous["lifecycle"], json.loads(previous["spec"])):
+        return
+    # Do not backfill signals from before the current authorization window.
+    db.execute(
+        "UPDATE bot_intraday_watches SET started_at=?,next_due_at=?,cursor=NULL,progress='{}',status='awaiting_data' "
+        "WHERE bot_id=? AND EXISTS(SELECT 1 FROM bot_work_items w WHERE w.id=bot_intraday_watches.work_id "
+        "AND w.revision=bot_intraday_watches.work_revision AND w.state='waiting_source')",
+        (bot["updated_at"], bot["updated_at"], bot["id"]),
+    )
+
+
 def resume_for_bot(db, bot_id, stamp):
     rows = db.execute(
         "SELECT w.* FROM bot_work_items w JOIN bot_intraday_watches o "

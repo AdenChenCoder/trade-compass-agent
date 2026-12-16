@@ -275,3 +275,29 @@ def test_reordered_watch_after_restart(scene):
     distinct = json.loads(context.execute("bot_decide", plan, None))
     assert distinct["work_id"] != first["work_id"]
     assert len(client.get(f"/api/bots/{bot}").json()["work"]) == 2
+
+
+def test_resuming_autonomy_ignores_paused_bars_but_allows_new_breakouts(scene):
+    service, bot, cfg, market, client = scene
+    text = "为600036盯盘，价格突破12元连续2分钟后提醒"
+    _send(client, bot, text)
+    plan = _plan(text, "600036")
+    plan["intraday_watch"]["rules"] = [{"kind": "breakout", "threshold": 12, "confirmation_bars": 2}]
+    _submit(service, service.claim("coordinate"), plan)
+
+    def control(action):
+        service.control(bot, ControlInput(action=action, expected_revision=service.get(bot)["revision"],
+                                          request_id=uuid4().hex))
+
+    control("pause_autonomy")
+    _minute(market, "09:59:00", 13, symbol="600036")
+    at = _minute(market, "10:00:00", 13, symbol="600036")
+    market.at = at + timedelta(seconds=10)
+    control("resume_autonomy")
+    service = BotService(cfg.data_dir, cfg.memory_dir)
+    _tick(service, cfg, market, at)
+    assert not _watch_events(service, bot) and not _notice(service, bot)
+    for minute, price in [(1, 11), (2, 13), (3, 13)]:
+        _tick(service, cfg, market, _minute(market, f"10:0{minute}:00", price, symbol="600036"))
+    assert len(_notice(service, bot)) == 1
+    assert "10:03" in _notice(service, bot)[0]["content"]

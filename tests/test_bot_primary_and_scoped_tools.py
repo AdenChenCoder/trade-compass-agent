@@ -460,3 +460,25 @@ def test_coordination_reply_cannot_substitute_for_a_requested_order_card(tmp_pat
     work, = snapshot["work"]
     assert work["objective"] == "请拟定模拟账户订单卡" and work["state"] == "queued"
     assert all("已经出卡" not in message["content"] for message in snapshot["messages"])
+
+
+def test_watch_resume_check_preserves_cross_owner_upgrades(tmp_path):
+    from trade_compass_agent.bots.store import BotError
+
+    roots = tmp_path / "data", tmp_path / "memory"
+    other = BotService(*roots, owner_id="other")
+    bot = other.ensure_primary_bot()
+    other.send(bot, MessageInput(request_id=uuid4().hex, content="保留原账户的研究记录"))
+    history = other.snapshot(bot)["messages"]
+    with other.connect(write=True) as db:
+        db.execute("UPDATE bots SET spec=json_set(spec,'$.capabilities.market_data',json('false')) WHERE id=?", (bot,))
+        db.execute("DELETE FROM bot_schema WHERE version=4")
+
+    local = BotService(*roots)
+    with pytest.raises(BotError) as error:
+        local.snapshot(bot)
+    assert error.value.code == "not_found"
+    reopened = BotService(*roots, owner_id="other")
+    assert reopened.snapshot(bot)["messages"] == history
+    assert reopened.get(bot)["spec"]["capabilities"]["market_data"]
+    assert reopened.get(bot)["revision"] == 2
