@@ -204,7 +204,9 @@ class ResearchChecks:
             rows = conn.execute(_SELECT + "WHERE j.status='queued' ORDER BY c.seq").fetchall()
             for row in rows:
                 task = self.service._record(conn, row["task_id"])
-                if task["status"] != "active" or task["revision"] != row["task_revision"] or datetime.fromisoformat(task["spec"]["ends_at"]) <= now:
+                authorized = task.get("execution_authorized", False) or row["trigger_kind"] == "manual"
+                if (not authorized or task["status"] != "active" or task["revision"] != row["task_revision"]
+                        or datetime.fromisoformat(task["spec"]["ends_at"]) <= now):
                     invalidate(conn, task["id"], now.isoformat(), "requirements_changed")
                     continue
                 token = uuid4().hex
@@ -250,18 +252,19 @@ class ResearchChecks:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(_SELECT + "WHERE c.run_id=?", (check["run_id"],)).fetchone()
             task = self.service._record(conn, check["task_id"])
-            valid = (row["status"] == "running" and row["lease_token"] == check["lease_token"]
-                     and row["lease_until"] > now.timestamp() and row["deadline"] > now.timestamp()
-                     and task["status"] == "active" and task["revision"] == check["task_revision"])
-            if not valid:
-                if row["status"] == "running":
-                    reason = "requirements_changed" if task["revision"] != check["task_revision"] else "timed_out"
-                    conn.execute("UPDATE job_runs SET status='failed',finished_at=?,error=? WHERE id=?", (now.isoformat(), reason, row["run_id"]))
-                    conn.execute("UPDATE research_checks SET publication_state='rejected',terminal_reason=?,lease_token=NULL WHERE run_id=?", (reason, row["run_id"]))
+            if row["status"] != "running" or row["lease_token"] != check["lease_token"]:
                 # Keep partial receipts without altering an already committed result.
                 if row["publication_state"] != "accepted" and receipts:
                     conn.execute("UPDATE research_checks SET receipts_json=? WHERE run_id=?", (json.dumps(list(receipts), ensure_ascii=False), row["run_id"]))
                 return False
+            # Use the same terminal state, notice and retry policy whether
+            # the executor or the next maintenance scan observes expiry first.
+            if task["status"] != "active" or task["revision"] != check["task_revision"]:
+                invalidate(conn, task["id"], now.isoformat(), "requirements_changed")
+                return False
+            if row["lease_until"] <= now.timestamp() or row["deadline"] <= now.timestamp():
+                reason = "timed_out" if row["deadline"] <= now.timestamp() else "interrupted"
+                result, error = None, reason
             accepted = result is not None and not error
             previous = conn.execute(_SELECT + "WHERE c.task_id=? AND c.seq<? AND c.publication_state IN ('accepted','rejected') ORDER BY c.seq DESC LIMIT 1",
                                     (check["task_id"], row["seq"])).fetchone()
@@ -333,7 +336,13 @@ class ResearchChecks:
             rows = conn.execute("SELECT n.*,t.status,t.revision,c.task_revision FROM research_notices n JOIN research_tasks t ON t.id=n.task_id JOIN research_checks c ON c.run_id=n.run_id WHERE n.state='pending' ORDER BY n.created_at LIMIT 20").fetchall()
             for row in rows:
                 state = "suppressed"
-                if config.notifications.enabled and row["status"] == "active" and row["revision"] == row["task_revision"]:
+                # Manual checks advance optimistic concurrency without changing
+                # requirements. A pause, edit or cancellation still fences delivery.
+                changed = conn.execute(
+                    "SELECT 1 FROM research_task_events WHERE task_id=? AND revision>? "
+                    "AND kind!='check_requested' LIMIT 1", (row["task_id"], row["task_revision"]),
+                ).fetchone()
+                if config.notifications.enabled and row["status"] == "active" and not changed:
                     store.append(Notification(**json.loads(row["payload_json"])), event_id=f"research-check:{row['run_id']}", once=True,
                                  created_at=datetime.fromisoformat(row["created_at"]))
                     state = "published"

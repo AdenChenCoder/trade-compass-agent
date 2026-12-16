@@ -65,6 +65,7 @@ class TickScheduler:
         self._workers: set[threading.Thread] = set()
         self._workers_lock = threading.Lock()
         self._stop = threading.Event()
+        self._research = None
         self._db_path = db_path
         self._init_state_table()
         self._last_fired = self._load_last_fired()
@@ -228,7 +229,7 @@ class TickScheduler:
         if self._running:
             logger.warning("TickScheduler thread stopped unexpectedly; restarting")
         self._running = True
-        self._stop.clear()
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="tick-scheduler")
         self._thread.start()
         logger.info("TickScheduler started (tick=%ds)", TICK_INTERVAL_SECONDS)
@@ -240,6 +241,7 @@ class TickScheduler:
             self._thread.join(timeout=10)
         if wait:
             self._join_workers()
+        self._stop_research()
         self._thread = None
         logger.info("TickScheduler stopped")
 
@@ -283,12 +285,60 @@ class TickScheduler:
     # -- Internal loop --
 
     def _run_loop(self) -> None:
-        while self._running:
+        stop = self._stop
+        try:
+            while not stop.is_set():
+                try:
+                    self._tick()
+                except Exception:
+                    logger.exception("Tick error")
+                stop.wait(TICK_INTERVAL_SECONDS)
+        finally:
+            if stop is self._stop:
+                self._stop_research()
+
+    def _stop_research(self):
+        if self._research is not None:
             try:
-                self._tick()
+                self._research.checks.stop_heartbeat()
             except Exception:
-                logger.exception("Tick error")
-            self._stop.wait(TICK_INTERVAL_SECONDS)
+                logger.exception("Failed to retire research heartbeat")
+
+    def _tick_research(self):
+        from trade_compass_agent.ops.research_executor import ResearchTaskExecutor
+        from trade_compass_agent.ops.research_tasks import ResearchTaskService
+
+        stop = self._stop
+        if stop.is_set() or not self.config.scheduler.enabled:
+            self._stop_research()
+            return
+        if self._research is None or self._research.config is not self.config:
+            self._research = ResearchTaskService(self._db_path, config=self.config)
+        service = self._research
+        checks = service.checks
+        checks.maintain()
+        if stop.is_set():
+            checks.stop_heartbeat()
+            return
+        # A delivery failure must not starve unrelated checks. The durable
+        # outbox will be retried on the next tick, even without a model.
+        try:
+            checks.deliver_pending()
+        except Exception:
+            logger.exception("Research notification delivery failed")
+        check = checks.claim()
+        if check is None:
+            return
+
+        def execute():
+            ResearchTaskExecutor(service, is_stopped=stop.is_set).execute(check)
+            checks.deliver_pending()
+
+        try:
+            self._dispatch("research", execute)
+        except Exception:
+            checks.finish(check, error="Research worker could not start", reason="interrupted")
+            raise
 
     def _reap_stale_runs(self) -> None:
         self.run_store.reap_interrupted_runs()
@@ -297,6 +347,10 @@ class TickScheduler:
     def _tick(self) -> None:
         now = datetime.now()
         self._reap_stale_runs()
+        try:
+            self._tick_research()
+        except Exception:
+            logger.exception("Research scheduler tick failed")
         if self.delivery._deliveries.has_due():
             self._dispatch("delivery-retry", self.delivery.retry_due)
         try:
