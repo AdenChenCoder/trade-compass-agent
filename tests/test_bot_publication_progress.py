@@ -1,7 +1,6 @@
 """Consumer checks for bounded review checkpoints, with explicit model doubles."""
 from copy import deepcopy
 from decimal import Decimal
-from datetime import datetime, timezone
 from pathlib import Path
 import json
 
@@ -106,8 +105,7 @@ def test_checkpoint_reopens_without_publishing_draft_or_replaying_research(study
     initial = service.snapshot(bot['id'])
     revision = claim['work']['revision']
     for step in range(4):
-        remaining = (datetime.fromisoformat(claim['deadline']) - datetime.now(timezone.utc)).total_seconds()
-        assert 895 < remaining <= 900
+        assert claim['deadline'] is None
         BotExecutor(config, service).execute(claim)
         service = BotService(service.data_dir, service.memory_dir)
         view = service.snapshot(bot['id'])

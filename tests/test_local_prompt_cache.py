@@ -110,7 +110,7 @@ def test_continued_api_session_receives_only_current_rules_and_keeps_history(tmp
     ]
 
 
-def test_final_round_keeps_tool_definitions(tmp_path, monkeypatch):
+def test_legacy_round_setting_does_not_disable_tools(tmp_path, monkeypatch):
     seen = []
 
     def stream(messages, **kwargs):
@@ -124,7 +124,7 @@ def test_final_round_keeps_tool_definitions(tmp_path, monkeypatch):
     _, agent = _agent(tmp_path, stream, max_tool_rounds=1)
     assert "继续观察" in agent.run_turn("今天怎么看", session_id="final-round").summary
     choice, tools = seen[0]
-    assert choice == "none"
+    assert choice is None
     assert any(item.get("function", {}).get("name") == "get_bars" for item in tools)
 
 

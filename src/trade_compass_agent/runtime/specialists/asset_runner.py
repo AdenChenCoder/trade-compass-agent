@@ -110,6 +110,7 @@ def run_scoped_specialist(
         tool_schemas=available,
         execute_tool=read,
         max_rounds=max_rounds,
+        idle_timeout=config.llm.timeout,
         delivery_schema=_SUBAGENT_DELIVERY,
     )
     parsed = _parse_json_object(output)

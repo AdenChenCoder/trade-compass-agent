@@ -26,7 +26,7 @@ def test_legacy_agent_limits_are_inactive(config_path, legacy):
                                           "agent": {"max_tool_rounds": 30}}))
     config = load_app_config()
     assert config.llm == LLMConfig(provider="codex")
-    assert config.agent.max_tool_rounds == 60
+    assert config.agent.max_tool_rounds == 30  # retained only for compatibility
 
 
 @pytest.mark.parametrize("initial,other", [("codex", "lmstudio"), ("lmstudio", "codex")])

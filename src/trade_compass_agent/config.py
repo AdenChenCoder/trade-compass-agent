@@ -120,7 +120,7 @@ class NotificationConfig:
 @dataclass(frozen=True)
 class AgentConfig:
     require_llm: bool = True
-    max_tool_rounds: int = 60
+    max_tool_rounds: int | None = None  # Legacy input only. No execution ceiling.
     learning_enabled: bool = False  # Legacy configuration compatibility.
     multimodal: bool = True
     llm_session_titles: bool = False
@@ -332,11 +332,6 @@ _config_cache: AppConfig | None = None
 _config_cache_key: tuple | None = None
 
 
-def _agent_tool_round_limit(raw: dict) -> int:
-    configured = int(raw.get("max_tool_rounds", AgentConfig.max_tool_rounds))
-    return AgentConfig.max_tool_rounds if configured == 30 else configured
-
-
 def load_app_config(path: Path | None = None) -> AppConfig:
     """Load and cache AppConfig. Cache is invalidated on file mtime change."""
     global _config_cache, _config_cache_key
@@ -441,7 +436,7 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         ),
         agent=AgentConfig(
             require_llm=bool(agent_raw.get("require_llm", True)),
-            max_tool_rounds=_agent_tool_round_limit(agent_raw),
+            max_tool_rounds=agent_raw.get("max_tool_rounds"),
             learning_enabled=bool(agent_raw.get("learning_enabled", False)),
             multimodal=bool(agent_raw.get("multimodal", True)),
             llm_session_titles=bool(agent_raw.get("llm_session_titles", False)),

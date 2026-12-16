@@ -94,7 +94,6 @@ _REPLY_INSTRUCTION = (
     + _CHART_REPLY_INSTRUCTION
 )
 
-TOOL_ROUND_LIMIT_MESSAGE = "已达到分析轮次上限，基于已获取数据总结如下：请查看上方工具输出。"
 
 _DSML_BLOCK_RE = re.compile(
     r"<[｜|]{2}DSML[｜|]{2}tool_calls>.*?</[｜|]{2}DSML[｜|]{2}tool_calls>",
@@ -846,7 +845,6 @@ class AgentLoop:
         final_text = ""
         final_reasoning = ""
         published_response = None
-        max_rounds = None if self.bot_context else self.config.agent.max_tool_rounds
         incomplete_reason = ""
         tool_calls_log: list[tuple[str, str]] = [(m.name, m.content) for m in receipts if m.role == "tool"]
         write_reply = False
@@ -1087,7 +1085,6 @@ class AgentLoop:
             native_tool_result(tc, result)
             return result
 
-        api_rounds_used = 0
         try:
             native = isinstance(client, NativeAgentClient)
             try:
@@ -1142,7 +1139,6 @@ class AgentLoop:
                     on_delta=native_delta, is_cancelled=is_cancelled,
                     on_tool_interrupted=native_tool_result,
                     conversation=native_conversation,
-                    **({"timeout": self.config.llm.timeout} if self.bot_context else {}),
                 )
                 final_text = completion.content or ""
                 incomplete_reason = completion.incomplete_reason or incomplete_reason
@@ -1151,15 +1147,16 @@ class AgentLoop:
                 ):
                     from trade_compass_agent.bots.context import BotCheckpoint
                     raise BotCheckpoint(tool_calls_log, self.bot_context.action)
-            rounds = () if native else count() if max_rounds is None else range(max_rounds)
+            rounds = () if native else count()
             retried_truncated_batch = False
             text_retries = 0
             qwen = is_lmstudio_qwen(getattr(client, "name", ""), getattr(client, "model", ""))
             for _round in rounds:
                 _check_cancelled()
-                api_rounds_used += 1
-                is_last_round = max_rounds is not None and _round == max_rounds - 1
-                answer_only = bool(continuation.text) or write_reply or (is_last_round and streamable_reply)
+                if health is not None and health.tool_loop_stalled():
+                    health.record("stalled", operation="repeated_tools")
+                    raise AgentTurnError("持续查询未取得新结果，已有记录已保留。", status_code=504)
+                answer_only = bool(continuation.text) or write_reply
                 request_tools = None if answer_only else tool_schemas
                 # Keep the scope reminder next to the large receipt for inference only.
                 # Count it in the request budget without saving it as a user turn.
@@ -1200,7 +1197,7 @@ class AgentLoop:
                         answer_delta(chunk)
 
                 try:
-                    with llm_tool_choice("none" if is_last_round else None):
+                    with llm_tool_choice(None):
                         completion = client.stream_complete(
                             [*messages, *suffix] if suffix else messages,
                             tools=request_tools,
@@ -1209,7 +1206,7 @@ class AgentLoop:
                         )
                 except TruncatedToolCallError:
                     # No call from this batch reached dispatch. Keep previous receipts and the parent budget.
-                    if retried_truncated_batch or is_last_round or not request_tools or final_text:
+                    if retried_truncated_batch or not request_tools or final_text:
                         raise
                     retried_truncated_batch = True
                     continue
@@ -1220,7 +1217,7 @@ class AgentLoop:
                             or "DSML" in partial or not continuation.add_cutoff(partial)):
                         raise
                     checkpoint.save(continuation.text)
-                    if is_last_round or text_retries >= 2:
+                    if text_retries >= 2:
                         raise AgentTurnError("回复尚未完成，可继续回复")
                     text_retries += 1
                     final_text = ""
@@ -1236,7 +1233,7 @@ class AgentLoop:
                 if qwen and not effective_tool_calls and re.fullmatch(
                         r"\s*<tool_call>\s*<function=prepare_chat_reply>\s*</function>\s*</tool_call>(?:\s*null)?\s*",
                         completion.content or ""):
-                    if answer_only or is_last_round:
+                    if answer_only:
                         raise AgentTurnError("模型未返回可交付的回复")
                     final_text = ""
                     write_reply = True
@@ -1247,7 +1244,7 @@ class AgentLoop:
                             or not continuation.add(completion.content)):
                         raise AgentTurnError("未收到续写正文，可继续回复")
                     completion = replace(completion, content=continuation.text)
-                if not effective_tool_calls and completion.content and not is_last_round and not answer_only:
+                if not effective_tool_calls and completion.content and not answer_only:
                     cleaned, dsml_calls = _parse_dsml_tool_calls(completion.content)
                     valid_names = {
                         s.get("function", s).get("name", "")
@@ -1266,13 +1263,13 @@ class AgentLoop:
                             **({"reasoning_content": completion.reasoning_content}
                                if getattr(completion, "reasoning_content", "") else {}),
                         )
-                if streamable_reply and not answer_only and not is_last_round:
+                if streamable_reply and not answer_only:
                     reply_calls = [tc for tc in effective_tool_calls if tc.name == _PREPARE_REPLY]
                     effective_tool_calls = [tc for tc in effective_tool_calls if tc.name != _PREPARE_REPLY]
                     if reply_calls and not effective_tool_calls:
                         write_reply = True
                         continue
-                if effective_tool_calls and not is_last_round and not answer_only:
+                if effective_tool_calls and not answer_only:
                     effective_tool_calls = [_bind_order_identity(tc) for tc in effective_tool_calls]
                     assistant_tool_calls = [
                         {
@@ -1357,8 +1354,8 @@ class AgentLoop:
                         break
                     continue
 
-                if (is_last_round or answer_only) and effective_tool_calls:
-                    incomplete_reason = "达到分析轮次上限，最后一轮请求的工具未执行。"
+                if answer_only and effective_tool_calls:
+                    incomplete_reason = "整理答复时请求的工具未执行。"
                     if show_turn_activity:
                         final_text = ""
                         break
@@ -1370,10 +1367,8 @@ class AgentLoop:
                 break
 
             agent_has_draft = bool(final_text)
-            if not final_text and (native or max_rounds is None or api_rounds_used < max_rounds):
+            if not final_text:
                 _check_cancelled()
-                if not native:
-                    api_rounds_used += 1
                 if health is not None:
                     health.enter("summary")
                 self._emit("status", {"text": "整理已有工具结果…", "phase": "summary"})
@@ -1423,13 +1418,11 @@ class AgentLoop:
                             len(_leftover),
                         )
                 except Exception:
-                    logger.exception("Forced final summary failed after tool round limit")
+                    logger.exception("Final summary failed after empty response")
 
             if not final_text:
-                final_text = TOOL_ROUND_LIMIT_MESSAGE
-                if not incomplete_reason:
-                    incomplete_reason = ("已达到分析轮次上限，尚未生成完整答复。"
-                                         if not native and max_rounds is not None and api_rounds_used >= max_rounds else "尚未生成完整答复，已有记录已保留。")
+                incomplete_reason = incomplete_reason or "尚未生成完整答复，已有记录已保留。"
+                final_text = incomplete_reason
 
             from trade_compass_agent.runtime.report_quality import assess_data_quality
             from trade_compass_agent.runtime.report_publication import publish_task_report
@@ -1446,11 +1439,6 @@ class AgentLoop:
                 pending = stock_review.pending_symbols()
                 review_tools = [schema for schema in self._tools.schemas
                                 if schema.get("function", schema).get("name") == TOOL]
-                can_continue = native or max_rounds is None or api_rounds_used < max_rounds - 1
-                if pending and review_tools and agent_has_draft and not incomplete_reason and not can_continue:
-                    incomplete_reason = "剩余轮次仅用于整理，部分候选判断尚未补交。"
-                    if health is not None:
-                        health.record("round_limit", used=api_rounds_used, limit=max_rounds, outcome="incomplete")
                 if pending and review_tools and agent_has_draft and not incomplete_reason:
                     feedback = ChatMessage(role="user", content=(
                         f"本轮候选仍缺少已接受的判断：{'、'.join(pending)}。"
@@ -1478,7 +1466,6 @@ class AgentLoop:
                                 is_cancelled=is_cancelled, max_calls=len(pending),
                             )
                         else:
-                            api_rounds_used += 1
                             completion = client.stream_complete(
                                 submission_messages, tools=review_tools, is_cancelled=is_cancelled,
                             )
@@ -1667,9 +1654,6 @@ class AgentLoop:
             published_response = response
             if health is not None:
                 health.activity(progress=True)
-                if not native and max_rounds is not None and api_rounds_used >= max_rounds:
-                    health.record("round_limit", used=api_rounds_used, limit=max_rounds,
-                                  outcome="incomplete" if quality.degraded else "completed")
             if native_conversation:
                 # A fresh native execution saw only this turn. Do not label its
                 # cursor as covering older visible history: an interactive
@@ -1778,10 +1762,6 @@ class AgentLoop:
                 ),
             )
             raise
-        finally:
-            if health is not None and max_rounds is not None and api_rounds_used >= max_rounds:
-                # A final-round model or publication failure still consumed the round.
-                health.record("round_limit", used=api_rounds_used, limit=max_rounds, outcome="failed")
 
 
 INTERRUPT_PLACEHOLDER = "[已停止]"

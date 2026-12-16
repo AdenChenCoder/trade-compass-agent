@@ -180,11 +180,7 @@ def execute_bot_stage(
 
     service = BotService(config.data_dir, config.memory_dir)
     remaining = _remaining_request_time()
-    if remaining is None:
-        # Jobs on main may have no parent deadline. The delegated stage
-        # still has its own configured execution budget.
-        remaining = service.get(assignment["bot_id"])["spec"]["budget"]["run_seconds"]
-    deadline = (datetime.now(timezone.utc) + timedelta(seconds=remaining)).isoformat()
+    deadline = (datetime.now(timezone.utc) + timedelta(seconds=remaining)).isoformat() if remaining is not None else None
     parent_id = assignment["parent_run_id"]
     context = TaskContext(
         job_id=assignment["job_id"], run_id=parent_id, step_id=assignment["root_step_id"]
@@ -283,7 +279,7 @@ def execute_bot_stage(
     service.flush_outbox()
     completed = False
     try:
-        while datetime.now(timezone.utc).isoformat() < deadline:
+        while deadline is None or datetime.now(timezone.utc).isoformat() < deadline:
             check_execution_active()
             if cancelled():
                 raise BotError("parent_stopped", "上游任务已经停止。")
@@ -331,17 +327,10 @@ def execute_bot_stage(
                 raise BotError("model_limited", "模型额度暂时受限，本次任务的 Bot 研究尚未完成。")
             if current["bot"]["lifecycle"] != "active":
                 raise BotError("bot_unavailable", "这位 Bot 已暂停，研究尚未完成。")
-            time.sleep(
-                min(
-                    0.2,
-                    max(
-                        0,
-                        (
-                            datetime.fromisoformat(deadline) - datetime.now(timezone.utc)
-                        ).total_seconds(),
-                    ),
-                )
-            )
+            delay = 0.2
+            if deadline is not None:
+                delay = min(delay, max(0., (datetime.fromisoformat(deadline) - datetime.now(timezone.utc)).total_seconds()))
+            time.sleep(delay)
         raise BotError("parent_timeout", "任务执行期限已到，Bot 研究尚未完成。")
     finally:
         if not completed:

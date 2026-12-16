@@ -2410,7 +2410,7 @@ class BotService:
             recover_workflow_work(db)
         stamp = now()
         with self.connect(write=True) as db:
-            expired = db.execute("SELECT r.*,j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE j.status='running' AND (r.lease_until<? OR r.deadline<?)", (stamp, stamp)).fetchall()
+            expired = db.execute("SELECT r.*,j.status FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE j.status='running' AND (r.lease_until<? OR r.deadline<=?)", (stamp, stamp)).fetchall()
             for run in expired:
                 review_lab_trade = self._lab_trade_in_run(db, run["run_id"])
                 retry = not review_lab_trade and self._retry_state(db, run)
@@ -2617,18 +2617,20 @@ class BotService:
                     db.execute("UPDATE bot_work_items SET state=?,updated_at=? WHERE id=?",
                                (ACTIVE if assignment else "active", stamp, work["id"]))
                 run_id, token = uuid4().hex, uuid4().hex
-                seconds = bot["spec"]["budget"]["run_seconds"]
-                deadline = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+                # Renewable leases establish ownership. Only business and parent
+                # deadlines can expire an otherwise healthy execution.
+                deadlines = []
                 if price_assessment and not assessment_parts:
-                    deadline = min(deadline, candidate["expiry"])
+                    deadlines.append(candidate["expiry"])
                 if assignment:
-                    deadline = min(deadline, assignment["deadline"])
+                    deadlines.append(assignment["deadline"])
                 if parent_deadline:
-                    deadline = min(deadline, parent_deadline)
+                    deadlines.append(parent_deadline)
                 if close:
                     local = datetime.fromisoformat(stamp).astimezone(ZoneInfo("Asia/Shanghai"))
                     midnight = (local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(timezone.utc)
-                    deadline = min(deadline, midnight.isoformat())
+                    deadlines.append(midnight.isoformat())
+                deadline = min(deadlines, default=None)
                 lease = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
                 db.execute("INSERT INTO job_runs(id,job_id,trigger,status,started_at,created_at) VALUES(?,?,?,'running',?,?)", (run_id, f"bot:{bot['id']}", "agent", stamp, stamp))
                 db.execute(
@@ -2761,7 +2763,7 @@ class BotService:
             "SELECT r.*,j.status,b.revision,b.lifecycle,b.spec AS current_spec FROM bot_runs r JOIN job_runs j ON j.id=r.run_id JOIN bots b ON b.id=r.bot_id WHERE r.run_id=?",
             (claim["run_id"],),
         ).fetchone()
-        if not row or row["status"] != "running" or row["lease_token"] != claim["token"] or row["lease_until"] < now() or row["deadline"] < now() or row["lifecycle"] == "archived":
+        if not row or row["status"] != "running" or row["lease_token"] != claim["token"] or row["lease_until"] < now() or (row["deadline"] is not None and row["deadline"] <= now()) or row["lifecycle"] == "archived":
             return False
         current_spec = BotSpec.model_validate_json(row["current_spec"]).model_dump()
         previous_spec = claim["bot"]["spec"]

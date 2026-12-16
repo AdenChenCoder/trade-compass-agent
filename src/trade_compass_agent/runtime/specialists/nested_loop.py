@@ -32,6 +32,7 @@ def run_react_loop(
     tool_schemas: list[dict[str, Any]],
     execute_tool: Callable[[str, dict[str, Any]], str],
     max_rounds: int | None = 6,
+    idle_timeout: float | None = None,
     on_tool_event: Callable[[str, dict[str, Any]], None] | None = None,
     final_schema: dict[str, Any] | None = None,
     delivery_schema: dict[str, Any] | None = None,
@@ -91,11 +92,17 @@ def run_react_loop(
 
     if delivery_schema is not None:
         tool_schemas = [*tool_schemas, delivery_schema]
+    from trade_compass_agent.runtime.turn_health import ToolProgress
+
+    progress = ToolProgress(idle_timeout) if idle_timeout is not None and max_rounds is None else None
     saved_draft = ""
     retried_truncated_batch = False
     for round_index in count() if max_rounds is None else range(max_rounds):
         if delivery is not None:
             check_execution_active()
+        if progress and progress.stalled():
+            return json.dumps({"incomplete_reason": "持续查询未取得新结果", "report_markdown": saved_draft},
+                              ensure_ascii=False)
         try:
             is_last = max_rounds is not None and round_index == max_rounds - 1
             if final_schema is not None and is_last:
@@ -195,6 +202,8 @@ def run_react_loop(
             )
             for tc in completion.tool_calls:
                 result = execute(tc)
+                if progress:
+                    progress.observe(tc.name, tc.arguments, result)
                 messages.append(
                     ChatMessage(
                         role="tool",

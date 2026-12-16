@@ -42,7 +42,7 @@ def primary_capabilities() -> Capabilities:
 
 
 class Budget(Contract):
-    """Retain the legacy settings format. Only run_seconds governs execution."""
+    """Retain the legacy settings format. run_seconds only bounds explicitly approved delegations."""
 
     runs_per_day: int = Field(24, ge=1, le=200)
     run_seconds: int = Field(900, ge=10, le=900)

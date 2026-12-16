@@ -80,7 +80,6 @@ memory:
     scan_conflicts: true
 agent:
   require_llm: true
-  max_tool_rounds: 60
   multimodal: true
   llm_session_titles: false
 context_compression:

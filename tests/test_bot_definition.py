@@ -53,7 +53,7 @@ def review_proposal(context, request, stack):
 def save_proposal(monkeypatch, service, claim, config, request):
     def factory(scoped, **kwargs):
         context = kwargs['bot_context']
-        assert scoped.llm.timeout == 900
+        assert scoped.llm.timeout == config.llm.timeout
         def run(*args, **kwargs):
             context.guard('bot_run_experiment', request)
             receipt = context.execute('bot_run_experiment', json.dumps(request), None)
@@ -68,7 +68,7 @@ def save_proposal(monkeypatch, service, claim, config, request):
     checkpoint = reopened.execution_checkpoint(resumed)
     assert checkpoint['stage'] == 'definition'
     assert checkpoint['experiment']['request']['symbol'] == request['symbol']
-    assert resumed['deadline'] > claim['deadline']
+    assert resumed['deadline'] is claim['deadline'] is None
     return reopened, resumed
 
 
@@ -230,6 +230,7 @@ def test_serialized_tool_proposal_reaches_durable_definition_stage(scene, monkey
         client = object.__new__(NativeAgentClient)
         client.config, client.name = config, 'codex'
         def run(messages, *, execute_tool, **kwargs):
+            assert kwargs.get('timeout') is None
             receipt = json.loads(execute_tool(proposal))
             assert receipt['state'] == 'awaiting_definition'
             return ChatCompletion(content='', incomplete_reason='native_tool_budget')
