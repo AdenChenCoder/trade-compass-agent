@@ -32,6 +32,7 @@ MARKET_TOOLS = frozenset({"get_bars", "get_fundamentals", "get_events", "compute
 WEB_TOOLS = frozenset({"web_search", "fetch_url", "search_stock_news", "search_announcements", "search_research_reports"})
 
 WORK_READ_TOOLS = MARKET_TOOLS | WEB_TOOLS | {"bot_read_source", "bot_inspect_pdf_source", "bot_read_artifact", subagents.TOOL}
+SCOPED_READ_TOOLS = frozenset(SCOPED_TEXT_TOOLS) | {"bot_read_portfolio_snapshot", "bot_read_signal_evaluations"}
 
 
 def _watch_identity(plan: IntradayWatch):
@@ -478,7 +479,8 @@ class BotRuntimeContext:
                     ("event_batch", "close_review", "delegation", "lab_trade_review", "research_tracking"))):
             return None
         evidence = checkpoint["evidence"]
-        if any(name not in WORK_READ_TOOLS and name not in {"bot_tool_info", "bot_decide"} for name, _ in evidence):
+        resumable = WORK_READ_TOOLS | SCOPED_READ_TOOLS | {"bot_tool_info", "bot_decide", "bot_read_skill"}
+        if any(name not in resumable for name, _ in evidence):
             return None
         with self.service.connect() as db:
             try:
@@ -502,10 +504,7 @@ class BotRuntimeContext:
     def save_read_progress(self, receipts):
         read_tools = WORK_READ_TOOLS
         if self.conversation_input:
-            read_tools |= SCOPED_TEXT_TOOLS.keys() | {
-                "bot_read_portfolio_snapshot", "bot_read_signal_evaluations",
-                "bot_read_watchlists_and_catalysts", "bot_read_lab",
-            }
+            read_tools |= SCOPED_READ_TOOLS | {"bot_read_lab"}
         dispatched = iter(self.dispatched_use_tools)
         recent = [(next(dispatched, name) if name == "bot_use_tool" else name, raw) for name, raw in receipts]
         evidence = [(name, raw) for name, raw in recent if name in read_tools and name in self.allowed_tools]

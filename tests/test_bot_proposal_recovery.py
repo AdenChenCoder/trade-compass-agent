@@ -156,8 +156,11 @@ def test_unreadable_study_source_returns_safe_feedback_and_can_be_restored(scene
     assert decide(action)["state"] == "proposed"
 
 
-@pytest.mark.parametrize("error", ["not_found", "invalid_evidence", "missing_experiment"])
-def test_invalid_study_at_restart_preserves_receipts_and_returns_to_original_work(scene, monkeypatch, error):
+@pytest.mark.parametrize("error,reader", [
+    ("not_found", "get_bars"), ("invalid_evidence", "get_bars"), ("missing_experiment", "get_bars"),
+    ("invalid_evidence", "bot_read_signal_evaluations"), ("not_found", "bot_read_portfolio_snapshot"),
+])
+def test_invalid_study_at_restart_preserves_receipts_and_returns_to_original_work(scene, monkeypatch, error, reader):
     cfg, service, bot = scene
     claim, action, _ = study(scene)
     bad = Action.model_validate(action)
@@ -168,7 +171,12 @@ def test_invalid_study_at_restart_preserves_receipts_and_returns_to_original_wor
         bad.study.claims[0].assessment = "supported"
     else:
         bad.study.claims[0].quote = "不存在的结论"
-    receipt = ("get_bars", '{"symbol":"600036","bars":[]}')
+    if reader == "get_bars":
+        receipt = (reader, '{"symbol":"600036","bars":[]}')
+    else:
+        tools = ToolRegistry(MarketStack.from_config(cfg), bot_context=BotRuntimeContext(service, claim), memory_actor="bot")
+        receipt = (reader, tools.execute(reader, {}))
+        assert "error" not in json.loads(receipt[1])
     service.checkpoint(claim, [receipt], bad)
     restarted = BotService(cfg.data_dir, cfg.memory_dir)
     monkeypatch.setattr("trade_compass_agent.llm.providers.create_chat_client",
