@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from trade_compass_agent.config import AppConfig, load_app_config
@@ -11,6 +12,7 @@ from trade_compass_agent.data import (
     create_market_data_provider,
     create_market_pulse_provider,
 )
+from trade_compass_agent.data import suspensions
 from trade_compass_agent.data.cninfo import CninfoProvider
 
 
@@ -21,6 +23,7 @@ class MarketStack:
     market_pulse_provider: object
     cninfo_provider: CninfoProvider
     fundamentals_provider: FundamentalsProvider
+    suspension_reader: Callable[..., suspensions.SuspensionListing] | None = None
 
     @classmethod
     def from_config(cls, config: AppConfig | None = None) -> MarketStack:
@@ -35,6 +38,7 @@ class MarketStack:
         return cls(
             config=app_config,
             provider=provider,
+            suspension_reader=None if pulse_name == "sample" else suspensions.read_market_suspensions,
             market_pulse_provider=create_market_pulse_provider(pulse_name),
             cninfo_provider=create_cninfo_provider(cninfo_name),
             fundamentals_provider=create_fundamentals_provider(
