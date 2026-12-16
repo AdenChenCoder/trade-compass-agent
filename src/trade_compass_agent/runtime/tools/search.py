@@ -22,6 +22,7 @@ from trade_compass_agent.data.sector_boards import (
     fetch_sina_board_rows as _fetch_sina_board_rows,
     fetch_eastmoney_board_rows as _fetch_em_board_rows,
 )
+from trade_compass_agent.data.metadata import bar_identity
 from trade_compass_agent.data.providers import ProviderError, to_sina_code
 
 extend_no_proxy_for_eastmoney()
@@ -1223,7 +1224,9 @@ def tool_sina_realtime_quote(*, symbols: str) -> str:
         except (ValueError, IndexError) as exc:
             errors.update({original: short_error_message(exc) for original in requested[code]})
             continue
-        results.extend({**quote, "symbol": original} for original in requested[code])
+        for original in requested[code]:
+            identity = {} if code in _SINA_US_INDICES else bar_identity(original, [])
+            results.append({**quote, "symbol": original, **identity})
 
     for code in requested.keys() - seen:
         errors.update({original: "Sina returned no quote" for original in requested[code]})

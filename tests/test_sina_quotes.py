@@ -57,6 +57,8 @@ def test_mixed_quotes_reach_agent_without_changing_a_share_fields(monkeypatch):
     assert calls == ["https://hq.sinajs.cn/list=sh600519,gb_dji,gb_ixic,gb_inx"]
     quotes = {q["symbol"]: q for q in result["quotes"]}
     assert quotes["600519"] == {
+        "instrument": {"instrument_id": "SH:600519", "asset_type": "stock", "market": "SH",
+                       "code": "600519", "market_inferred": True},
         "symbol": "600519", "name": "贵州茅台", "open": 1281,
         "prev_close": 1277.96, "price": 1272.75, "high": 1284.5, "low": 1271.28,
         "volume": 1376172, "amount": 1756915149, "date": "2026-09-15", "time": "15:00:00",
@@ -216,3 +218,24 @@ def test_global_market_agent_can_verify_quotes_with_a_scoped_toolset(tmp_path, m
         assert {"sina_realtime_quote", "web_search", "fetch_url", "load_skill", "search_market_flash"} <= names
         assert not names & {"place_paper_trade", "batch_paper_trades", "dispatch_specialists", "run_workflow"}
         assert len(names) <= 10
+
+
+def test_mixed_market_quote_evidence_keeps_identity_and_units(monkeypatch):
+    from trade_compass_agent.runtime import bot_report_contract, report_contract
+
+    mock_response(monkeypatch, "\n".join(
+        a_share().replace("sh600519", key).replace("贵州茅台", "测试行情")
+        for key in ("sh000001", "sz000001", "sz399001")
+    ))
+    raw = tool_sina_realtime_quote(symbols="000001.SH,000001,sz000001,sz399001")
+    rows = json.loads(raw)["quotes"]
+    assert [row["instrument"]["instrument_id"] for row in rows] == [
+        "SH:000001", "SZ:000001", "SZ:000001", "SZ:399001",
+    ]
+    assert rows[1]["identity_warning"] and "identity_warning" not in rows[2]
+    for module in (report_contract, bot_report_contract):
+        catalog = module.EvidenceCatalog.build([("sina_realtime_quote", raw)], run_scope="mixed")
+        for metric in ("price", "prev_close", "high", "low", "open"):
+            assert {f.subject.split()[0]: f.unit for f in catalog.facts.values() if f.metric == metric} == {
+                "000001.SH": "点", "000001": "元/股", "sz000001": "元/股", "sz399001": "点",
+            }
