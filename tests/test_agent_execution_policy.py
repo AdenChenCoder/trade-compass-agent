@@ -414,3 +414,81 @@ def test_recovered_receipt_matches_the_original_order_when_a_new_turn_reuses_its
     intervening = ChatMessage(role="user", content="查询行情")
     messages = _sanitize_tool_calls([original, intervening, current, report, recovery])
     assert messages == [original, recovery, intervening, current, report]
+
+
+@pytest.mark.parametrize("cut_again", [False, True])
+def test_truncated_response_never_executes_even_parseable_tool_arguments(tmp_path, monkeypatch, cut_again):
+    from report_contract_helpers import report_reply
+
+    class Client:
+        name = model = "fixture"
+        calls = 0
+
+        def stream_complete(self, messages, **kwargs):
+            if response := report_reply(messages):
+                return response
+            self.calls += 1
+            if self.calls <= 2:
+                from trade_compass_agent.llm.providers import OpenAIChatClient
+                from types import SimpleNamespace as NS
+
+                client = OpenAIChatClient(
+                    model="fixture", api_key="fixture", base_url="http://127.0.0.1:1/v1"
+                )
+                first = self.calls == 1
+                item = NS(
+                    index=0,
+                    id="cut" if first else "complete",
+                    function=NS(
+                        name="get_bars",
+                        arguments=json.dumps(dict(symbol="000001" if first else "000002")),
+                    ),
+                )
+
+                def chunk(items, reason):
+                    return NS(
+                        choices=[NS(delta=NS(content=None, tool_calls=items), finish_reason=reason)]
+                    )
+
+                client._client.chat.completions.create = lambda **kw: iter(
+                    [chunk([item], None), chunk(None, "length" if first or cut_again else "tool_calls")]
+                )
+                return client.stream_complete(messages)
+            return ChatCompletion("样例已整理。")
+
+    config = AppConfig(
+        data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample"
+    )
+    model = Client()
+    monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: model)
+    monkeypatch.setattr(AgentLoop, "_maybe_background_review", lambda *a, **kw: None)
+    loop = AgentLoop.from_config(config)
+    arguments = []
+
+    def execute(name, raw):
+        arguments.append(json.loads(raw))
+        return '{"bars": []}'
+
+    monkeypatch.setattr(loop._tools, "_execute", execute)
+    if cut_again:
+        from trade_compass_agent.runtime.exceptions import TruncatedToolCallError
+
+        with pytest.raises(TruncatedToolCallError):
+            loop.run_turn("整理样例", turn_id="truncated-tool")
+        assert model.calls == 2 and not arguments
+        return
+    assert "样例已整理" in loop.run_turn("整理样例", turn_id="truncated-tool").summary
+    assert arguments == [{"symbol": "000002"}]
+
+
+def test_nonstream_length_never_returns_callable_arguments(monkeypatch):
+    from types import SimpleNamespace
+
+    from trade_compass_agent.llm.providers import OpenAIChatClient
+    from trade_compass_agent.runtime.exceptions import LLMOutputLimitError
+
+    client = OpenAIChatClient(model="fixture", api_key="fixture")
+    response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length")])
+    monkeypatch.setattr(client._client.chat.completions, "create", lambda **kw: response)
+    with pytest.raises(LLMOutputLimitError):
+        client.complete([])

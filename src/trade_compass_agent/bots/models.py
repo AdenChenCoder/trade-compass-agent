@@ -1,7 +1,7 @@
 """Versioned Bot contracts shared by UI, tools, workers and CLI."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
 
@@ -222,6 +222,14 @@ class IntradayWatch(Contract):
     user_quote: str = Field(min_length=3, max_length=4000, description="逐字引用本轮交办里包含证券代码和价位的原话。")
     rules: list[IntradayWatchRule] = Field(min_length=1, max_length=2)
     expires_at: datetime | None = None
+
+    def registration_identity(self):
+        # Independent conditions run by kind. Keep the original order and quote for display.
+        identity = self.model_dump(mode="json", exclude={"user_quote"})
+        identity["rules"].sort(key=lambda rule: rule["kind"])
+        if self.expires_at is not None:
+            identity["expires_at"] = self.expires_at.astimezone(timezone.utc).isoformat()
+        return identity
 
     @model_validator(mode="after")
     def distinct_rules(self):

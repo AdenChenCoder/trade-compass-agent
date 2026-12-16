@@ -8,7 +8,7 @@ import pytest
 from trade_compass_agent.bots import store
 from trade_compass_agent.bots.cascades import SHANGHAI
 from trade_compass_agent.bots.context import BotRuntimeContext
-from trade_compass_agent.bots.models import Action, CreateBot, MessageInput
+from trade_compass_agent.bots.models import Action, CreateBot, MessageInput, SourceInput
 from trade_compass_agent.bots.runtime import BotExecutor, build_prompt
 from trade_compass_agent.bots.store import BotError, BotService
 from trade_compass_agent.config import AppConfig
@@ -440,3 +440,21 @@ def test_accepted_one_off_suggestion_researches_in_the_same_conversation(scene, 
     assert not view["work"] and not view["responsibilities"]
     assert view["messages"][-1]["content"] == "已在原对话交付这次核对。"
     assert service.claim("work") is None
+
+
+def test_external_evidence_blocks_extra_offer_without_blocking_original_reply(scene):
+    service, bot, _ = scene
+    request = send(service, bot, "读附件，研究红利入场机会。做完发我。", sources=[
+        SourceInput(name="资料", content="演练资料表明目前只有第一期数据。"),
+    ])
+    claim = service.claim("coordinate")
+    context = BotRuntimeContext(service, claim)
+    assert "第一期" in context.read_source(request["source_ids"][-1])["content"]
+    action = topic_offer("红利", sessions=5)
+    action.text = "现有资料只有第一期，尚不足以判断是否存在入场机会。"
+    service.finish(claim, action)
+    view = service.snapshot(bot)
+    assert view["messages"][-1]["content"] == action.text
+    assert view["messages"][-1]["metadata"]["taint"] == "external"
+    assert not view["attentions"] and not view["work"] and not view["responsibilities"]
+    assert service.claim("coordinate") is None
