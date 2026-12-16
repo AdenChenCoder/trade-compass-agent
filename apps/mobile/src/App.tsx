@@ -503,12 +503,12 @@ export function App() {
         const id = refreshRequest.current.id + 1;
         refreshRequest.current = { id, pending: false }; setError(''); setRefreshRevision(id);
       }}>重试</button></div>
-      : <p role="status">正在打开交易罗盘…</p>}</div>;
+      : <p role="status">正在打开 Norel…</p>}</div>;
   }
   return <div className={`app-shell ${showNavigation ? 'has-navigation' : 'onboarding'} ${inConversation ? 'in-conversation' : ''}`}>
     <header className="app-header">
       {inConversation ? <button className="icon-button header-back" aria-label="所有会话" disabled={busy || older} onClick={() => selectSession(null)}><Icon name="back" /></button>
-        : <span className="brand-mark" role="img" aria-label="交易罗盘" />}
+        : <span className="brand-mark" role="img" aria-label="Norel" />}
       <div className="header-title"><h1>{title}</h1>{connection.connected && inConversation ? <p className={`connection-indicator ${online && approved && !authorizationLost ? 'online' : ''}`} role="status" aria-label={connectionLabel}><i aria-hidden="true" />{connectionLabel}</p> : null}</div>
       {connection.connected && !inConversation ? <p className={`connection-indicator header-connection ${online && approved && !authorizationLost ? 'online' : ''}`} role="status" aria-label={connectionLabel}><i aria-hidden="true" />{connectionLabel}</p> : null}
       {inConversation ? <button className="icon-button new-session-button" aria-label="新建会话" aria-busy={creating}
@@ -591,8 +591,8 @@ export function App() {
           </div> : null}
           {selected === missingSession ? <div className="empty" role="status"><Icon name="chat" /><h3>这段会话已删除</h3><p>可以返回会话列表，或开始新的对话。</p><button className="secondary" disabled={!online || busy} onClick={() => void createSession()}>{draft ? '用草稿新建会话' : '新建会话'}</button></div> : !page ? <ReadState subject="会话内容" state={error ? 'unavailable' : 'loading'} /> : page.messages.map((message, index) => <article className={`message ${message.role === 'user' ? 'user' : 'assistant'}`} data-message-index={page.page.start_index + index} key={page.page.start_index + index}>
             <span className="message-identity" aria-hidden="true"><span className="message-avatar">{message.role === 'user'
-              ? <Icon name="person" /> : <span className="brand-mark" aria-hidden="true" />}</span><span>{message.role === 'user' ? '你' : '交易罗盘'}</span></span>
-            <div className="message-body"><span className="sr-only">{message.role === 'user' ? '你' : '交易罗盘'}</span><div className="message-bubble">{message.role === 'user' ? <UserMessage content={message.content} /> : <Markdown text={message.content} />}
+              ? <Icon name="person" /> : <span className="brand-mark" aria-hidden="true" />}</span><span>{message.role === 'user' ? '你' : 'Norel'}</span></span>
+            <div className="message-body"><span className="sr-only">{message.role === 'user' ? '你' : 'Norel'}</span><div className="message-bubble">{message.role === 'user' ? <UserMessage content={message.content} /> : <Markdown text={message.content} />}
               {message.sections?.map((section, i) => <div key={i}><h3>{section.title}</h3><Markdown text={section.content} /></div>)}
               {message.tool_calls?.length ? <details className="message-tools"><summary>使用了 {message.tool_calls.length} 个工具</summary><p>{message.tool_calls.map(tool => tool.name).join('、')}</p></details> : null}
             </div>{message.timestamp && Number.isFinite(Date.parse(message.timestamp)) ? <time className="message-time" dateTime={message.timestamp}>{new Date(message.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time> : null}</div>
@@ -637,7 +637,7 @@ export function App() {
         <span className="nav-icon"><Icon name={value === 'sessions' ? 'chat' : value === 'bots' ? 'bot' : value === 'notices' ? 'bell' : 'settings'} /></span><span>{label}</span>
       </button>)}
     </div></nav> : null}
-    {!showNavigation ? <footer>TRADE COMPASS · 交易罗盘</footer> : null}
+    {!showNavigation ? <footer>Norel</footer> : null}
   </div>;
 }
 

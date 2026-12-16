@@ -1,4 +1,4 @@
-# Trade Compass Agent
+# Norel
 
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-005571?logo=fastapi)](https://fastapi.tiangolo.com/)
@@ -11,9 +11,9 @@
 
 **A local-first AI research workbench built for the A-share market.**
 
-Trade Compass Agent combines market data, technical and fundamental analysis, specialist agents, paper portfolios, scheduled workflows, and long-term memory in one Web and CLI application. Use it to research stocks, build trading plans, track signals, review decisions, and turn your own research process into a repeatable workflow.
+Norel combines market data, technical and fundamental analysis, specialist agents, paper portfolios, scheduled workflows, and long-term memory in one Web and CLI application. Use it to research stocks, build trading plans, track signals, review decisions, and turn your own research process into a repeatable workflow.
 
-![Trade Compass Web workbench](https://raw.githubusercontent.com/AdenChenCoder/trade-compass-agent/main/docs/assets/trade-compass-workbench.png)
+![Norel Web workbench](https://raw.githubusercontent.com/AdenChenCoder/trade-compass-agent/main/docs/assets/trade-compass-workbench.png)
 
 ## Quick start
 
@@ -105,7 +105,7 @@ personal research processes and output standards repeatable.
 
 ### Memory, rules, and review
 
-Trade Compass stores sessions, research notes, user rules, decisions, and reviews locally. Memory search, reflection, contradiction detection, and decision reconciliation help carry useful context into future research.
+Norel stores sessions, research notes, user rules, decisions, and reviews locally. Memory search, reflection, contradiction detection, and decision reconciliation help carry useful context into future research.
 
 ### Web, CLI, API, and integrations
 
@@ -115,7 +115,7 @@ Use the React workbench, automate with the CLI, build on the FastAPI API, connec
 
 ```mermaid
 flowchart LR
-    U["Web / CLI / API"] --> A["Trade Compass Agent"]
+    U["Web / CLI / API"] --> A["Norel"]
     A --> T["Market & research tools"]
     A --> S["Specialist agents"]
     T --> P["Trading plan & signals"]
@@ -216,7 +216,7 @@ uv tool install --force --python 3.12 'trade-compass-agent[forecast]'
 ```
 
 Adding the extra preserves configuration, data, rules, and memory under
-`~/.trade-compass/`. Restart Trade Compass after installation. The first
+`~/.trade-compass/`. Restart Norel after installation. The first
 successful forecast may download Kronos model weights. Forecasts are
 experimental research aids, not trading signals.
 

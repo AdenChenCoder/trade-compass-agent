@@ -436,8 +436,8 @@ def test_phone_retention_uses_current_and_original_suspension_expiry(scene, clie
     def receive(_session, url, **kwargs):
         payload = json.loads(http_ece.decrypt(kwargs["data"], private_key=private, auth_secret=auth, version="aes128gcm"))
         assert url == subscribed["endpoint"] and kwargs["headers"]["Topic"] == payload["id"]
-        assert payload == {"id": payload["id"], "kind": "bot_attention", "title": "交易罗盘 Bot 消息",
-                           "body": "投资幕僚有一条新消息。打开交易罗盘查看。"}
+        assert payload == {"id": payload["id"], "kind": "bot_attention", "title": "Norel Bot 消息",
+                           "body": "投资幕僚有一条新消息。打开 Norel 查看。"}
         deliveries.append(int(kwargs["headers"]["ttl"]))
         response = requests.Response()
         response.status_code = provider_status

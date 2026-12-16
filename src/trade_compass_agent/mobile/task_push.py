@@ -139,8 +139,8 @@ class TaskPushQueue:
             payload = json.dumps({
                 'id': item['id'],
                 'kind': 'bot_attention' if is_bot else 'task',
-                'title': '交易罗盘 Bot 消息' if is_bot else '交易罗盘任务消息',
-                'body': '投资幕僚有一条新消息。打开交易罗盘查看。' if is_bot else '电脑有一条新的任务结果。打开交易罗盘查看。',
+                'title': 'Norel Bot 消息' if is_bot else 'Norel 任务消息',
+                'body': '投资幕僚有一条新消息。打开 Norel 查看。' if is_bot else '电脑有一条新的任务结果。打开 Norel 查看。',
             }, ensure_ascii=False)
             result = self.push.send_payload(value, payload, ttl=min(3600, remaining),
                                             topic=item['id'])

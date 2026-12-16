@@ -101,7 +101,7 @@ def test_installer_prints_user_actions_without_running_setup(tmp_path: Path) -> 
     )
 
     assert result.returncode == 0, result.stderr
-    assert "欢迎使用 Trade Compass Agent" in result.stdout
+    assert "欢迎使用 Norel" in result.stdout
     assert "trade-compass-agent 9.9.9" in result.stdout
     assert "安装器不会自动启动配置向导" not in result.stdout
     expected_actions = (

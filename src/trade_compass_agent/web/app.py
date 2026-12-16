@@ -30,9 +30,9 @@ logger = logging.getLogger(__name__)
 
 _PLACEHOLDER_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>交易罗盘</title></head>
+<head><meta charset="utf-8"><title>Norel</title></head>
 <body>
-  <h1>Trade Compass web UI not bundled</h1>
+  <h1>Norel web UI not bundled</h1>
   <p>Build the Vite bundle (<code>pnpm --dir apps/web build</code>) or run
      <code>pnpm --dir apps/web dev</code> with the API on port 19704.</p>
   <p>Open the agent UI at <a href="/agent">/agent</a> after building, or use the Vite dev server.</p>
@@ -182,7 +182,7 @@ def create_app() -> FastAPI:
     load_project_dotenv()
     from trade_compass_agent.logging_config import setup_logging
     setup_logging()
-    application = FastAPI(title="交易罗盘", lifespan=_lifespan)
+    application = FastAPI(title="Norel", lifespan=_lifespan)
     application.add_middleware(RequestSizeLimitMiddleware)
     application.add_middleware(TrustedLocalHostMiddleware)
     application.add_middleware(LocalOriginMiddleware)

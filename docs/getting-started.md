@@ -2,7 +2,7 @@
 
 ## Install the stable package
 
-Trade Compass supports macOS and Linux. The recommended installer bootstraps a
+Norel supports macOS and Linux. The recommended installer bootstraps a
 pinned `uv` version when needed and installs the exact package version attached
 to the latest GitHub Release:
 

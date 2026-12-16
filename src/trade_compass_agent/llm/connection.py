@@ -59,7 +59,7 @@ def check_connection(config, *, timeout=5):
         except (OSError, subprocess.TimeoutExpired):
             return {"status": "unknown", "message": "暂时无法检查认证状态，请在本机终端检查 Agent。"}
         if result.returncode != 0:
-            return {"status": "unauthenticated", "message": "未确认有效认证，请在运行交易罗盘的电脑执行 codex login。"}
+            return {"status": "unauthenticated", "message": "未确认有效认证，请在运行 Norel 的电脑执行 codex login。"}
         return {"status": "authenticated", "message": "已检测到认证；模型可用性与额度将在执行任务时确认。"}
     if provider not in {option["provider"] for option in CONNECTIONS}:
         return {"status": "unsupported", "message": "当前版本不支持此接入，请在设置中选择可用的模型接入。"}

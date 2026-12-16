@@ -14,7 +14,7 @@ def require_mobile_assets():
     if not all((MOBILE_DIST / name).is_file() for name in REQUIRED) or not any(
         (MOBILE_DIST / "assets").glob("*.js")
     ):
-        raise RuntimeError("手机页面尚未准备好，请完成安装并重启交易罗盘后重试")
+        raise RuntimeError("手机页面尚未准备好，请完成安装并重启 Norel 后重试")
 
 
 def prepare_source_mobile():

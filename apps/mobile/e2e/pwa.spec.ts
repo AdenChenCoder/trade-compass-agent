@@ -52,6 +52,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
       };
     }, fixture.subscription);
     await page.goto('/settings');
+    await expect(page).toHaveTitle('Norel');
     await page.getByRole('tab', { name: '手机连接', exact: true }).click();
     await page.getByText('连接遇到问题？', { exact: true }).click();
     const mobileLink = page.getByRole('link', { name: '打开移动端入口' });
@@ -59,7 +60,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     const mobileURL = await mobileLink.getAttribute('href');
     await expect(page.getByRole('button', { name: '生成直连信息', exact: true })).not.toBeVisible();
     await page.getByRole('button', { name: '生成配对二维码', exact: true }).click();
-    await expect(page.getByAltText('用手机相机扫描，打开交易罗盘并申请配对')).toBeVisible();
+    await expect(page.getByAltText('用手机相机扫描，打开 Norel 并申请配对')).toBeVisible();
     let clipboard = '';
     await page.exposeFunction('captureClipboard', (text: string) => { clipboard = text; });
     await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: (text: string) => (window as any).captureClipboard(text) } }));
@@ -75,6 +76,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     });
     await cdp.send('ServiceWorker.enable');
     await phone.goto(clipboard);
+    await expect(phone).toHaveTitle('Norel');
     await expect(phone.getByRole('button', { name: '生成手机返回信息' })).toHaveCount(0);
     await expect.poll(() => new URL(phone.url()).hash).toBe('');
     await expect.poll(() => phone.evaluate(() => !!navigator.serviceWorker.controller)).toBe(true);
@@ -179,7 +181,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     expect(JSON.stringify(taskPush)).not.toContain('手机页面资源检查完成');
     await cdp.send('ServiceWorker.deliverPushMessage', { origin: 'https://localhost:19746', registrationId, data: JSON.stringify(taskPush) });
     await expect.poll(() => phone.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.data.kind === 'task'))).toBe(true);
-    expect(await phone.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.title === '交易罗盘任务消息' && n.data.kind === 'task'))).toBe(true);
+    expect(await phone.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).some(n => n.title === 'Norel 任务消息' && n.data.kind === 'task'))).toBe(true);
     const worker = context.serviceWorkers().find(w => w.url().startsWith(mobileURL!))!;
     await phone.getByRole('button', { name: '会话', exact: true }).click();
     await phone.getByLabel('消息', { exact: true }).fill('收到通知时保留这份未发送草稿');
@@ -212,6 +214,7 @@ test('browser pairs over HTTPS, shares history, receives a test push, survives o
     expect(await clickTaskNotification(worker, nextPush.id, false)).toBe(`${mobileURL}?view=notices`);
     const reopened = await context.newPage();
     await reopened.goto(mobileURL!);
+    await expect(reopened).toHaveTitle('Norel');
     await expect(reopened.getByText('任务推送验证：手机页面资源检查完成。')).toHaveCount(3);
     await reopened.reload();
     await expect(reopened.getByRole('button', { name: /消费行业观察/ })).toBeVisible();

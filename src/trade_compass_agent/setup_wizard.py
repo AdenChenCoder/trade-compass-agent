@@ -220,7 +220,7 @@ def run_setup_wizard(
     env = {key: value or "" for key, value in dotenv_values(env_path).items()}
     env_updates: dict[str, str] = {}
 
-    ui.write("\nTrade Compass 配置向导")
+    ui.write("\nNorel 配置向导")
     ui.write("直接回车会保留当前值；密钥只写入受保护的 .env，不会显示在摘要中。")
 
     llm_raw = dict(raw.get("llm", {}) or {})

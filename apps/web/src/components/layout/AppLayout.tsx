@@ -49,9 +49,9 @@ export function AppLayout() {
     <div className="workbench-shell">
       <a href="#workspace" className="skip-link">跳到主要内容</a>
       <aside className="workbench-rail">
-        <NavLink to="/agent" className="workbench-brand" aria-label="交易罗盘首页" onClick={() => setMenuOpen(false)}>
+        <NavLink to="/agent" className="workbench-brand" aria-label="Norel 首页" onClick={() => setMenuOpen(false)}>
           <span className="brand-mark" aria-hidden="true" />
-          <span className="brand-wordmark"><strong>交易罗盘</strong><small>TRADE COMPASS</small></span>
+          <span className="brand-wordmark"><strong>Norel</strong></span>
         </NavLink>
         <button ref={menuToggle} className="mobile-menu-toggle" type="button" aria-label={menuOpen ? "收起导航" : "展开导航"} aria-expanded={menuOpen} aria-controls="workbench-navigation" onClick={() => setMenuOpen(!menuOpen)}>
           {menuOpen ? <X size={20} /> : <Menu size={20} />}
@@ -78,7 +78,7 @@ export function AppLayout() {
       <div className="workbench-body" inert={menuOpen || undefined}>
         <header className="workbench-topbar">
           <nav className="workspace-breadcrumb" aria-label="当前位置"><span>工作台</span><ChevronRight size={13} aria-hidden />
-            {current && childLabel ? <><Link to={current.path}>{current.label}</Link><ChevronRight size={13} aria-hidden /><strong aria-current="page" title={childLabel}>{childLabel}</strong></> : <strong aria-current="page">{current?.label ?? "交易罗盘"}</strong>}
+            {current && childLabel ? <><Link to={current.path}>{current.label}</Link><ChevronRight size={13} aria-hidden /><strong aria-current="page" title={childLabel}>{childLabel}</strong></> : <strong aria-current="page">{current?.label ?? "Norel"}</strong>}
           </nav>
           <span className="workbench-date">{new Intl.DateTimeFormat("zh-CN", { month: "long", day: "numeric", weekday: "long" }).format(new Date())}</span>
         </header>

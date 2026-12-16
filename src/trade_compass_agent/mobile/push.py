@@ -163,8 +163,8 @@ class PushStore:
                 raise HTTPException(429, "请等待 30 秒后再发送测试通知")
             conn.execute("INSERT INTO tests VALUES (?, ?, ?, 'sending', NULL)", (test_id, device_id, now))
         # Fixed test content, no session text or private research in push payloads.
-        payload = json.dumps({"id": test_id, "title": "交易罗盘连接测试",
-            "body": "这是你的电脑发送的测试通知。点击返回交易罗盘。"}, ensure_ascii=False)
+        payload = json.dumps({"id": test_id, "title": "Norel 连接测试",
+            "body": "这是你的电脑发送的测试通知。点击返回 Norel。"}, ensure_ascii=False)
         subscription = json.loads(row['subscription'])
         status = self.send_payload(subscription, payload, ttl=60)
         if status == 'retry':

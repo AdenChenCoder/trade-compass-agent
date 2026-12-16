@@ -27,7 +27,7 @@ class NotificationCenter:
             self._send_macos(notification)
 
     def _send_macos(self, notification: Notification) -> None:
-        title = f"交易罗盘 · {notification.severity.upper()}"
+        title = f"Norel · {notification.severity.upper()}"
         body = f"{notification.title} - {notification.message}"
         script = f'display notification "{_escape_applescript(body)}" with title "{_escape_applescript(title)}"'
         try:

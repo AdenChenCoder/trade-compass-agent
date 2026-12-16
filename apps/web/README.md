@@ -1,4 +1,4 @@
-# Trade Compass Web (`apps/web`)
+# Norel Web (`apps/web`)
 
 Vite 6 + React 19 SPA for the Agent-first UI.
 

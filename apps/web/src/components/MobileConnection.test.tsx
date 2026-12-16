@@ -172,7 +172,7 @@ it("shows actual preparation progress and actionable installation failures", asy
   expect(container.textContent).toContain("无需再次登录");
   expect(container.querySelector("a")).toBeNull();
   await update({ enabled: false, requested: false, provider: "tailscale",
-    connection: { phase: "error", message: "手机页面尚未准备好，请完成安装并重启交易罗盘后重试", action_url: null } });
+    connection: { phase: "error", message: "手机页面尚未准备好，请完成安装并重启 Norel 后重试", action_url: null } });
   expect(container.textContent).toContain("手机页面尚未准备好");
   expect(container.textContent).not.toContain("原来的手机和会话都已保留");
   expect([...container.querySelectorAll("button")].find(b => b.textContent === "重新连接")?.disabled).toBe(false);

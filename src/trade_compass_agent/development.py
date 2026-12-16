@@ -108,7 +108,7 @@ def run_development(*, api_port: int, open_browser: bool, no_scheduler: bool) ->
 
     api_url = f"http://{DEV_HOST}:{api_port}"
     web_url = f"http://{DEV_HOST}:{DEV_WEB_PORT}/agent"
-    print("Trade Compass development servers")
+    print("Norel development servers")
     print(f"  Web UI: {web_url}")
     print(f"  API:    {api_url}")
     print("  Press Ctrl+C to stop both servers.")
