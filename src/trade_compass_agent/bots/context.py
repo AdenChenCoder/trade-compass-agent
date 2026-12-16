@@ -496,6 +496,12 @@ class BotRuntimeContext:
             try:
                 action = Action.model_validate(args)
             except ValidationError:
+                if (self.claim["purpose"] == "coordinate" and isinstance(args, dict)
+                        and args.get("kind") == "reply" and (args.get("related_inputs") or args.get("work_reference"))):
+                    return encode({"code": "invalid_reply_reference", "execution": "not_applied",
+                                   "tool": name, "kind": "reply",
+                                   "message": "回复未提交。请只提交 kind=reply 和 text，移除 related_inputs 和 work_reference。"
+                                              "沿用已有回执，不要重复执行已完成的操作。"})
                 if not isinstance(args, dict) or args.get("kind") != "watch_intraday" or "intraday_watch" in args:
                     raise
                 # Correlate a misplaced plan with a later receipt. Never execute a repaired input.

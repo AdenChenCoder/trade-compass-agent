@@ -213,3 +213,27 @@ def test_resume_rejects_changed_question_and_stop_discards_checkpoint(tmp_path, 
     )
     assert response.interrupted
     assert api.get_agent_session(sid).pending_output_turn_id is None
+
+
+def test_rejected_reply_can_be_corrected_without_modifying_work(tmp_path):
+    cfg = config(tmp_path)
+    svc = BotService(cfg.data_dir, cfg.memory_dir)
+    bot = svc.ensure_primary_bot()
+    svc.send(bot, MessageInput(request_id=uuid4().hex, content="请解释前一条资料"))
+    claim = svc.claim("coordinate")
+    ctx = BotRuntimeContext(svc, claim)
+    for extra in ({"related_inputs": ["input:earlier"]}, {"work_reference": {"revision": 1}}):
+        receipt = json.loads(
+            ctx.execute("bot_decide", {"kind": "reply", "text": "答复", **extra}, None)
+        )
+        assert receipt["code"] == "invalid_reply_reference"
+        assert receipt["execution"] == "not_applied"
+        assert ctx.action is None
+    assert (
+        json.loads(ctx.execute("bot_decide", {"kind": "reply", "text": "答复"}, None))["state"]
+        == "proposed"
+    )
+    svc.finish(claim, ctx.action)
+    view = svc.snapshot(bot)
+    assert view["messages"][-1]["content"] == "答复"
+    assert not view["work"]

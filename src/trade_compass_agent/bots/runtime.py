@@ -513,7 +513,7 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
         "用户重问现状时须创建一次新核查，只有本轮工具回执能证实当前数据，历史成果可供定位。"
         "必须调用 bot_decide 提交明确动作，再给用户可读的简短说明；工具仅接收提议，未返回实际执行回执的动作不能称为已完成。"
         "用户说「就按刚才说的做」等明确开工指令时，恢复前几轮已商定的对象、目标与限制，使用 start_work。"
-        "填写 related_inputs，列出实际影响任务的较早用户消息的 message_id。使用用户原话，跳过无关对话。"
+        "仅 start_work 和 offer_follow_up 可用 related_inputs 引用实际影响任务的较早用户消息的 message_id。普通 reply 只需提交 kind 和 text。使用用户原话，跳过无关对话。"
         "在 objective 写清准备核对什么和如何取证。用户还在讨论时，先回答当下的问题。"
         "讨论呈现具体悬而未决的投资判断、事件或跟进需要时，可以用 offer_follow_up 主动建议后续研究。"
         "text 写原本要给用户的答复，标题、计划和 offered_research 单独提交。subject 要逐字来自用户对话。"
