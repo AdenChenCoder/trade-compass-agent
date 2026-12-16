@@ -86,8 +86,10 @@ function TaskList() {
 export function ResearchTasksPage() {
   const [params] = useSearchParams();
   const id = params.get("task");
-  return <div className="page-container space-y-4">
-    <PageHeading icon={FileSearch} title="研究任务" actions={id !== null && <Link to="/research-tasks">全部任务</Link>} />
-    {id === null ? <TaskList /> : <TaskDetail id={id} />}
+  return <div className="workspace-page">
+    <div className="page-container">
+      <PageHeading icon={FileSearch} title="研究任务" actions={id !== null && <Link to="/research-tasks">全部任务</Link>} />
+      {id === null ? <TaskList /> : <TaskDetail id={id} />}
+    </div>
   </div>;
 }

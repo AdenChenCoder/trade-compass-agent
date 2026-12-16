@@ -187,7 +187,11 @@ test('research task receipts open the requested record and distinguish missing a
   await expect(page.getByText('暂无研究任务')).toBeVisible();
   await page.goto('/research-tasks?task=' + id);
   await expect(page.getByText('没有找到这项研究任务。')).toBeVisible();
-  await page.route('**/api/research/tasks?after=0', route => route.fulfill({ json: { tasks: [task], next_cursor: null } }));
+  const tasks = Array.from({ length: 50 }, (_, i) => ({
+    ...task, id: id.slice(0, -2) + String(i).padStart(2, '0'), title: '观察任务 ' + i,
+  }));
+  await page.route('**/api/research/tasks?after=0', route => route.fulfill({ json: { tasks, next_cursor: 50 } }));
+  await page.route('**/api/research/tasks?after=50', route => route.fulfill({ json: { tasks: [task], next_cursor: null } }));
   await page.route('**/api/research/tasks/' + id, route => route.fulfill({ json: task }));
   await page.route('**/api/research/tasks/' + id, route => route.fulfill({
     status: 503, json: { detail: '读取失败' },
@@ -197,7 +201,9 @@ test('research task receipts open the requested record and distinguish missing a
   await page.getByRole('button', { name: '重试', exact: true }).click();
   await expect(page.getByText('核对需求变化')).toBeVisible();
   await expect(page.getByText('自动检查未运行')).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 690 });
   await page.getByRole('link', { name: '全部任务' }).click();
+  await page.getByRole('button', { name: '加载更多' }).click();
   await page.getByRole('link', { name: /观察行业需求/ }).click();
   await expect(page.getByText('月度报告')).toBeVisible();
   await expect(page).toHaveURL('/research-tasks?task=' + id);
