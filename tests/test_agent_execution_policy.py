@@ -510,13 +510,14 @@ def test_resumed_turn_uses_persisted_text_and_returns_to_original_history(tmp_pa
     from trade_compass_agent.web.agent_api import session_messages_payload
 
     class Client:
-        name = model = "fixture"
+        name, model = "lmstudio", "qwen3.6-35b-a3b"
 
         def stream_complete(self, messages, *, tools=None, **kwargs):
             if response := report_reply(messages):
                 return response
             assert tools is None
-            assert any(message.content == "这是已保存的前半段。" for message in messages)
+            assert "这是已保存的前半段。" in messages[-1].content
+            assert all("prepare_chat_reply" not in (message.content or "") for message in messages)
             assert any("isolated receipt" in message.content for message in messages)
             return ChatCompletion("这是续写的后半段。")
 
@@ -539,6 +540,7 @@ def test_resumed_turn_uses_persisted_text_and_returns_to_original_history(tmp_pa
     checkpoint.save("这是已保存的前半段。")
 
     restarted = AgentLoop.from_config(config)
+    restarted.activity_snapshot = lambda *args: None
     page = session_messages_payload(restarted.session_store, session.session_id, 50, None, include_activity=True)
     assert page.pending_output_turn_id == turn_id
     response = restarted.run_turn(task, session_id=session.session_id, turn_id=turn_id, resume_output=True)

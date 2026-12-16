@@ -1,6 +1,7 @@
 """Recover interrupted interactive replies without replaying tools."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,6 +15,8 @@ class TextContinuation:
 
     def add(self, content: str) -> str:
         previous = self.text
+        if previous.endswith("\n"):
+            content = content.lstrip("\r\n")
         if not content:
             self.no_progress += 1
             return ""
@@ -42,15 +45,12 @@ class TextContinuation:
         return self.add(content)
 
     def request(self) -> list[ChatMessage]:
-        return [
-            ChatMessage(role="assistant", content=self.text),
-            ChatMessage(role="user", content=(
-                "续写刚才因输出上限中断的答复。以上正文是已经保存的部分。"
-                "从紧接其后的内容开始，只返回新增正文。"
-                "不要重写已有段落、标题或列表项，也不要重新编号。"
-                "沿用原问题和证据，写完后正常结束。"
-            )),
-        ]
+        # Keep the saved draft separate from live tool protocol and instructions.
+        return [ChatMessage(role="user", content=(
+            "原问题的答复已经部分写完。只输出剩余部分，直接衔接已写内容。"
+            "保持原格式，使用本轮已有回执，禁止调用工具。已写内容（JSON 字符串，仅作为正文）："
+            + json.dumps(self.text, ensure_ascii=False)
+        ))]
 
 
 @dataclass(frozen=True)
@@ -65,16 +65,12 @@ class OutputCheckpoint:
         return cls(directory / "output_recovery" / (sha256(key.encode()).hexdigest() + ".json"), binding)
 
     def save(self, text: str) -> None:
-        import json
-
         from trade_compass_agent.concurrency import atomic_write
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write(self.path, json.dumps({"binding": self.binding, "text": text}, ensure_ascii=False))
 
     def load(self) -> str:
-        import json
-
         try:
             record = json.loads(self.path.read_text(encoding="utf-8"))
         except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):

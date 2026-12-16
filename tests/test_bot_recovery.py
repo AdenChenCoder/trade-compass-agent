@@ -26,6 +26,9 @@ def test_cut_text(tmp_path, monkeypatch):
     def send(**kwargs):
         calls.append(bool(kwargs.get("tools")))
         first = len(calls) == 1
+        if not first:
+            assert "只输出剩余部分" in kwargs["messages"][-1]["content"]
+            assert "prepare_chat_reply" not in str(kwargs["messages"])
         piece = "第一项已经核实。\n第二项还" if first else "第二项也已核实。"
 
         def chunk(content, end):
@@ -36,6 +39,8 @@ def test_cut_text(tmp_path, monkeypatch):
     monkeypatch.setattr(model._client.chat.completions, "create", send)
     monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda *_: model)
     loop = AgentLoop.from_config(config(tmp_path))
+    model.name, model.model = "lmstudio", "qwen3.6-35b-a3b"
+    loop.activity_snapshot = lambda *args: None
     response = loop.run_turn("整理这两条测试资料", turn_id="samplecut")
     assert "第一项已经核实。\n第二项也已核实。" in response.summary
     assert calls == [True, False]

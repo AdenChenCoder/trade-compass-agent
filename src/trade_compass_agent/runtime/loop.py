@@ -731,7 +731,8 @@ class AgentLoop:
         model_request = enriched
         if deliver_tool_charts:
             model_request += "\n\n" + _CHART_REPLY_INSTRUCTION
-        if streamable_reply:
+        answer_request = model_request
+        if streamable_reply and not resume_output:
             model_request += ("\n\n[回复方式] 查询现况或最新行情时先取得本轮工具回执，"
                               "历史对话里的数值不能当成本轮结果。资料足够时单独调用 "
                               "prepare_chat_reply。即使这轮无需查询也一样，之后再写给用户的正文。")
@@ -1162,11 +1163,18 @@ class AgentLoop:
                 request_tools = None if answer_only else tool_schemas
                 # Keep the scope reminder next to the large receipt for inference only.
                 # Count it in the request budget without saving it as a user turn.
+                # Once dispatch closes, the evidence-phase prompt must no longer
+                # ask the model to invoke the now unavailable reply control.
+                if answer_only and streamable_reply and answer_request != model_request:
+                    messages = [replace(m, content=answer_request)
+                                if m.role == "user" and m.content == model_request else m for m in messages]
                 suffix = continuation.request() if continuation.text else []
+                if answer_only and not continuation.text:
+                    suffix.append(ChatMessage(role="user", content=_REPLY_INSTRUCTION))
                 if (not answer_only and self.capture_task_report_completion and tool_calls_log
                         and tool_calls_log[-1][0] == "batch_get_bars"):
                     suffix.append(ChatMessage(role="user", content=_BATCH_REPORT_GUIDANCE))
-                if _round:
+                if _round or continuation.text:
                     compact_context(in_turn=True, request_tools=request_tools, suffix=suffix)
                     _check_cancelled()
                 if health is not None:
@@ -1191,8 +1199,6 @@ class AgentLoop:
                     if not continuation.text and not possible_marker:
                         answer_delta(chunk)
 
-                if answer_only:
-                    suffix.append(ChatMessage(role="user", content=_REPLY_INSTRUCTION))
                 try:
                     with llm_tool_choice("none" if is_last_round else None):
                         completion = client.stream_complete(
