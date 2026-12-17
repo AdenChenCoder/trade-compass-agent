@@ -623,6 +623,11 @@ learning storage must not retract a delivered answer or alter source history.
   meanings. Truncated or Top-N windows cannot establish complete coverage, sector
   disappearance or outflow. Comparisons need compatible dates, providers and
   classification scopes. Unknown volume units remain unknown.
+- Explicit `CSI:NNNNNN` and `NNNNNN.CSI` refer to the index publisher's daily
+  series. Preserve that identity and index points through single, batch and
+  indicator tools. Never send those keys to stock prefetch, infer a CSI series
+  from a bare code, fall back to a namesake stock, or fetch live data in sample
+  mode. Only completed sessions are eligible for a daily close.
 - Validate explicit identity and numerical claims without treating surrounding
   descriptions, metadata or conditional syntax as different identities or facts.
   Preserve verified names and scopes. Keep language variations and their invalid

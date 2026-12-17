@@ -104,7 +104,6 @@ llm:
   # Choose and validate a local model before enabling; no cloud fallback.
   local_report_review_model: ""
 debate:
-  max_debate_rounds: 2
   enable_research_phase: true
   enable_risk_crossexam: true
   analyst_max_tool_rounds: 4

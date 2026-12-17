@@ -68,7 +68,17 @@ def bars_metadata(bars: list[Bar], provider: str, timeframe: str) -> dict:
 
 def bar_identity(symbol: str, bars: list[Bar]) -> dict:
     """Bind the whole series to one provider identity, preserving non-A-share adapters."""
+    from trade_compass_agent.data import csi_index
     from trade_compass_agent.data.providers import ProviderError, infer_instrument_kind, is_index_symbol, split_symbol
+
+    if csi_index.is_csi_symbol(symbol):
+        code = csi_index.index_code(symbol)
+        canonical = f"CSI:{code}"
+        if any(bar.symbol != canonical or bar.source != "csindex" for bar in bars):
+            raise ValueError("中证指数回执与请求标的或来源不一致")
+        return {"symbol": canonical, "price_unit": "index_points",
+                "instrument": {"instrument_id": canonical, "asset_type": "index", "market": "CSI",
+                               "code": code, "market_inferred": False}}
 
     try:
         market, code = split_symbol(symbol)

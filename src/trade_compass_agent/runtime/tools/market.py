@@ -5,8 +5,11 @@ import math
 import re
 from datetime import datetime
 
-from trade_compass_agent.data.quality import DataQualityLayer
+from trade_compass_agent.data import csi_index
 from trade_compass_agent.data.metadata import bar_identity, bars_metadata
+from trade_compass_agent.data.providers import ProviderError
+from trade_compass_agent.data.quality import DataQualityLayer
+from trade_compass_agent.domain import Bar
 from trade_compass_agent.runtime.market_stack import MarketStack
 
 
@@ -16,6 +19,18 @@ def _meta_tag(source: str, freshness: str = "realtime") -> dict:
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "freshness": freshness,
     }
+
+
+def read_market_bars(stack: MarketStack, symbol: str, *, timeframe: str, limit: int) -> list[Bar]:
+    if not csi_index.is_csi_symbol(symbol):
+        return stack.provider.get_bars(symbol.strip(), timeframe=timeframe, limit=limit)
+    code = csi_index.index_code(symbol)
+    if timeframe != "1d":
+        raise ProviderError("中证指数来源只提供日行情")
+    provider = getattr(getattr(stack, "config", None), "data_provider", "")
+    if provider.strip().lower() == "sample" or getattr(stack.provider, "name", None) == "sample":
+        raise ProviderError("样本模式不请求中证指数行情")
+    return csi_index.read_index_bars(code, limit)
 
 
 def tool_get_bars(stack: MarketStack, *, symbol: str, timeframe: str = "1d", limit: int = 60, asset_type: str | None = None) -> str:
@@ -28,7 +43,7 @@ def tool_get_bars(stack: MarketStack, *, symbol: str, timeframe: str = "1d", lim
     if asset_type and bar_identity(symbol, []).get("instrument", {}).get("asset_type") != asset_type:
         return json.dumps({"error": "标的类型与代码不符，请明确交易所及代码。", "error_type": "ambiguous_symbol",
                            "symbol": symbol}, ensure_ascii=False)
-    bars = stack.provider.get_bars(symbol.strip(), timeframe=timeframe, limit=limit)
+    bars = read_market_bars(stack, symbol, timeframe=timeframe, limit=limit)
     try:
         identity = bar_identity(symbol, bars)
     except ValueError as exc:
@@ -36,12 +51,14 @@ def tool_get_bars(stack: MarketStack, *, symbol: str, timeframe: str = "1d", lim
     returned = bars[-min(limit, 30):]
     quality = DataQualityLayer().check_bars(bars)
     provider_name = getattr(stack.provider, "last_resolved_provider", None) or getattr(stack.provider, "name", "unknown")
+    if csi_index.is_csi_symbol(symbol):
+        provider_name = "csindex"
     payload = {
+        "symbol": symbol,
         **identity,
         "_meta": bars_metadata(bars, provider_name, timeframe),
         "as_of": bars[-1].timestamp.isoformat() if bars else None,
         "adjusted": bars[-1].adjusted if bars else None,
-        "symbol": symbol,
         "timeframe": timeframe,
         "count": len(bars),
         "returned_count": len(returned),

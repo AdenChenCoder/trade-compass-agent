@@ -22,6 +22,7 @@ from trade_compass_agent.data.sector_boards import (
     fetch_sina_board_rows as _fetch_sina_board_rows,
     fetch_eastmoney_board_rows as _fetch_em_board_rows,
 )
+from trade_compass_agent.data.csi_index import is_csi_symbol
 from trade_compass_agent.data.metadata import bar_identity
 from trade_compass_agent.data.providers import ProviderError, to_sina_code
 
@@ -1176,7 +1177,8 @@ def tool_sina_realtime_quote(*, symbols: str) -> str:
             sina_code = code.lower() if code.lower() in _SINA_US_INDICES else to_sina_code(code)
             requested.setdefault(sina_code, []).append(code)
         except ProviderError:
-            errors[code] = "Unsupported symbol; use A-share codes or gb_dji, gb_ixic, gb_inx"
+            errors[code] = ("中证指数不提供此处的实时快照，请用 get_bars 查询日线。"
+                            if is_csi_symbol(code) else "Unsupported symbol; use A-share codes or gb_dji, gb_ixic, gb_inx")
     invalid_symbols = list(errors)
     input_errors = {"invalid_symbols": invalid_symbols,
                     "retry_hint": "仅查询A股代码或gb_dji、gb_ixic、gb_inx；港股指数不受此工具支持，不能当作网络故障重试。"} if invalid_symbols else {}

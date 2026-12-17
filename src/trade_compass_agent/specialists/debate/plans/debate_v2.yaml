@@ -1,10 +1,9 @@
 id: debate_v2
-version: 4
+version: 5
 strategy: debate_team
 description: Multi-agent equity research strategy with research analysts, bull/bear debate, PM synthesis, and optional risk challenge.
 defaults:
   analyst_contract: evidence_v1
-  max_debate_rounds: 3
   enable_research_phase: true
   enable_risk_crossexam: false
   analyst_max_tool_rounds: 4

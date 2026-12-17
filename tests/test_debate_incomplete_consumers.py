@@ -23,13 +23,15 @@ pytestmark = pytest.mark.usefixtures("legacy_analyst_plan")
 
 
 @pytest.mark.parametrize("consumer", ["asset", "dispatch", "agent"])
-@pytest.mark.parametrize("failure", [None, "budget", "provider"])
+@pytest.mark.parametrize("failure", [None, "budget", "provider", "agenda"])
 def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, consumer, failure):
     config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
                        llm=LLMConfig(provider="codex", model=""))
     stack = MarketStack.from_config(config)
     incomplete = failure is not None
     reason = "技术研究未完成：已达到工具预算。" if failure != "provider" else "专家任务未完成：模型额度不足。"
+    if failure == "agenda":
+        reason = "主持人未提交有效的争点议程，已保留首轮观点。"
     available = "已保留技术研究中取得的日线信息。"
     stages = []
 
@@ -45,7 +47,7 @@ def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, cons
             }))
             if failure == "provider":
                 return json.dumps({"error": "模型额度不足。", "report_markdown": available}, ensure_ascii=False)
-            if incomplete:
+            if failure == "budget":
                 return json.dumps({"error": reason, "incomplete_reason": reason,
                                    "report_markdown": available, "warnings": [reason]}, ensure_ascii=False)
             return available
@@ -54,9 +56,15 @@ def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, cons
         return f"{agent} 的可用研究内容。"
 
     monkeypatch.setattr(debate_team, "_run_agent", stage)
-    monkeypatch.setattr(debate_team, "_chat_client", lambda *a, **kw: SimpleNamespace(
-        complete=lambda messages, **kwargs: report_reply(messages, metrics={"close"}),
-    ))
+    def complete(messages, **kwargs):
+        if "有限议程" in messages[-1].content:
+            agenda = '{"questions":["收盘依据是否充分？"]}'
+            if failure == "agenda":
+                agenda = '{"questions":["待核实"], "questions":[]}'
+            return ChatCompletion(content=agenda)
+        return report_reply(messages, metrics={"close"})
+
+    monkeypatch.setattr(debate_team, "_chat_client", lambda *a, **kw: SimpleNamespace(complete=complete))
     monkeypatch.setattr(debate_team, "build_research_context", lambda stack: "隔离市场证据")
     monkeypatch.setattr(debate_team, "build_situation_summary", lambda stack, *, research_context: "隔离账户情境")
     events = []
@@ -97,8 +105,17 @@ def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, cons
         return
 
     assert "pm_judge" in stages  # Later synthesis cannot erase earlier gaps.
+    expected_rounds = (1 if failure == "agenda" else 2) * (2 if consumer == "asset" else 1)
+    assert stages.count("bull_debater") == stages.count("bear_debater") == expected_rounds
     if incomplete:
         payload = json.loads(output)
+        if failure == "agenda":
+            assert all(d["rating"] is None for d in payload["decisions"])
+            artifacts = list((config.data_dir / "report_artifacts").glob("*.json"))
+            assert len(artifacts) == len(payload["decisions"])
+            for path in artifacts:
+                saved = json.loads(path.read_text())
+                assert saved["research_decision"] is None and saved["verification"]["status"] == "incomplete"
         assert payload["incomplete_reason"] == payload["error"]
         assert reason in payload["warnings"]
         assert "91.73" in payload["report_markdown"]
