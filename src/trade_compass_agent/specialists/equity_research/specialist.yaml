@@ -6,7 +6,6 @@ kind: specialist
 execution_model:
   type: debate_team
   plan: debate_v2
-  max_rounds: 3
 capabilities:
   tools:
     - get_bars

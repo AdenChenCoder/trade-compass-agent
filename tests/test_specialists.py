@@ -561,7 +561,7 @@ def test_debate_v2_plan_asset_loads_from_specialist_folder() -> None:
 
     assert asset.id == "debate_v2"
     assert asset.strategy == "debate_team"
-    assert asset.defaults["max_debate_rounds"] == 3
+    assert asset.version == 5 and "max_debate_rounds" not in asset.defaults
     assert asset.stages["research"].agents == (
         "technical_analyst",
         "fundamental_analyst",

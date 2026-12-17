@@ -7,11 +7,12 @@ import pandas as pd
 
 from trade_compass_agent.data.metadata import bar_identity
 from trade_compass_agent.runtime.market_stack import MarketStack
+from trade_compass_agent.runtime.tools.market import read_market_bars
 from trade_compass_agent.runtime.indicator_values import moving_average_alignment
 
 
 def _bars_to_df(stack: MarketStack, symbol: str, timeframe: str, limit: int) -> pd.DataFrame:
-    bars = stack.provider.get_bars(symbol.strip(), timeframe=timeframe, limit=limit)
+    bars = read_market_bars(stack, symbol, timeframe=timeframe, limit=limit)
     if not bars:
         raise ValueError(f"no bars for {symbol} ({timeframe})")
     df = pd.DataFrame([
@@ -22,6 +23,8 @@ def _bars_to_df(stack: MarketStack, symbol: str, timeframe: str, limit: int) -> 
     df = df.set_index("ts")
     df.attrs = {"identity": bar_identity(symbol, bars), "as_of": bars[-1].timestamp.isoformat(), "adjusted": bars[-1].adjusted,
                 "source": bars[-1].source}
+    if bars[-1].source == "csindex":
+        df.attrs["volume_unit"] = "unknown"
     return df
 
 
@@ -49,8 +52,8 @@ def tool_compute_rsi(
     rsi = 100 - (100 / (1 + rs))
     recent = rsi.iloc[-5:].dropna()
     return json.dumps({
-        **_series_metadata(df),
         "symbol": symbol,
+        **_series_metadata(df),
         "timeframe": timeframe,
         "period": period,
         "current_rsi": round(float(rsi.iloc[-1]), 2) if not rsi.empty else None,
@@ -99,8 +102,8 @@ def tool_compute_macd(
     elif current["histogram"] < 0 and prev_hist >= 0:
         cross = "death_cross"
     return json.dumps({
-        **_series_metadata(df),
         "symbol": symbol,
+        **_series_metadata(df),
         "timeframe": timeframe,
         "params": {"fast": fast, "slow": slow, "signal": signal_period},
         "current": current,
@@ -130,8 +133,8 @@ def tool_compute_bollinger(
     bandwidth = (last_upper - last_lower) / last_middle if last_middle else 0
     pct_b = (last_close - last_lower) / (last_upper - last_lower) if (last_upper - last_lower) else 0.5
     return json.dumps({
-        **_series_metadata(df),
         "symbol": symbol,
+        **_series_metadata(df),
         "timeframe": timeframe,
         "period": period,
         "current": {
@@ -172,8 +175,8 @@ def tool_compute_volume_ratio(
     avg_vol = float(vol_ma.iloc[-1]) if not vol_ma.empty else current_vol
     ratio = current_vol / avg_vol if avg_vol > 0 else 1.0
     return json.dumps({
-        **_series_metadata(df),
         "symbol": symbol,
+        **_series_metadata(df),
         "timeframe": timeframe,
         "period": period,
         "current_volume": int(current_vol),
@@ -226,8 +229,8 @@ def tool_compute_ma(
         else:
             positions[key] = "at"
     return json.dumps({
-        **_series_metadata(df),
         "symbol": symbol,
+        **_series_metadata(df),
         "timeframe": timeframe,
         "last_close": last_close,
         "ma": ma_values,

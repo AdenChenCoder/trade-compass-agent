@@ -10,10 +10,12 @@ from __future__ import annotations
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from datetime import datetime
 
 import requests
 
+from trade_compass_agent.data import csi_index
 from trade_compass_agent.data.metadata import bar_identity, bars_metadata
 from trade_compass_agent.data.fundamentals import FundamentalsSnapshot
 from trade_compass_agent.data.network import (
@@ -23,6 +25,7 @@ from trade_compass_agent.data.network import (
     short_error_message,
 )
 from trade_compass_agent.runtime.market_stack import MarketStack
+from trade_compass_agent.runtime.tools.market import read_market_bars
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +69,15 @@ def tool_batch_get_bars(
     results: dict[str, dict] = {}
     errors: dict[str, str] = {}
     prefetch = getattr(stack.provider, "prefetch_bars", None)
-    if callable(prefetch):
-        prefetch(codes, timeframe=timeframe, limit=limit, timeout=20)
+    provider_codes = [code for code in codes if not csi_index.is_csi_symbol(code)]
+    if provider_codes and callable(prefetch):
+        prefetch(provider_codes, timeframe=timeframe, limit=limit, timeout=20)
 
     def fetch_one(sym: str) -> tuple[str, list | None, str | None]:
         try:
+            if csi_index.is_csi_symbol(sym):
+                # The publisher adapter already bounds its own wait.
+                return sym, read_market_bars(stack, sym, timeframe=timeframe, limit=limit), None
             bars = run_with_timeout(
                 lambda: stack.provider.get_bars(sym, timeframe=timeframe, limit=limit),
                 _BATCH_ITEM_TIMEOUT_SECONDS, f"batch bars {sym}",
@@ -81,7 +88,7 @@ def tool_batch_get_bars(
 
     workers = min(8, len(codes))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(fetch_one, c): c for c in codes}
+        futures = {pool.submit(copy_context().run, fetch_one, c): c for c in codes}
         for fut in as_completed(futures):
             sym, bars, err = fut.result()
             if err or not bars:
@@ -92,20 +99,23 @@ def tool_batch_get_bars(
             except ValueError as exc:
                 errors[sym] = str(exc)
                 continue
+            provider_name = "csindex" if csi_index.is_csi_symbol(sym) else getattr(stack.provider, "name", "unknown")
             if summary_only:
                 latest = bars[-1]
-                provider_name = getattr(stack.provider, "name", "unknown")
                 metadata = bars_metadata(bars, provider_name, timeframe)
                 if provider_name in {"chain", "unknown"}:
                     # Shared last_resolved_provider can belong to another batch
                     # worker. Bar sources prove origin, not cache traversal.
                     metadata["is_cached"] = None
-                prev_close = bars[-2].close if len(bars) >= 2 else latest.open
-                change_pct = ((latest.close - prev_close) / prev_close * 100) if prev_close else 0
+                if provider_name == "csindex" and len(bars) == 1:
+                    change_pct = None  # An opening level cannot establish the previous close.
+                else:
+                    prev_close = bars[-2].close if len(bars) >= 2 else latest.open
+                    change_pct = round((latest.close - prev_close) / prev_close * 100, 2) if prev_close else 0
                 results[sym] = {
                     **identity,
                     "close": latest.close,
-                    "change_pct": round(change_pct, 2),
+                    "change_pct": change_pct,
                     "high": max(b.high for b in bars[-5:]),
                     "low": min(b.low for b in bars[-5:]),
                     "high_low_basis": "recent_5_bars",
@@ -127,7 +137,7 @@ def tool_batch_get_bars(
                     "bars_count": len(bars),
                     "returned_count": len(tail),
                     "bars_truncated": len(tail) < len(bars),
-                    "_meta": bars_metadata(bars, getattr(stack.provider, "name", "unknown"), timeframe),
+                    "_meta": bars_metadata(bars, provider_name, timeframe),
                     "as_of": bars[-1].timestamp.isoformat(),
                     "source": bars[-1].source,
                     "adjusted": bars[-1].adjusted,

@@ -106,6 +106,11 @@ PARALLEL_SAFE_TOOLS: frozenset[str] = frozenset({
     "analyze_portfolio", "search_decisions", "list_scheduled_tasks",
 })
 
+_BAR_TOOLS = {
+    "get_bars", "batch_get_bars", "compute_ma", "compute_rsi", "compute_macd",
+    "compute_bollinger", "compute_volume_ratio",
+}
+
 BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -115,7 +120,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbol": {"type": "string", "description": "One instrument code. Qualify indices with exchange prefix sh or sz; bare codes use the default market. No lists."},
+                    "symbol": {"type": "string", "description": "One instrument code. Qualify exchange indices with sh or sz; bare codes use the default market. No lists."},
                     "asset_type": {"type": "string", "enum": ["stock", "etf", "index"], "description": "Expected instrument type. Set index when requesting index points."},
                     "timeframe": {"type": "string", "enum": sorted(ALL_TIMEFRAMES), "default": "1d"},
                     "limit": {"type": "integer", "default": 60},
@@ -915,11 +920,11 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "batch_get_bars",
-            "description": "Fetch OHLCV bars for multiple symbols in parallel. Use exchange-prefixed symbols for indices. Returns compact summaries by default. Full mode returns at most the latest 30 bars per symbol; bars_count is the fetched total, returned_count and bars_truncated describe the returned window. volume uses _meta.volume_unit; unknown must not be relabeled as shares or lots. is_sample data cannot establish real market facts.",
+            "description": "Fetch OHLCV bars for multiple symbols in parallel. Use sh or sz for exchange indices. Returns compact summaries by default. Full mode returns at most the latest 30 bars per symbol; bars_count is the fetched total, returned_count and bars_truncated describe the returned window. volume uses _meta.volume_unit; unknown must not be relabeled as shares or lots. is_sample data cannot establish real market facts.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "symbols": {"type": "string", "description": "Comma-separated stock codes, e.g. '600519,300750,000001' (max 20)"},
+                    "symbols": {"type": "string", "description": "Comma-separated instrument codes (max 20)"},
                     "timeframe": {"type": "string", "enum": sorted(ALL_TIMEFRAMES), "default": "1d"},
                     "limit": {"type": "integer", "default": 60},
                     "summary_only": {"type": "boolean", "default": True, "description": "If true, return compact per-symbol summaries; if false, return full bar data"},
@@ -963,7 +968,12 @@ BASE_TOOL_SCHEMAS.extend([CATALYST_CALENDAR_TOOL_SCHEMA, IDEA_GENERATION_TOOL_SC
 BASE_TOOL_SCHEMAS.extend(RESEARCH_TASK_SCHEMAS)
 for _schema in BASE_TOOL_SCHEMAS:
     _function = _schema["function"]
-    if _function["name"] == "emit_signal":
+    if _function["name"] in _BAR_TOOLS:
+        _function["description"] += (
+            " For China Securities Index publisher data use CSI:NNNNNN or NNNNNN.CSI"
+            " (six digits, 1d only, 1-250 bars, index points)."
+        )
+    elif _function["name"] == "emit_signal":
         _function["parameters"]["properties"].update({
             "account": {"type": "string", "description": "Account this signal applies to; omit for an unscoped view."},
             "strategy_id": {"type": "string", "description": "Saved research strategy ID; provide with strategy_version."},
@@ -1205,13 +1215,16 @@ class ToolRegistry:
             return json.dumps({"error": f"Tool '{name}' is not available in this context"}, ensure_ascii=False)
         if name in RESEARCH_TASK_NAMES and self._memory_actor != "agent":
             return json.dumps({"error": "Research task management is only available in interactive conversations"})
-        if self.allowed_symbols is not None and name in {"get_bars", "get_fundamentals", "sina_realtime_quote", "search_announcements", "search_stock_news"}:
+        if self.allowed_symbols is not None and name in _BAR_TOOLS | {
+            "get_fundamentals", "sina_realtime_quote", "search_announcements", "search_stock_news",
+        }:
             try:
                 args = json.loads(arguments) if isinstance(arguments, str) else arguments or {}
-                value = args.get("symbols" if name == "sina_realtime_quote" else "symbol", "")
+                batch = name in {"sina_realtime_quote", "batch_get_bars"}
+                value = args.get("symbols" if batch else "symbol", "")
                 from trade_compass_agent.ops.research_evidence import scoped_research_symbol
 
-                requested = value.split(",") if name == "sina_realtime_quote" else [value]
+                requested = value.split(",") if batch else [value]
                 if not all(scoped_research_symbol(item, self.allowed_symbols) for item in requested):
                     return json.dumps({"error": "Instrument is outside this research task's scope"})
             except (ValueError, AttributeError, TypeError):

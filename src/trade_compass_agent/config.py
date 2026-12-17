@@ -128,7 +128,7 @@ class AgentConfig:
 
 @dataclass(frozen=True)
 class DebateConfig:
-    max_debate_rounds: int = 2
+    max_debate_rounds: int = 2  # Read legacy configuration only. The chair sets the agenda.
     enable_research_phase: bool = True
     enable_risk_crossexam: bool = True
     analyst_max_tool_rounds: int = 6
