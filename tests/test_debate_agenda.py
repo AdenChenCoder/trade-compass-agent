@@ -61,9 +61,10 @@ def test_chair_agenda_drives_discussion_and_final_judgment(specialist, challenge
 
 
 @pytest.mark.parametrize("chair", [
-    ChatCompletion(content=""), ChatCompletion(content='{"questions":42}'),
+    ChatCompletion(content=""), ChatCompletion(content="{}"), ChatCompletion(content='{"questions":42}'),
     ChatCompletion(content='{"questions":["新问题","  "]}'), ChatCompletion(content='{"questions":[1]}'),
     ChatCompletion(content='{"questions":[], "error":"缺少信息"}'),
+    ChatCompletion(content='{"questions":["核对口径"],"questions":[]}'),
     ChatCompletion(content='{"questions":[]}', incomplete_reason="interrupted"),
     ChatCompletion(content='{"questions":[]}', tool_calls=[ToolCall(id="x", name="get_bars", arguments="{}")]),
     RuntimeError("private upstream message"),

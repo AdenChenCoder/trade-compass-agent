@@ -58,7 +58,10 @@ def test_debate_incomplete_research_reaches_consumer(tmp_path, monkeypatch, cons
     monkeypatch.setattr(debate_team, "_run_agent", stage)
     def complete(messages, **kwargs):
         if "有限议程" in messages[-1].content:
-            return ChatCompletion(content="{}" if failure == "agenda" else '{"questions":["收盘依据是否充分？"]}')
+            agenda = '{"questions":["收盘依据是否充分？"]}'
+            if failure == "agenda":
+                agenda = '{"questions":["待核实"], "questions":[]}'
+            return ChatCompletion(content=agenda)
         return report_reply(messages, metrics={"close"})
 
     monkeypatch.setattr(debate_team, "_chat_client", lambda *a, **kw: SimpleNamespace(complete=complete))
