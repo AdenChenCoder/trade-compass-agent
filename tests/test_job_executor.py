@@ -305,6 +305,7 @@ def test_agent_morning_plan_can_fetch_needed_data_with_read_only_tools(tmp_path,
     assert "如判断需要最新数据，可调用可用数据工具补齐" in prompt
     assert "禁止调用下单/交易执行工具" in prompt
     assert "price_source=last_trade" in prompt
+    assert "scope 使用 market-notes" in prompt
     assert "l5_top_signals" in prompt
     assert "sector analysis" in prompt
     assert len(prompt) < 7000

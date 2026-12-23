@@ -25,6 +25,8 @@ _REVIEW_SCOPE = """只核对定时复盘正文的时间归属和账本口径。�
 任何成交笔数、结算样本数、胜率、盈亏比及已实现盈亏，必须与所称期间的账本一致。成交和 FIFO 结算样本分别计数。缺失的数字不能写成零。浮盈浮亏及有条件的策略判断属于其他口径。
 周报可明确引用前期对照。若把累计指标放进本期绩效，或用早已结束的交易替代本期归因，判定越界。
 正文须包含面向用户的本期研判，或逐项说明缺少的资料。只有标题、工具请求、工具标记、模板或泛泛的承诺，都属于正文缺失。先判是否给出了实际正文，再判范围。
+成交账本不统计拒单。不得从成交笔数推断拒单笔数，注明拒单未知不构成冲突。
+冲突时另给一个 category：period（时间归属）、ledger（账本数字）、unsupported（缺少统计依据）。其余情况不加字段。
 只返回 JSON 对象，例如 {"decision":"accepted"}。decision 只取 accepted（有正文且归属及数字相符）、conflict（时间或账本口径冲突）、missing（没有交付正文）。"""
 
 
@@ -134,7 +136,8 @@ class ReviewPeriod:
 
     def prompt(self) -> str:
         return ("## 已核对的模拟账本\n" + json.dumps(self.evidence, ensure_ascii=False)
-                + "\n" + self.settlement_result() + "\n\n")
+                + "\n成交账本只记录已成交交易，不含拒单统计。缺少完整委托记录时，拒单数量未知。\n"
+                + self.settlement_result() + "\n\n")
 
     def settlement_result(self) -> str:
         if not self.evidence["available"] or not self.evidence["current"]["settlements"]:
@@ -204,6 +207,15 @@ class ReviewPeriod:
             verdict = _json_value(call(task, json.dumps(packet, ensure_ascii=False)))
         if verdict == {"decision": "accepted"}:
             return "passed", None
+        if isinstance(verdict, dict) and set(verdict) == {"decision", "category"} and verdict["decision"] == "conflict":
+            reasons = {
+                "period": "部分归因的时间与复盘期间不符。",
+                "ledger": "部分绩效数字与复盘期间的成交或结算记录不符。",
+                "unsupported": "部分统计结论缺少对应的账本依据。",
+            }
+            category = verdict["category"]
+            if isinstance(category, str) and category in reasons:
+                return "conflict", Finding("report", "period_scope_conflict", reasons[category])
         if verdict == {"decision": "conflict"}:
             return "conflict", Finding("report", "period_scope_conflict", "部分归因或绩效数字与复盘期间的账本口径冲突。")
         if verdict == {"decision": "missing"}:

@@ -1150,3 +1150,82 @@ def test_l5_signal_uses_shanghai_date_on_a_non_market_timezone_host(tmp_path, mo
     assert event.payload["timestamp"] == "2026-11-26T09:10:00+08:00"
     daily = asyncio.run(builtin_operations.write_audit_summary(ctx))
     assert daily.data["signals_today"] == 1
+
+
+def test_evaluate_distinguishes_waiting_from_missing_and_partial_closes(tmp_path, monkeypatch, capsys):
+    from trade_compass_agent import cli
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
+    monkeypatch.setattr(cli, "load_app_config", lambda: config)
+    clock = datetime(2026, 11, 18, 14)
+    monkeypatch.setattr("trade_compass_agent.data.providers._market_now", lambda: clock)
+    audit = JsonAuditLog(config.data_dir / "audit.jsonl")
+    for symbol in ("000001", "000002"):
+        audit.record("trading_signal", "signal", {"symbol": symbol, "rating": "buy", "source_rules": ["r1"]},
+                     timestamp=datetime(2026, 11, 16, 10))
+    root = config.data_dir / "market_cache"
+    cache = LocalBarCacheProvider(root)
+    bars = [Bar(symbol="000001", timestamp=datetime(2026, 11, day), open=day, high=day + 1,
+                low=day - 1, close=day, volume=100) for day in (16, 17, 18)]
+    cache.write_bars("000001", "1d", bars)
+    path = root / "1d/000001.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1]["daily_cached_at"] = "2026-11-18T13:30:00+08:00"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    before = path.read_bytes()
+
+    def evaluate(waiting, gaps):
+        cli.run_evaluate()
+        text = capsys.readouterr().out
+        assert f"waiting_for_session_count: {waiting} signals" in text
+        assert f"missing_daily_bar_count: {gaps} signals" in text
+        assert "unavailable_count: 1 signals" in text
+        return RulePerformanceEvaluator(data_dir=config.data_dir, memory_dir=config.memory_dir).evaluate().rows[0]
+
+    assert evaluate(1, 0).avg_return_1d is None
+    clock = datetime(2026, 11, 18, 16)
+    assert evaluate(0, 1).avg_return_1d is None
+    assert path.read_bytes() == before
+    cache.write_bars("000001", "1d", bars[-1:])
+    assert evaluate(1, 0).avg_return_1d == pytest.approx(round(1 / 17, 4))
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_morning_plan_reviews_candidate_note_against_screening_receipt(tmp_path, monkeypatch, supported):
+    from trade_compass_agent.runtime.session import SessionStore
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="openai"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False))
+    from trade_compass_agent.portfolio import planning
+
+    reference = planning.premarket_reference_date
+    monkeypatch.setattr(planning, "premarket_reference_date",
+                        lambda day: reference(day, now=datetime(2026, 11, 26, 9, 5)))
+    screening = StepOutput("screened", {"candidates": [{"symbol": "600000", "score": 1.2}]})
+    raw = json.dumps({"message": screening.message, "data": screening.data})
+    ctx = StepContext(config=config, date=date(2026, 11, 26), job_id="morning_plan", run_id="plan",
+                      upstream={"screening": screening}, report_evidence=[("builtin.run_screening_engine", raw)])
+    note = "600000 入选晨间筛选，" + ("仅列入观察，实时价格待核实。" if supported else "当前成交价为18元。")
+    reviews = []
+
+    def model(messages, *, tools=None, **kwargs):
+        if not tools:
+            reviews.append(json.loads(messages[-1].content))
+            issues = [] if supported else [{"line": 1, "reason": "没有对应的实时价格回执"}]
+            return ChatCompletion(content=json.dumps({"valid": supported, "issues": issues}))
+        if messages[-1].role == "tool":
+            return ChatCompletion(content="晨间计划已生成。")
+        return ChatCompletion(content=None, tool_calls=[
+            ToolCall("m", "write_memory", json.dumps({"scope": "market-notes", "content": note})),
+        ])
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(stream_complete=model))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    output = asyncio.run(builtin_operations.agent_morning_plan(ctx))
+    review, = reviews
+    assert ["builtin.run_screening_engine", raw] in review["tool_results"]
+    assert "本轮计划" in review["task"] and review["report"] == note
+    history = SessionStore(config.data_dir / "agent_sessions").load(output.data["session_id"])
+    receipt, = [json.loads(row.content) for row in history.messages if row.name == "write_memory"]
+    assert receipt["verification"]["status"] == ("complete" if supported else "incomplete")
+    assert any(note in path.read_text() for path in (config.memory_dir / "tree/market-notes").glob("*.md")) is supported

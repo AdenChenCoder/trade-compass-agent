@@ -1013,6 +1013,13 @@ class AgentLoop:
                     f"核对定时任务拟归档笔记（基准日：{self.report_date or '未指定'}）中的客观事实是否与本轮回执一致；"
                     "计划止损价、目标价与观察条件允许保留，但现状行情数值、比较方向、均线排列、快照时点、主体行为与成交结果必须与回执一致。"
                 )
+                if self.planning_reference_date:
+                    review_task += (
+                        "这是本轮晨间计划草案。逐项区分本轮拟定的策略、上游判断和已发生的事实。"
+                        "观察名单、取舍、拟定动作和触发条件属于本轮计划本身，不要求已有相同建议或执行回执。"
+                        "其事实前提仍须核实；声称已执行的操作须有对应执行回执。"
+                        "筛选回执仅证明入选、评分与覆盖范围，L5 回执仅证明给出的评级和意见，均不能证明实时行情。"
+                    )
                 try:
                     issues.extend(review_report_evidence(content, review_task, full_evidence, read_only_report_call))
                 except TurnInterruptedError:

@@ -43,7 +43,7 @@ class RulePerformanceEvaluator:
     ) -> None:
         self.audit = JsonAuditLog(data_dir / "audit.jsonl")
         self.provider = provider or ChainProvider(
-            [LocalBarCacheProvider(data_dir / "market_cache", allow_historical=True)]
+            [LocalBarCacheProvider(data_dir / "market_cache", allow_historical=True, closed_daily_only=True)]
         )
         self.follow_through = FollowThroughEvaluator(self.provider)
 
