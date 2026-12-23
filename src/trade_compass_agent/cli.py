@@ -440,7 +440,7 @@ def run_evaluate(limit: int = 100) -> None:
     config = load_app_config()
     audit = JsonAuditLog(config.data_dir / "audit.jsonl")
     provider = ChainProvider(
-        [LocalBarCacheProvider(config.data_dir / "market_cache", allow_historical=True)]
+        [LocalBarCacheProvider(config.data_dir / "market_cache", allow_historical=True, closed_daily_only=True)]
     )
     report = FollowThroughEvaluator(provider).evaluate(audit.events, limit=limit)
     print("Follow-through metrics:")
