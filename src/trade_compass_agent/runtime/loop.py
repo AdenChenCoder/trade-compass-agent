@@ -1014,7 +1014,11 @@ class AgentLoop:
                     "计划止损价、目标价与观察条件允许保留，但现状行情数值、比较方向、均线排列、快照时点、主体行为与成交结果必须与回执一致。"
                 )
                 try:
-                    issues.extend(review_report_evidence(content, review_task, full_evidence, read_only_report_call))
+                    # Skill documents guide the agent but cannot substantiate a note.
+                    # Keep structured failures and the unabridged publication history.
+                    facts = [(tool, raw) for tool, raw in full_evidence
+                             if tool != "load_skill" or raw.lstrip().startswith("{")]
+                    issues.extend(review_report_evidence(content, review_task, facts, read_only_report_call))
                 except TurnInterruptedError:
                     raise
                 except Exception as exc:

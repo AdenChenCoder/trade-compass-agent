@@ -990,6 +990,54 @@ def test_daily_follow_through_uses_actual_trading_sessions(tmp_path, monkeypatch
         assert rule.avg_return_3d == pytest.approx(round(3 / 17, 4))
 
 
+@pytest.mark.parametrize("case", ["supported", "contradicted", "oversize"])
+def test_scheduled_note_budget_keeps_business_receipts_and_original_history(tmp_path, monkeypatch, case):
+    from trade_compass_agent.config import CompressionConfig
+    from trade_compass_agent.runtime.session import SessionStore
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory", data_provider="sample",
+                       llm=LLMConfig(provider="openai"), agent=AgentConfig(learning_enabled=False, llm_session_titles=False),
+                       context_compression=CompressionConfig(context_budget=98304))
+    note = "本轮暂时观察，未提交委托。"
+    guide = "Skill: research\n" + "0123456789" * 11000
+    business = [
+        ("load_skill", '{"error":"skill disabled"}'),
+        ("get_market_constraints", json.dumps({"symbol": "000001", "remarks": guide if case == "oversize" else ""})),
+        ("place_paper_trade", json.dumps({"symbol": "000002", "trade_rejected": True}))
+        if case == "contradicted" else ("get_market_constraints", '{"symbol":"000002"}'),
+    ]
+    reviews = []
+
+    def model(messages, *, tools=None, **kwargs):
+        if not tools:
+            reviews.append(json.loads(messages[-1].content))
+            issues = [{"line": 1, "reason": "本轮已有拒单回执"}] if case == "contradicted" else []
+            return ChatCompletion(content=json.dumps({"valid": not issues, "issues": issues}))
+        if messages[-1].role == "tool":
+            return ChatCompletion(content="本轮计划已生成。")
+        return ChatCompletion(content=None, tool_calls=[
+            ToolCall("m", "write_memory", json.dumps({"scope": "market-notes", "content": note})),
+        ])
+
+    monkeypatch.setattr(loop, "create_chat_client", lambda *_: SimpleNamespace(stream_complete=model))
+    monkeypatch.setattr(loop, "shared_consolidation_worker", lambda **_: None)
+    agent = loop.AgentLoop.from_config(config, memory_actor="scheduler", report_date="2026-11-26")
+    agent.initial_evidence = [("load_skill", guide), *business]
+    sid = "scheduler-morning_plan-budget"
+    result = agent.run_turn("记录观察计划", session_id=sid)
+    history = SessionStore(config.data_dir / "agent_sessions").load(sid)
+    receipt, = [json.loads(row.content) for row in history.messages if row.name == "write_memory"]
+    artifact = json.loads((config.data_dir / "report_artifacts" / (result.verification["artifact_id"] + ".json")).read_text())
+    assert artifact["receipts"][0]["result"] == guide
+    assert any(note in p.read_text() for p in (config.memory_dir / "tree").rglob("*.md")) is (case == "supported")
+    if case == "oversize":
+        assert not reviews and receipt["verification"]["review_status"] == "unavailable"
+    else:
+        review, = reviews
+        assert review["tool_results"] == [list(pair) for pair in business]
+        assert receipt["verification"]["status"] == ("complete" if case == "supported" else "incomplete")
+
+
 @pytest.mark.parametrize("valid_review", [False, True])
 def test_auxiliary_review_outage_preserves_scheduled_report(tmp_path, monkeypatch, valid_review):
     from trade_compass_agent.runtime.session import SessionStore

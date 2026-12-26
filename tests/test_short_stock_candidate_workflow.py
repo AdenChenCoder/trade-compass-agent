@@ -91,7 +91,9 @@ def _bars(day, *, source="tushare"):
 def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypatch, timestamp, leaders, recover):
     now = datetime.fromisoformat(timestamp)
     day = now.date()
-    monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio._market_now", lambda: now)
+    started = now - timedelta(seconds=10)
+    clock = started
+    monkeypatch.setattr("trade_compass_agent.runtime.tools.portfolio._market_now", lambda: clock)
     AutonomousTradingStore(config.data_dir).set_enabled(True)
     plan_path = config.data_dir / f"workflows/morning_plan/{day}.jsonl"
     plan_path.parent.mkdir(parents=True)
@@ -112,6 +114,7 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
     real_agent = builtin_operations.run_agent_step
 
     def frozen(self, name, args):
+        nonlocal clock
         tool_calls.append(name)
         if name == "get_fund_flow":
             return json.dumps({"main_force_top": [{"symbol": symbol, "net_inflow_yi": 1}
@@ -121,9 +124,11 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
                 symbol: _bars(day) for symbol in args["symbols"].split(",")
             }})
         if name == "sina_realtime_quote":
+            clock = now
+            invalid_time = (now + timedelta(seconds=1)).time().isoformat() if recover else "09:33:00"
             return json.dumps({"quotes": [
                 {"symbol": symbol, "price": 15, "date": day.isoformat(),
-                 "time": now.time().isoformat() if symbol != leaders[1] else "09:33:00"}
+                 "time": now.time().isoformat() if symbol != leaders[1] else invalid_time}
                 for symbol in args["symbols"].split(",")
             ]})
         return real_execute(self, name, args)
@@ -153,6 +158,8 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
 
     async def agent(ctx, prompt, job_id, **kwargs):
         if job_id == "autonomous_trading":
+            assert started.isoformat() in prompt and now.isoformat() in prompt
+            assert "启动时间" in prompt and "核验时间" in prompt
             assert leaders[0] in prompt and "候选评估记录工具" in prompt
             return await real_agent(ctx, prompt, job_id, tool_whitelist={short_stock_review.TOOL}, **kwargs)
         assert "未站上前高" not in prompt
@@ -167,6 +174,8 @@ def test_scheduled_intraday_and_eod_persist_stock_only_coverage(config, monkeypa
     result = _run("autonomous_trading", day, config, "intraday")
     rows = {entry["symbol"]: entry for entry in result["data"]["short_stock_review"]["candidates"]}
     assert set(rows) == {*leaders, "300750"}
+    assert result["data"]["short_stock_review"]["observed_at"] == now.isoformat()
+    assert rows[leaders[0]]["live_quote"]["time"] == now.time().isoformat()
     assert rows[leaders[0]]["outcome"] == "conditions_not_met"
     assert rows[leaders[1]]["outcome"] == "data_unavailable"
     assert len(submissions) == 1 and "300750" in submissions[0]
