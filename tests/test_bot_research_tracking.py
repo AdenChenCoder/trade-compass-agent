@@ -143,3 +143,40 @@ def test_scheduled_research_retains_review_focus_across_restart(tmp_path, monkey
     service.finish(claim, Action(kind="finish_work", text="第二次复查已完成。"))
     latest, = service.snapshot(bot)["work"]
     assert latest["state"] == "completed" and "next_review_at" not in latest
+
+
+@pytest.mark.parametrize("interval,day", [(1, 4), (2, 5)])
+def test_review_time_and_session_count_survive_late_holiday_notice(tmp_path, monkeypatch, interval, day):
+    from trade_compass_agent.ops import trading_calendar as calendar
+
+    clock = [datetime(2026, 12, 31, 16, tzinfo=SHANGHAI)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz) if tz else clock[0].replace(tzinfo=None)
+
+    monkeypatch.setattr(store, "datetime", Clock)
+    published = calendar._PUBLISHED_HOLIDAYS[2027]
+    monkeypatch.setitem(calendar._PUBLISHED_HOLIDAYS, 2027, set())
+    svc = BotService(tmp_path/"data", tmp_path/"memory")
+    bot = svc.ensure_primary_bot()
+    svc.send(bot, MessageInput(request_id=uuid4().hex, content=GOLD_REQUEST))
+    action = plan(GOLD_REQUEST)
+    action["tracking"].update(interval_sessions=interval)
+    svc.finish(svc.claim("coordinate"), Action.model_validate(action))
+    svc.finish(svc.claim("work"), Action(kind="finish_work", text="完成首轮。"))
+    monkeypatch.setitem(calendar._PUBLISHED_HOLIDAYS, 2027, published)
+    svc = BotService(svc.data_dir, svc.memory_dir)
+    for when in ((1, 16), (4, 9), (day, 15)):
+        clock[0] = datetime(2027, 1, *when, tzinfo=SHANGHAI)
+        svc.maintain()
+        assert svc.claim("work") is None
+    assert svc.snapshot(bot)["work"][0]["next_review_at"].startswith(f"2027-01-{day:02}T07:30")
+    clock[0] = datetime(2027, 1, day, 15, 30, tzinfo=SHANGHAI)
+    svc.maintain()
+    svc.maintain()
+    claim = svc.claim("work")
+    assert claim and claim["research_tracking"]
+    svc.finish(claim, Action(kind="finish_work", text="复查无变化。", material_change=False))
+    assert svc.claim("work") is None

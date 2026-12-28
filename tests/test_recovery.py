@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import stat
 import zipfile
+from contextlib import closing
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,6 +44,129 @@ def _seed(layout: RecoveryLayout) -> None:
     layout.memory_dir.mkdir()
     (layout.data_dir / "audit.jsonl").write_text('{"event": 1}\n', encoding="utf-8")
     (layout.memory_dir / "RULES.md").write_text("# Rules\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("portable", [True, False])
+@pytest.mark.parametrize("failure", [False, True])
+def test_backup_finishes_wal_snapshot_or_rejects_it(tmp_path, monkeypatch, portable, failure):
+    from trade_compass_agent.portability import create_portable_export
+
+    layout = _layout(tmp_path)
+    _seed(layout)
+    save = create_portable_export if portable else create_backup
+    source = layout.data_dir / "scheduler.db"
+    output = tmp_path / "saved.zip"
+    handles = []
+
+    class Snapshot(sqlite3.Connection):
+        closed = False
+
+        def backup(self, destination, **options):
+            # Retain both handles so their lifetime cannot depend on garbage collection.
+            handles.extend((self, destination))
+            if failure:
+                raise sqlite3.OperationalError("snapshot unavailable")
+            return super().backup(destination, **options)
+
+        def close(self):
+            super().close()
+            self.closed = True
+
+    with closing(sqlite3.connect(source)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE bot_events (value TEXT)")
+        writer.execute("INSERT INTO bot_events VALUES('已收到的判断')")
+        writer.commit()
+        assert Path(str(source) + "-wal").stat().st_size > 0
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=Snapshot))
+            if failure:
+                with pytest.raises(RecoveryError, match="SQLite"):
+                    save(output=output, layout=layout)
+                assert not output.exists()
+            else:
+                save(output=output, layout=layout)
+        assert handles and all(conn.closed for conn in handles)
+        if not failure:
+            with zipfile.ZipFile(output) as archive:
+                db = archive.extract("data/scheduler.db", tmp_path / "restored")
+            with closing(sqlite3.connect(db)) as restored:
+                assert restored.execute("SELECT value FROM bot_events").fetchall() == [("已收到的判断",)]
+
+
+def test_ordinary_non_sqlite_data_with_db_extension_remains_portable(tmp_path):
+    layout = _layout(tmp_path)
+    _seed(layout)
+    (layout.data_dir / "private.db").write_bytes(b"plain text user record")
+    with zipfile.ZipFile(create_backup(layout=layout).path) as archive:
+        assert archive.read("data/private.db") == b"plain text user record"
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_restore_cannot_detach_a_bot_transcript_or_revert_its_history(tmp_path, portable):
+    from trade_compass_agent.bots.models import CreateBot, MessageInput
+    from trade_compass_agent.bots.store import BotService
+    from trade_compass_agent.portability import create_portable_export, import_portable_export
+
+    layout = _layout(tmp_path)
+    _seed(layout)
+    save, restore = ((create_portable_export, import_portable_export) if portable
+                     else (create_backup, restore_backup))
+    svc = BotService(layout.data_dir, layout.memory_dir)
+    old = save(layout=layout).path
+    bot = svc.create(CreateBot(request_id="first-owner", name="研究", instructions="核对假设"))
+    svc.send(bot["id"], MessageInput(request_id="send-original", content="原始判断"))
+    initial = save(layout=layout).path
+    assert not restore(initial, layout=layout).conflicts
+    svc.send(bot["id"], MessageInput(request_id="send-second", content="请核实反证"))
+    now = save(layout=layout).path
+
+    def files():
+        return {f.relative_to(layout.data_dir): f.read_bytes() for f in layout.data_dir.rglob("*") if f.is_file()}
+
+    baseline = files()
+    for earlier in (old, initial):
+        preview = restore(earlier, layout=layout)
+        assert "data/scheduler.db" in preview.conflicts
+        assert "原始判断" not in str(preview.conflicts)
+        assert files() == baseline
+        with pytest.raises(BackupValidationError, match="Bot"):
+            restore(earlier, force=True, layout=layout)
+        assert files() == baseline
+    fresh = _layout(tmp_path/"other")
+    assert restore(now, force=True, layout=fresh).recovery_backup
+    other = BotService(fresh.data_dir, fresh.memory_dir)
+    assert [m["content"] for m in other.snapshot(bot["id"])["messages"]] == ["原始判断", "请核实反证"]
+    # Normal matched recovery remains usable when only the materialized body is missing.
+    file = layout.data_dir/"agent_sessions"/(bot["main_session_id"]+".jsonl")
+    file.unlink()
+    restored = restore(now, force=True, layout=layout)
+    assert restored.recovery_backup and file.read_bytes() == baseline[file.relative_to(layout.data_dir)]
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_a_write_between_preview_and_staging_cannot_be_silently_reverted(tmp_path, monkeypatch, portable):
+    from trade_compass_agent import recovery, portability
+    from trade_compass_agent.bots.models import CreateBot, MessageInput
+    from trade_compass_agent.bots.store import BotService
+
+    layout = _layout(tmp_path)
+    _seed(layout)
+    service = BotService(layout.data_dir, layout.memory_dir)
+    bot = service.create(CreateBot(request_id="before-save", name="研究", instructions="核对来源"))
+    restore = portability.import_portable_export if portable else restore_backup
+    snapshot = (portability.create_portable_export if portable else create_backup)(layout=layout)
+    assert not restore(snapshot.path, layout=layout).conflicts
+
+    def after_backup(**kw):
+        recovery_point = create_backup(**kw)
+        service.send(bot["id"], MessageInput(request_id="during-save", content="新增证据"))
+        return recovery_point
+
+    monkeypatch.setattr(portability if portable else recovery, "create_backup", after_backup)
+    with pytest.raises(BackupValidationError, match="Bot"):
+        restore(snapshot.path, force=True, layout=layout)
+    assert [m["content"] for m in service.snapshot(bot["id"])["messages"]] == ["新增证据"]
 
 
 def test_backup_has_manifest_checksums_and_owner_only_mode(tmp_path: Path) -> None:

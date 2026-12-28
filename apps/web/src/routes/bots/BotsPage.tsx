@@ -1,3 +1,7 @@
+import { DailyResearch } from './DailyResearch';
+import { HoldingComparisons } from './HoldingComparisons';
+import { DiscoveryInbox } from './DiscoveryInbox';
+import { researchTarget } from '../../../../shared/research-notice';
 import { BotMentionHighlights, BotSpecialistLabel, useBotSpecialistPicker } from '../../../../shared/BotSpecialistPicker';
 import { botMentionText } from '../../../../shared/bot-specialist';
 import '../../../../shared/bot-specialist.css';
@@ -75,6 +79,7 @@ import { BotDecisions } from '../../../../shared/BotDecisions';
 import { latestTimestampMs, sortByRecency } from '../../../../shared/recency';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments, type BotAttachment } from '../../../../shared/bot-attachments';
 import {
+  conversationWarnings,
   focusAttention,
   isConversationAttention,
   latestQuestion,
@@ -87,6 +92,7 @@ import {
   type Lab,
   type ResponsibilityTrigger,
 } from '../../../../shared/bot-attention';
+import { BotResearchSeries } from '../../../../shared/BotResearchSeries';
 import '../../../../shared/bot-attention.css';
 import './bots.css';
 
@@ -356,7 +362,8 @@ function RuntimeNotice({ runtime }: { runtime: Runtime }) {
     ? '后台服务暂未运行，已发消息会在恢复后继续。'
     : !runtime.model_configured
       ? '尚未配置模型，完成配置后即可开始对话。'
-      : runtime.error ?? (!runtime.automatic ? '后台自动跟进未开启。' : '');
+      : runtime.error ?? (runtime.automatic ? '' : runtime.research_automatic
+        ? '常规任务的后台跟进未开启。' : '后台自动跟进未开启。');
   return text ? (
     <p className="bot-notice" role="status">
       <span>{text}</span>
@@ -489,6 +496,7 @@ function BotStation({
   }, [attentionTarget, query.data]);
 
   const [editing, setEditing] = useState(false);
+  const [studyTarget, setStudyTarget] = useState<{ id: string; decision?: string }>();
   const [viewing, setViewing] = useState<{ kind: 'artifacts' | 'sources'; id: string } | null>(null);
   const showObservation = useCallback((eventId: string) => {
     setViewing(null);
@@ -501,6 +509,14 @@ function BotStation({
   useEffect(() => {
     if (requestedObservation) showObservation(requestedObservation);
   }, [requestedObservation, showObservation]);
+  useEffect(() => {
+    const target = researchTarget(params);
+    if (!target || requestedObservation) return;
+    setStudyTarget(target);
+    setViewing(null);
+    setTab('artifacts');
+    setDrawer(true);
+  }, [params, requestedObservation]);
 
   const [resizedPanel, setResizedPanel] = useState<number>();
   const panelSize = resizedPanel ?? (viewing ? 48 : 42);
@@ -590,6 +606,16 @@ function BotStation({
   );
   const pending = view.attentions.filter(card => card.state === 'open' && !card.deadline_reached && !isConversationAttention(card.kind));
   const entries = timeline(view.messages, view.attentions);
+  function researchLink(message: (typeof view.messages)[number]) {
+    const study = message.metadata?.discovery_study;
+    if (!view.has_discovery || message.role !== 'assistant' || !study) return null;
+    return (
+      <Button size="sm" variant="ghost" onClick={() => {
+        setStudyTarget({ id: study, decision: message.message_id.replace(/^research-/, '') });
+        openSplitPane('artifacts');
+      }}>查看研究依据与跟踪</Button>
+    );
+  }
   function openObservationDuty(duty: { id: string; spec: { objective: string } }) {
     setObservationDuty({ id: duty.id, title: duty.spec.objective });
     setWhySelection(undefined);
@@ -775,6 +801,7 @@ function BotStation({
 
       <div className="bot-banners">
         <RuntimeNotice runtime={runtime} />
+        {view.conversation_issue && <p role="alert" className="bot-error">{conversationWarnings[view.conversation_issue]}</p>}
         <ErrorMessage error={control.error} />
         {query.isError ? (
           <div className="bot-notice">
@@ -821,7 +848,7 @@ function BotStation({
           }}
         >
           <div className="bot-messages-inner">
-            {!view.messages.length && !view.attentions.length ? (
+            {!view.conversation_issue && !view.messages.length && !view.attentions.length ? (
               <BotWelcome
                 bot={bot}
                 onSelectPrompt={prompt => {
@@ -830,7 +857,7 @@ function BotStation({
                 }}
               />
             ) : (
-              entries.map(({ key, message, card }) => {
+              entries.map(({ key, message, card, series }) => {
                 const notice = card && isConversationAttention(card.kind) ? (
                   <BotConversationAttention
                     card={card}
@@ -859,7 +886,12 @@ function BotStation({
                         {message.role === 'user' && message.metadata?.specialist && !message.content.includes(botMentionText(message.metadata.specialist)) ? (
                           <BotSpecialistLabel specialist={message.metadata.specialist} />
                         ) : null}
-                        {notice ?? <Prose
+                        {notice ?? (series ? (
+                          <BotResearchSeries messages={series} render={row => <>
+                            <Prose text={row.content} />
+                            {researchLink(row)}
+                          </>} />
+                        ) : <Prose
                           text={message.content}
                           openArtifact={
                             message.role === 'assistant' &&
@@ -867,7 +899,8 @@ function BotStation({
                               ? artifactId => openReader({ kind: 'artifacts', id: artifactId })
                               : undefined
                           }
-                        />}
+                        />)}
+                        {!series && researchLink(message)}
                         {message.metadata?.source_ids?.filter(sourceId => view.sources.find(s => s.id === sourceId)?.collection !== 'conversation')
                           .length ||
                         message.metadata?.task_context ||
@@ -1098,6 +1131,13 @@ function BotStation({
                         </div>
                         <WorkObjective text={work.objective} />
                         {work.task_context ? <TaskOrigin context={work.task_context} /> : null}
+                        {work.discovery_links?.map(link => <Button key={link.study_id + '/' + link.revision} size="sm" variant="ghost"
+                          onClick={() => {
+                            setStudyTarget({ id: link.report_id, decision: link.study_id });
+                            openSplitPane('artifacts');
+                          }}>
+                          {link.day} · {link.revision !== work.revision ? '原版本判断' : link.pending ? '待附入的判断' : '查看原判断'}
+                        </Button>)}
                         {work.outcome ? <WorkOutcome text={work.outcome} /> : null}
                         {run?.activity ? (
                           <details className="bot-work-telemetry">
@@ -1333,6 +1373,10 @@ function BotStation({
               </TabsContent>
 
               <TabsContent value="artifacts" className="bot-section">
+                {view.has_discovery && <>
+                  <HoldingComparisons key={'portfolio-' + id} botId={id} />
+                  <DiscoveryInbox key={id} botId={id} requested={studyTarget} />
+                </>}
                 <div className="bot-section-title">
                   <div>
                     <h2>研究成果</h2>
@@ -1518,6 +1562,10 @@ function BotStation({
                   </div>
                 ) : null}
 
+                <DailyResearch key={id} botId={id} onView={view.has_discovery ? () => {
+                  setStudyTarget(undefined);
+                  openSplitPane('artifacts');
+                } : undefined} />
                 <div className="bot-settings-hub">
                   <h3 className="bot-group-eyebrow">规则与记忆</h3>
                   <div className="bot-settings-group">
@@ -1597,6 +1645,7 @@ function BotStation({
           seats={roster}
           allowSpecialist={Boolean(bot.is_primary && bot.lifecycle === 'active')}
           archived={bot.lifecycle === 'archived'}
+          historyUnavailable={Boolean(view.conversation_issue)}
           work={steer}
           workItems={view.work}
           seedRef={seedDraft}
@@ -1635,6 +1684,7 @@ function Composer({
   seats,
   allowSpecialist,
   archived,
+  historyUnavailable,
   work,
   workItems,
   seedRef,
@@ -1655,6 +1705,7 @@ function Composer({
   seats: Bot[];
   allowSpecialist: boolean;
   archived: boolean;
+  historyUnavailable: boolean;
   work: { id: string; revision?: number } | null;
   workItems: Snapshot['work'];
   seedRef?: RefObject<(prompt: string) => void>;
@@ -1836,12 +1887,12 @@ function Composer({
   });
 
   function sendRequest(request: BotSubmission) {
-    if (sendLock.current) return;
+    if (historyUnavailable || sendLock.current) return;
     sendLock.current = true;
     send.mutate(request, { onSettled: () => { sendLock.current = false; } });
   }
 
-  const choicesReady = record !== undefined && !saved && !reading && !archived && !send.isPending;
+  const choicesReady = record !== undefined && !saved && !reading && !archived && !historyUnavailable && !send.isPending;
   const answerError = saved?.rejection || (send.error instanceof Error ? send.error.message : undefined);
   const answerRejected = !!saved?.rejection;
   useEffect(() => onChoicesReady(choicesReady), [choicesReady, onChoicesReady]);
@@ -2095,7 +2146,7 @@ function Composer({
               <Button
                 type="submit"
                 size="sm"
-                disabled={record === undefined || reading || (!saved && !content.trim()) || send.isPending || inlineAnswer}
+                disabled={historyUnavailable || record === undefined || reading || (!saved && !content.trim()) || send.isPending || inlineAnswer}
               >
                 <ArrowUp size={16} />
                 {inlineAnswer ? '发送' : send.isPending ? '正在保存' : saved ? '重试原消息' : '发送'}

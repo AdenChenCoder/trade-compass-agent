@@ -26,6 +26,7 @@ from trade_compass_agent.recovery import (
     RestorePlan,
     _atomic_replace_from,
     _ensure_destination_within_layout,
+    _history_conflicts,
     _is_sqlite_sidecar,
     _native_runtime_exclusion,
     _planned_rules_removals,
@@ -169,6 +170,7 @@ def plan_import(
         create_count=len(planned) - overwrite_count,
         total_bytes=sum(int(entry["size"]) for entry in manifest["files"]),
         removals=removals,
+        conflicts=_history_conflicts(archive, planned),
     )
 
 
@@ -184,6 +186,7 @@ def import_portable_export(
     if not force:
         return plan
 
+    plan.check_history()
     recovery = create_backup(layout=layout)
     manifest = _validated_portable_manifest(plan.archive)
     expected = {str(entry["archive_path"]): entry for entry in manifest["files"]}
@@ -206,11 +209,15 @@ def import_portable_export(
                         )
                     if archive_path == "config/config.yaml":
                         _adapt_import_config(staged, layout)
-                    _atomic_replace_from(staged, destination)
+                plan.check_history(staged=staging)
+                for archive_path, destination in plan.files:
+                    _atomic_replace_from(staging / archive_path, destination)
                     if archive_path.startswith("config/"):
                         os.chmod(destination, stat.S_IRUSR | stat.S_IWUSR)
                 for _, destination in plan.removals:
                     destination.unlink(missing_ok=True)
+    except BackupValidationError:
+        raise
     except Exception as exc:
         raise RecoveryError(
             f"Import failed; current-state rollback archive: {recovery.path}"

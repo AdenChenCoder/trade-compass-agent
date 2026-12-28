@@ -1,3 +1,8 @@
+export const conversationWarnings = {
+  missing_message: '主对话缺少已保存的消息，请恢复记录后再发送。',
+  unreadable_message: '主对话暂时无法读取，请恢复记录后再发送。',
+};
+
 export type OrderCard = {
   account: string;
   account_name?: string;
@@ -319,12 +324,20 @@ export function attentionLabel(card: Attention): string {
   } as Record<string, string>)[card.state] ?? card.state;
 }
 
-export function timeline<T extends { message_id: string; timestamp: string; role: string; metadata?: { attention_id?: string } }>(
+export type ResearchSeries = { id: string; subject: string; hypothesis: string; day: string; finding: string };
+
+type TimelineMessage = {
+  message_id: string; timestamp: string; role: string;
+  metadata?: { attention_id?: string; discovery_study?: string; research_series?: ResearchSeries };
+};
+
+export function timeline<T extends TimelineMessage>(
   messages: T[],
   attentions: Attention[],
 ) {
   const remaining = new Map(attentions.map(card => [card.id, card]));
-  const entries: { key: string; time: string; message?: T; card?: Attention }[] = [];
+  type Entry = { key: string; time: string; message?: T; card?: Attention; series?: T[] };
+  const entries: Entry[] = [];
   for (const message of messages) {
     const id = message.role === 'assistant' ? message.metadata?.attention_id : undefined;
     const card = id ? remaining.get(id) : undefined;
@@ -334,7 +347,31 @@ export function timeline<T extends { message_id: string; timestamp: string; role
   for (const card of remaining.values()) {
     entries.push({ key: card.id, time: card.created_at, card });
   }
-  return entries.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+  entries.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+  // Group only the alerts actually present here. A user turn or card starts a new reading context.
+  const visible: Entry[] = [];
+  const groups = new Map<string, Entry>();
+  let study: string | undefined;
+  for (const entry of entries) {
+    const { message, card } = entry;
+    const meta = message?.metadata;
+    const series = meta?.research_series;
+    if (card || message?.role !== 'assistant' || meta?.attention_id || !meta?.discovery_study || !series?.id) {
+      groups.clear();
+      visible.push(entry);
+      continue;
+    }
+    if (study !== meta.discovery_study) groups.clear();
+    study = meta.discovery_study;
+    const first = groups.get(series.id);
+    if (first?.message) {
+      (first.series ??= [first.message]).push(message);
+    } else {
+      groups.set(series.id, entry);
+      visible.push(entry);
+    }
+  }
+  return visible;
 }
 
 export const observationOutcomes = {

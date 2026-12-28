@@ -9,11 +9,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
 import tempfile
 import zipfile
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -78,6 +80,85 @@ class RestorePlan:
     total_bytes: int
     recovery_backup: Path | None = None
     removals: tuple[tuple[str, Path], ...] = ()
+    conflicts: tuple[str, ...] = ()
+
+    def check_history(self, *, staged: Path | None = None) -> None:
+        if self.conflicts or staged and _history_conflicts(staged, self.files):
+            raise BackupValidationError(
+                "Bot history would be lost or detached. Restore to a separate empty data root "
+                "and compare ownership, messages and pending deliveries before switching."
+            )
+
+
+def _loses_bot_history(source, member: str, destination: Path) -> bool:
+    """Compare logical records in disposable copies. Preview must not create WAL files at the destination."""
+    with tempfile.TemporaryDirectory(prefix="compass-history-") as folder:
+        local, incoming = Path(folder)/"current.db", Path(folder)/"incoming.db"
+        shutil.copyfile(destination, local)
+        wal = Path(str(destination)+"-wal")
+        if wal.is_symlink():
+            return True
+        if wal.is_file() and wal.stat().st_size:
+            shutil.copyfile(wal, Path(str(local)+"-wal"))
+        with closing(sqlite3.connect(local)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            # Include work, assignment, source and receipt records across schema versions.
+            protected = ({"bots"} | {t for t in tables if re.fullmatch(r"bot_[a-z0-9_]+", t)
+                                     and t not in {"bot_schema", "bot_model_probes", "bot_model_cooldowns"}}
+                         if member == "data/scheduler.db" else {"received"})
+            used = [name for name in protected if name in tables and db.execute(
+                f"SELECT 1 FROM main.{name} LIMIT 1").fetchone()]
+            if not used:
+                return False
+            with source(member) as src, incoming.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            db.execute("ATTACH DATABASE ? AS proposed", (str(incoming),))
+            incoming_tables = {r[0] for r in db.execute("SELECT name FROM proposed.sqlite_master WHERE type='table'")}
+            for table in used:
+                if table not in incoming_tables:
+                    return True
+                # Additional tables, fields and records in a newer backup are harmless.
+                columns = [r[1] for r in db.execute(f"PRAGMA main.table_info({table})")]
+                if not all(re.fullmatch("[a-zA-Z0-9_]+", c) for c in columns):
+                    return True
+                selected = ",".join(f'[{c}]' for c in columns)
+                if db.execute(f"SELECT {selected} FROM main.{table} EXCEPT "
+                              f"SELECT {selected} FROM proposed.{table} LIMIT 1").fetchone():
+                    return True
+    return False
+
+
+def _history_conflicts(archive: Path, planned: Iterable[tuple[str, Path]]) -> tuple[str, ...]:
+    """Compare during the preview and again with the exact verified bytes before replacement."""
+    conflicts = []
+    with (nullcontext() if archive.is_dir() else zipfile.ZipFile(archive)) as bundle:
+        def source(name):
+            return bundle.open(name) if bundle else (archive / name).open("rb")
+
+        for name, target in planned:
+            if not target.is_file():
+                continue
+            try:
+                if name in ("data/scheduler.db", "data/notifications.jsonl.receipts.db"):
+                    if _loses_bot_history(source, name, target):
+                        conflicts.append(name)
+                elif (re.fullmatch(r"data/agent_sessions/bot-(?:run-)?[a-f0-9]{32}\.jsonl", name)
+                      or name.startswith("data/discovery/")):
+                    with source(name) as candidate, target.open("rb") as current:
+                        # Appending a transcript preserves the current conversation.
+                        while chunk := current.read(1024*1024):
+                            if candidate.read(len(chunk)) != chunk:
+                                conflicts.append(name)
+                                break
+                        else:
+                            if name.startswith("data/discovery/") and candidate.read(1):
+                                conflicts.append(name)
+            except (OSError, sqlite3.Error):
+                # Failure to compare is not permission to replace an existing ledger.
+                conflicts.append(name)
+    return tuple(conflicts)
 
 
 def current_recovery_layout() -> RecoveryLayout:
@@ -188,6 +269,7 @@ def plan_restore(
         create_count=len(planned) - overwrite_count,
         total_bytes=sum(int(entry["size"]) for entry in manifest["files"]),
         removals=removals,
+        conflicts=_history_conflicts(archive, planned),
     )
 
 
@@ -207,6 +289,7 @@ def restore_backup(
     if not force:
         return plan
 
+    plan.check_history()
     recovery = create_backup(layout=layout)
     manifest = _validated_manifest(plan.archive)
     expected = {str(entry["archive_path"]): entry for entry in manifest["files"]}
@@ -221,7 +304,9 @@ def restore_backup(
                 entry = expected[archive_path]
                 if staged.stat().st_size != int(entry["size"]) or _sha256(staged) != entry["sha256"]:
                     raise BackupValidationError(f"Backup changed during restore: {archive_path}")
-                _atomic_replace_from(staged, destination)
+            plan.check_history(staged=staging)
+            for archive_path, destination in plan.files:
+                _atomic_replace_from(staging / archive_path, destination)
                 if archive_path.startswith(("config/", "env/", "mcp/")):
                     os.chmod(destination, stat.S_IRUSR | stat.S_IWUSR)
             for _, destination in plan.removals:
@@ -282,12 +367,21 @@ def _native_runtime_exclusion(path: PurePosixPath) -> str | None:
 def _snapshot_file(source: Path, destination: Path) -> None:
     if source.suffix.lower() in _SQLITE_SUFFIXES:
         try:
-            with sqlite3.connect(source, timeout=30) as source_db:
-                with sqlite3.connect(destination) as destination_db:
-                    source_db.backup(destination_db)
+            # A connection context only ends the transaction. Close both handles
+            # before returning so a later collection cannot checkpoint the WAL.
+            with (closing(sqlite3.connect(source, timeout=30)) as source_db,
+                  closing(sqlite3.connect(destination)) as destination_db):
+                source_db.backup(destination_db)
             return
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as exc:
             destination.unlink(missing_ok=True)
+            # Plain user files may also have a .db suffix. Falling back to a raw
+            # copy of an actual database would omit its committed WAL records.
+            with source.open("rb") as handle:
+                sqlite_header = handle.read(16) == b"SQLite format 3\0"
+            if (getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB or sqlite_header
+                    or any(Path(str(source) + suffix).exists() for suffix in _SQLITE_SIDECARS)):
+                raise RecoveryError(f"SQLite snapshot failed for {source.name}") from exc
 
     for _ in range(3):
         before = source.stat()

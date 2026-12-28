@@ -8,6 +8,31 @@ import { Bots } from './Bots';
 vi.mock('./native', async (importOriginal) => ({ ...await importOriginal<typeof import('./native')>(), api: vi.fn() }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+it('distinguishes missing messages from a first conversation without losing the draft', async () => {
+  const bot = { id: 'bot', is_primary: true, spec: { name: '研究' }, lifecycle: 'active' };
+  localStorage.setItem('compass.bot-draft.v1:isolated-computer:bot', '核对合同');
+  vi.mocked(api).mockImplementation(async path => {
+    if (path === 'bots') return [bot];
+    if (path === 'bots/bot') return { bot, conversation_issue: 'missing_message', work: [], messages: [], attentions: [], labs: [], artifacts: [], decisions: [] };
+    throw new Error(path);
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<Bots computerId="isolated-computer" />));
+    expect(host.textContent).toContain('主对话缺少已保存的消息');
+    expect(host.querySelector('.conversation-welcome')).toBeNull();
+    expect(host.querySelector('textarea')?.value).toBe('核对合同');
+    expect(host.querySelector<HTMLButtonElement>('.mobile-bot-send')?.disabled).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    localStorage.clear();
+    vi.resetAllMocks();
+  }
+});
+
 it('distinguishes incomplete evidence from completed and failed work', async () => {
   const bot = { id: 'bot', is_primary: true, spec: { name: '罗盘幕僚' }, lifecycle: 'active' };
   const work = [

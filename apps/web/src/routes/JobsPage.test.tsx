@@ -2,14 +2,15 @@ import { MemoryRouter } from "react-router-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { JobsPage } from "./JobsPage";
 import * as api from "@/lib/workbench-api";
-vi.mock("@/lib/workbench-api", () => ({ createCustomJob: vi.fn(), deleteCustomJob: vi.fn(), fetchCustomJobs: vi.fn(), fetchJobRunDetail: vi.fn(), fetchJobRuns: vi.fn(), fetchJobs: vi.fn(), fetchSchedulerConfig: vi.fn(), runCustomJob: vi.fn(), runJob: vi.fn(), updateBuiltinJob: vi.fn(), updateCustomJob: vi.fn(), updateSchedulerConfig: vi.fn() }));
+vi.mock("@/lib/workbench-api", () => ({ createCustomJob: vi.fn(), deleteCustomJob: vi.fn(), fetchCustomJobs: vi.fn(), fetchJobRunDetail: vi.fn(), fetchJobRuns: vi.fn(), fetchJobs: vi.fn(), fetchSchedulerConfig: vi.fn(), fetchCalendarWarnings: vi.fn(), runCustomJob: vi.fn(), runJob: vi.fn(), updateBuiltinJob: vi.fn(), updateCustomJob: vi.fn(), updateSchedulerConfig: vi.fn() }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let view: HTMLDivElement; let root: Root; let client: QueryClient;
 const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)); }); };
 async function click(selector: string) { await act(async () => view.querySelector<HTMLButtonElement>(selector)!.click()); await settle(); }
+beforeEach(() => { vi.mocked(api.fetchCalendarWarnings).mockResolvedValue([]); });
 afterEach(async () => { await act(async () => root?.unmount()); view?.remove(); client?.clear(); vi.resetAllMocks(); });
 it.each([
   { status: "not_reviewed", stepStatus: "completed" as const, expected: "报告已生成。" },
@@ -149,7 +150,9 @@ it("saves channels through the matching job API, retains a channel, and keeps fa
   expect(api.runCustomJob).not.toHaveBeenCalled();
 });
 
-it("opens the selected time, preserves its draft across views, and shows only saved times on the day board", async () => {
+it("keeps the time draft and the saved board across calendar warnings, errors and recovery", async () => {
+  const warning = "2028 年休市安排尚未核实，暂按周一至周五安排交易日任务，节假日可能误执行。";
+  vi.mocked(api.fetchCalendarWarnings).mockResolvedValueOnce([warning]).mockRejectedValueOnce(new Error("读取失败"));
   vi.mocked(api.fetchJobs).mockResolvedValue([]);
   vi.mocked(api.fetchCustomJobs).mockResolvedValue([]);
   vi.mocked(api.fetchJobRuns).mockResolvedValue([]);
@@ -157,6 +160,7 @@ it("opens the selected time, preserves its draft across views, and shows only sa
   view = document.createElement("div"); document.body.append(view); root = createRoot(view);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => root.render(<QueryClientProvider client={client}><MemoryRouter><JobsPage /></MemoryRouter></QueryClientProvider>)); await settle();
+  expect(view.querySelector('[role="alert"]')?.textContent).toBe(warning);
   await click('[aria-label="修改晨间计划时间 09:15"]');
   const time = view.querySelector<HTMLInputElement>('#morning_plan_time')!;
   expect(document.activeElement).toBe(time);
@@ -168,6 +172,14 @@ it("opens the selected time, preserves its draft across views, and shows only sa
   expect(view.querySelector('.schedule-board')?.textContent).toContain('09:15');
   expect(view.querySelector('.schedule-board')?.textContent).not.toContain('09:20');
   await click('[role="tab"][id$="-schedule"]');
+  await act(async () => { await client.refetchQueries({ queryKey: ["scheduler-calendar"] }); });
+  await settle();
+  expect(view.textContent).toContain("暂时无法核对交易日历");
+  expect(view.textContent).toContain(warning);
+  await click('.query-notice button');
+  expect(view.textContent).not.toContain(warning);
+  expect(view.querySelector('[role="alert"]')).toBeNull();
+  expect(api.fetchSchedulerConfig).toHaveBeenCalledTimes(1);
   expect(time.value).toBe('09:20');
   expect(view.querySelector('[role="status"]')?.textContent).toBe('有未保存的更改');
   expect(api.updateSchedulerConfig).not.toHaveBeenCalled();

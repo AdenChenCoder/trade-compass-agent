@@ -49,9 +49,11 @@ from trade_compass_agent.bots.models import (
 )
 from trade_compass_agent.concurrency import atomic_write, file_transaction
 from trade_compass_agent.ops.run_store import SqliteRunStore
+from trade_compass_agent.ops.trading_calendar import calendar_root
 from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
 
 logger = logging.getLogger(__name__)
+TEXT_SOURCE_LIMIT = 200_000
 HUMAN_APPROVAL_KINDS = {"responsibility", "rules", "skill", "delegation"}
 ACKNOWLEDGEMENT_KINDS = {"cascade_limit", watchdog.CARD_KIND}
 _PENDING_ATTENTION_STATES = "('open','waiting_price','skill_review','delegation_review')"
@@ -102,6 +104,8 @@ CREATE TABLE IF NOT EXISTS bots(
 CREATE TABLE IF NOT EXISTS bot_owner_settings(
  owner_id TEXT PRIMARY KEY, primary_bot_id TEXT REFERENCES bots(id),
  initialized INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bot_discovery_settings(
+ bot_id TEXT PRIMARY KEY REFERENCES bots(id), revision INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bot_commands(
  owner_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
  result TEXT NOT NULL, PRIMARY KEY(owner_id,request_id));
@@ -439,7 +443,8 @@ class BotService:
                     db.execute("BEGIN IMMEDIATE")
                 if not write:
                     db.commit()
-            yield db
+            with calendar_root(self.data_dir):
+                yield db
             db.commit()
         except BaseException:
             db.rollback()
@@ -603,7 +608,7 @@ class BotService:
         prepared = []
         for source in sources:
             if source.media_type.startswith("text/"):
-                if len(source.content) > 200000:
+                if len(source.content) > TEXT_SOURCE_LIMIT:
                     raise BotError("source_too_large", "文本资料超过 20 万字，请拆分后上传", 422)
                 prepared.append((source, None, None))
                 continue
@@ -667,6 +672,45 @@ class BotService:
             )
         return ids
 
+    def _read_main(self, session_id):
+        """Do not repair or replace a published transcript while reading it."""
+        try:
+            session = self.sessions.get(session_id)
+            index = {}
+            for message in session.messages if session else ():
+                key = message.message_id
+                if key is not None:
+                    if not isinstance(key, str) or key in index:
+                        return None, None
+                    index[key] = message
+            return session, index
+        except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
+            return None, None
+
+    def _conversation(self, db, bot, *, history=None):
+        from trade_compass_agent.bots.discovery_delivery import check_receipts, receipts
+
+        # Read receipts before the file. A simultaneous append may add to the transcript.
+        if history is None:
+            history = receipts(db, bot["id"])
+        session_id = bot["main_session_id"]
+        session, index = self._read_main(session_id)
+        if index is None:
+            return None, "unreadable_message"
+        check_receipts(self, history, {session_id: index})
+        issues = {"research-" + key: r["status"] for key, r in history.items()
+                  if "recorded_delivery" in r and r["session"] == session_id}
+        if issues:
+            if session:
+                session.messages = [m for m in session.messages if m.message_id not in issues]
+            return session, "unreadable_message" if "unreadable_message" in issues.values() else "missing_message"
+        if not (session and session.messages) and db.execute(
+            "SELECT 1 FROM bot_outbox WHERE bot_id=? AND session_id=? AND state='delivered' LIMIT 1",
+            (bot["id"], session_id),
+        ).fetchone():
+            return session, "missing_message"
+        return session, None
+
     def send(self, bot_id, request: MessageInput, *, actor="web", device_id=None):
         payload = {"op": "message", "bot": bot_id, **request.model_dump(mode="json")}
         if request.task_context is None:
@@ -684,10 +728,12 @@ class BotService:
         elif actor not in {"web", "mobile_pwa"}:
             raise BotError("unauthorized_surface", "请在桌面 Web 或已配对手机 PWA 回复", 403)
         with self.connect() as db:
-            self._bot(db, bot_id)
+            bot = self._bot(db, bot_id)
             previous = self._command(db, request.request_id, payload)
             if previous is not None:
                 return previous
+            if self._conversation(db, bot)[1]:
+                raise BotError("history_unavailable", "主对话记录暂不可用，请恢复记录后再发送")
         sources = list(request.sources)
         if request.task_context:
             from trade_compass_agent.bots.task_context import task_source
@@ -760,12 +806,14 @@ class BotService:
                     (question["run_id"], bot_id),
                 ).fetchone()
                 origin = row["id"] if row else None
+            from trade_compass_agent.bots.discovery_chat import bind
+            reference = bind(self, db, bot, request)
             event_id = self._event(
                 db,
                 bot_id,
                 "user_message",
                 request.request_id,
-                {"content": request.content, "source_ids": source_ids, "work_id": work_id, **mention,
+                {"content": request.content, "source_ids": source_ids, "work_id": work_id, **mention, **reference,
                  **({"question": question["question"], "attention_id": question["id"]} if question else {}),
                  **({"clarifies_event_id": origin} if origin else {}),
                  **({"work_revision": work_revision} if work_revision else {}), **({"task_context": task_context} if task_context else {})},
@@ -850,6 +898,9 @@ class BotService:
             instructions, source_ids = [], []
             for event in events:
                 payload = json.loads(event["payload"])
+                if event["kind"] == "discovery_input" and (
+                        event["state"] != "consumed" or payload["work_revision"] != work["revision"]):
+                    continue
                 original = event["id"] == work["origin_event_id"]
                 if not (original or event["id"] in linked or payload.get("work_id") == work_id):
                     continue
@@ -893,6 +944,7 @@ class BotService:
         return record
 
     def snapshot(self, bot_id, *, config=None, message_request_id: str | None = None):
+        from trade_compass_agent.bots import discovery_book
         from trade_compass_agent.bots.labs import snapshot_lab
         from trade_compass_agent.bots.model_recovery import status as model_probe_status
 
@@ -900,6 +952,8 @@ class BotService:
         with self.connect() as db:
             bot = self._bot(db, bot_id)
             result = {"bot": bot}
+            if discovery_book.exists(db, bot_id):
+                result["has_discovery"] = True
             if message_request_id is not None:
                 receipt = db.execute(
                     "SELECT 'input:' || e.id FROM bot_commands c "
@@ -910,6 +964,15 @@ class BotService:
                 ).fetchone()
                 if receipt:
                     receipt_message_id = receipt[0]
+            discovery_links, work_references = {}, set()
+            if result.get("has_discovery"):
+                for link in db.execute("SELECT payload,state FROM bot_events WHERE bot_id=? "
+                                       "AND kind='discovery_input' ORDER BY seq DESC", (bot_id,)):
+                    ref = json.loads(link["payload"])
+                    work_references.update(ref["source_ids"])
+                    discovery_links.setdefault(ref["work_id"], []).append(dict(
+                        report_id=ref["report_id"], study_id=ref["study_id"], day=ref["day"],
+                        revision=ref["work_revision"], pending=link["state"] == "deferred"))
             followup_history = cascades.work_history(db, bot_id)
             watches = {row["work_id"]: row for row in db.execute(
                 "SELECT work_id,work_revision,status FROM bot_intraday_watches WHERE bot_id=?", (bot_id,),
@@ -962,6 +1025,10 @@ class BotService:
                         record["has_followup_history"] = True
                     if key == "work" and (watch := watches.get(record["id"])) and record["revision"] == watch["work_revision"]:
                         record["intraday_watch_status"] = watch["status"]
+                    if key == "sources" and record["id"] in work_references:
+                        record["work_reference"] = True
+                    if key == "work" and record["id"] in discovery_links:
+                        record["discovery_links"] = discovery_links[record["id"]]
                     if key == "work" and record["id"] in tracking_times:
                         record["next_review_at"] = tracking_times[record["id"]]
                     if key == "work" and record.get("origin_event_id"):
@@ -1005,11 +1072,8 @@ class BotService:
                     (bot_id,),
                 )
             ]
-            day_start, reset_at = self._budget_day()
-            used = db.execute(
-                "SELECT COUNT(*) FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.bot_id=? AND j.created_at>=? AND j.status!='model_limited'",
-                (bot_id, day_start),
-            ).fetchone()[0]
+            budget = self._run_allowance(db, bot)
+            used, reset_at = budget["used"], budget["reset_at"]
             retry = db.execute("SELECT MIN(retry_after) FROM bot_runs WHERE bot_id=? AND retry_after>?", (bot_id, now())).fetchone()[0]
             stamp = now()
             limited = self._model_limited_until(db, config, stamp)
@@ -1023,8 +1087,10 @@ class BotService:
                 "budget_exhausted": False,  # Compatibility for older clients.
             }
             result["cursor"] = db.execute("SELECT COALESCE(MAX(seq),0) FROM bot_events WHERE bot_id=?", (bot_id,)).fetchone()[0]
+            session, issue = self._conversation(db, bot)
+            if issue:
+                result["conversation_issue"] = issue
         result["decisions"] = self.decisions.list_records()
-        session = self.sessions.get(bot["main_session_id"])
         result["messages"] = [self.sessions._message_payload(m, m.timestamp or datetime.now()) for m in session.messages] if session else []
         if message_request_id is not None:
             # Confirm delivery only once the same response can show the published message.
@@ -1158,9 +1224,18 @@ class BotService:
             if item.testability == "quantifiable" and item.assessment in {"supported", "contradicted"} and not item.experiment_ids:
                 raise BotError("missing_experiment", "量化判断需要实际验证回执")
 
-    def read_source(self, bot_id, source_id):
+    def read_source(self, bot_id, source_id, *, claim=None):
         with self.connect() as db:
             record = self._owned(db, "bot_sources", bot_id, source_id)
+            if claim is not None and record["collection"] == "discovery_reference":
+                # A user-provided attachment may have the same collection. Only the server event binds it.
+                bound = db.execute(
+                    "SELECT 1 FROM bot_events WHERE bot_id=? AND kind='discovery_input' "
+                    "AND EXISTS (SELECT 1 FROM json_each(payload,'$.source_ids') WHERE value=?)",
+                    (bot_id, source_id),
+                ).fetchone()
+                if bound and not any(source_id in ref["source_ids"] for ref in claim.get("discovery_inputs", [])):
+                    raise BotError("scope_violation", "这份判断未附入本轮工作。", 403)
             asset = db.execute("SELECT extraction FROM bot_source_assets WHERE source_id=?", (source_id,)).fetchone()
             # The first source of an authenticated message is written by the server.
             # A client's attachment can supply its own collection and logical_id.
@@ -1306,12 +1381,16 @@ class BotService:
         except Exception as exc:
             logger.debug("IM reminder skipped: %s", exc)
 
+    @staticmethod
+    def _publication_metadata(payload):
+        return {k: v for k, v in payload.items() if k not in {"role", "content", "message_id"}}
+
     def _materialize_publication(self, row, payload, *, notification_id=None, bot=None):
         self.sessions.append_once(
             row["session_id"],
             SessionMessageRecord(
                 role=payload["role"], content=payload["content"], message_id=row["id"],
-                metadata={k: v for k, v in payload.items() if k not in {"role", "content", "message_id"}},
+                metadata=self._publication_metadata(payload),
                 timestamp=datetime.fromisoformat(row["created_at"]),
             ),
         )
@@ -2447,6 +2526,10 @@ class BotService:
                             (newer.event_id=r.event_id OR newer.work_id=r.work_id))))
             """, (stamp, stamp)).fetchall()
             for run in expired:
+                if run["purpose"] == "work" and not run["work_id"] and json.loads(run["checkpoint"]).get("stage") == "discovery":
+                    db.execute("UPDATE job_runs SET status='timed_out',finished_at=?,error='研究运行租约已到期' "
+                               "WHERE id=?", (stamp, run["run_id"]))
+                    continue
                 review_lab_trade = self._lab_trade_in_run(db, run["run_id"])
                 legacy = run["status"] == "failed"
                 retry = not legacy and not review_lab_trade and self._retry_state(db, run)
@@ -2540,7 +2623,42 @@ class BotService:
         local = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=0, minute=0, second=0, microsecond=0)
         return local.astimezone(timezone.utc).isoformat(), (local + timedelta(days=1)).astimezone(timezone.utc).isoformat()
 
-    def claim(self, purpose: str, *, work_id: str | None = None, parent_deadline: str | None = None, config=None):
+    def _run_allowance(self, db, bot, *, discovery=False):
+        """Same admission decision for a claim and for an owner reading a paused queue."""
+        day_start, reset_at = self._budget_day()
+        used = db.execute(
+            "SELECT COUNT(*) FROM bot_runs r JOIN job_runs j ON j.id=r.run_id "
+            "WHERE r.bot_id=? AND j.created_at>=? AND j.status!='model_limited'",
+            (bot["id"], day_start),
+        ).fetchone()[0]
+        limit = bot["spec"]["budget"]["runs_per_day"]
+        return dict(used=used, limit=limit, reset_at=reset_at, available=used+int(discovery) < limit)
+
+    def last_discovery_bot(self) -> str | None:
+        """Resume rotation from an admitted run, including interrupted research.
+
+        Only discovery claims the work lane without a work item. Checkpoints
+        can change on failure or provider cooldown, but this binding cannot.
+        """
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT r.bot_id FROM bot_runs r JOIN bots b ON b.id=r.bot_id "
+                "JOIN job_runs j ON j.id=r.run_id WHERE b.owner_id=? "
+                "AND r.purpose='work' AND r.work_id IS NULL AND r.event_id IS NULL "
+                "ORDER BY j.created_at DESC, r.rowid DESC LIMIT 1",
+                (self.owner_id,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def discovery_wait(self, db, bot):
+        budget = self._run_allowance(db, bot, discovery=True)
+        if budget["available"]:
+            return None
+        if budget["limit"] <= 1:
+            return dict(reason="reserved_for_user")
+        return dict(reason="daily_limit", reset_at=budget["reset_at"])
+
+    def claim(self, purpose: str, *, work_id: str | None = None, parent_deadline: str | None = None, config=None, discovery=None):
         from trade_compass_agent.bots import market_assessment
         from trade_compass_agent.bots.announcement_review import RUNNING
         from trade_compass_agent.bots.close_review import active as close_active, context as close_context
@@ -2551,6 +2669,10 @@ class BotService:
 
         if purpose not in {"coordinate", "work", "assessment"}:
             raise ValueError("Invalid execution purpose")
+        if discovery is not None:
+            if purpose != "work" or work_id:
+                raise ValueError("Discovery requires the background work slot")
+            discovery.check_service(self)
         if work_id and purpose != "work":
             raise ValueError("A specific work item requires work execution")
         stamp = now()
@@ -2569,7 +2691,18 @@ class BotService:
                      "SELECT 1 FROM bot_work_event_batches x WHERE x.work_id=w.id AND x.state='pending' AND x.ready_at<=?))) "
                      "AND NOT EXISTS (SELECT 1 FROM bot_workflow_links l WHERE l.work_id=w.id AND l.managed=1)"
             )
-            if purpose == "assessment":
+            if discovery is not None:
+                # Native research has its own workspace. Reserve one work slot for
+                # explicit jobs, without making an active conversation a veto.
+                if db.execute("SELECT 1 FROM bot_runs r JOIN job_runs j ON r.run_id=j.id "
+                              "WHERE j.status='running' AND ((? AND r.purpose='coordinate') OR "
+                              "(r.purpose='work' AND r.work_id IS NULL)) LIMIT 1",
+                              (not discovery.native_research,)).fetchone():
+                    return None
+                if db.execute("SELECT 1 FROM bot_model_probes WHERE state IN ('queued','running')").fetchone():
+                    return None
+                candidates = [{"bot_id": discovery.bot_id, "event_id": None, "work_id": None}]
+            elif purpose == "assessment":
                 candidates = market_assessment.candidates(db, self.owner_id, stamp)
             else:
                 candidates = db.execute(
@@ -2586,7 +2719,14 @@ class BotService:
                 cooldown = db.execute("SELECT 1 FROM bot_runs WHERE (event_id=? OR work_id=?) AND retry_after>?", (candidate["event_id"], candidate["work_id"], stamp)).fetchone()
                 if cooldown:
                     continue
-                if db.execute("SELECT 1 FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.bot_id=? AND r.purpose=? AND j.status='running'", (bot["id"], purpose)).fetchone():
+                if not (discovery and discovery.native_research) and db.execute(
+                    "SELECT 1 FROM bot_runs r JOIN job_runs j ON j.id=r.run_id WHERE r.bot_id=? "
+                    "AND r.purpose=? AND j.status='running' AND (? OR r.work_id IS NOT NULL "
+                    "OR COALESCE(json_extract(r.checkpoint,'$.stage'),'')!='discovery')",
+                    (bot["id"], purpose, discovery is not None or purpose != "work"),
+                ).fetchone():
+                    continue
+                if discovery is not None and not discovery.native_research and self.discovery_wait(db, bot):
                     continue
                 work = self._owned(db, "bot_work_items", bot["id"], candidate["work_id"]) if candidate["work_id"] else None
                 assignment = for_child(db, work["id"]) if work else None
@@ -2659,6 +2799,15 @@ class BotService:
                 # Renewable leases establish ownership. Only business and parent
                 # deadlines can expire an otherwise healthy execution.
                 deadlines = []
+                review_claim = {}
+                if discovery is not None:
+                    review_claim = discovery.reserve(db, bot, run_id, config)
+                    if not review_claim:
+                        continue
+                    if not review_claim["packet"].get("native_research"):
+                        # Only legacy, fixed-step replays retain their original deadline.
+                        seconds = min(bot["spec"]["budget"]["run_seconds"], 90)
+                        deadlines.append((datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat())
                 if price_assessment and not assessment_parts:
                     deadlines.append(candidate["expiry"])
                 if assignment:
@@ -2676,6 +2825,9 @@ class BotService:
                     "INSERT INTO bot_runs(run_id,bot_id,work_id,purpose,bot_revision,work_revision,event_id,execution_session_id,lease_token,lease_until,deadline,generation) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
                     (run_id, bot["id"], work["id"] if work else None, purpose, bot["revision"], work["revision"] if work else None, event["id"] if event else None, f"bot-run-{run_id}", token, lease, deadline),
                 )
+                if review_claim:
+                    db.execute("UPDATE bot_runs SET checkpoint=? WHERE run_id=?",
+                               (encode({"stage": "discovery"}), run_id))
                 if batch_id:
                     db.execute("INSERT INTO bot_work_event_runs(run_id,batch_id) VALUES(?,?)", (run_id, batch_id))
                 link = db.execute("SELECT * FROM bot_workflow_links WHERE work_id=? AND bot_id=?", (work["id"], bot["id"])).fetchone() if work else None
@@ -2685,6 +2837,11 @@ class BotService:
                     inputs = self._clarification_inputs(db, bot["id"], json.loads(origin["payload"]))
                     task_context = next((item["task_context"] for item in reversed(inputs) if item.get("task_context")), None)
                 research_kind = "workflow" if link else "task" if task_context else "notes"
+                research_inputs = []
+                if (research_tracking and purpose == "work" and not batch_id and not assignment and not close
+                        and not review_claim):
+                    from trade_compass_agent.bots.discovery_work import attach_at_claim
+                    research_inputs = attach_at_claim(self, db, bot, work)
                 lab_trade_review = self.interrupted_lab_trades(db, work)
                 return {
                     "run_id": run_id,
@@ -2695,6 +2852,7 @@ class BotService:
                     "deadline": deadline,
                     "session_id": f"bot-run-{run_id}",
                     "purpose": purpose,
+                    **review_claim,
                     **({"close_review": close} if close else {}),
                     **({"assessment_events": assessment_events} if assessment_events is not None else {}),
                     **({"assessment_parts": assessment_parts} if assessment_parts else {}),
@@ -2703,8 +2861,9 @@ class BotService:
                     **({"delayed_followup": followup} if followup else {}),
                     **({"work_plan": plan["plan"]} if plan_is_current else {}),
                     **({"research_tracking": research_tracking} if research_tracking else {}),
+                    **({"discovery_inputs": research_inputs} if research_inputs else {}),
                     **({"research_offer": offer} if offer else {}),
-                    "taint": "external" if self._evidence_tainted(db, run_id) else "internal",
+                    "taint": "external" if review_claim or self._evidence_tainted(db, run_id) else "internal",
                     "research_kind": "delegation" if assignment else research_kind,
                     **({"delegation": json.loads(assignment["scope"])} if assignment else {}),
                     **({"workflow_link": dict(link)} if link else {}),
@@ -2840,6 +2999,10 @@ class BotService:
             return False
         current_spec = BotSpec.model_validate_json(row["current_spec"]).model_dump()
         previous_spec = claim["bot"]["spec"]
+        if row["purpose"] == "work" and not row["work_id"] and json.loads(row["checkpoint"]).get("stage") == "discovery":
+            lane = claim.get("discovery")
+            return bool(lane and row["bot_id"] == lane.bot_id and row["revision"] == row["bot_revision"]
+                        and lane.authorized(self._bot(db, lane.bot_id)) and lane.valid(db, claim))
         if self._execution_policy(current_spec) != self._execution_policy(previous_spec):
             return False
         if row["purpose"] == "assessment":
@@ -2886,7 +3049,12 @@ class BotService:
         with self.connect(write=True) as db:
             if not self._valid(db, claim):
                 return False
-            db.execute("UPDATE bot_runs SET lease_until=? WHERE run_id=?", ((datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(), claim["run_id"]))
+            until = datetime.now(timezone.utc) + timedelta(seconds=30)
+            if claim.get("discovery") and claim["packet"].get("native_research"):
+                # _valid matched both lease tokens in this write transaction.
+                from trade_compass_agent.bots.discovery_book import renew
+                renew(db, claim["bot"]["id"], claim["run_id"], until.timestamp())
+            db.execute("UPDATE bot_runs SET lease_until=? WHERE run_id=?", (until.isoformat(), claim["run_id"]))
             return True
 
     def execution_checkpoint(self, claim):
@@ -3041,6 +3209,9 @@ class BotService:
                 "SELECT 1 FROM bot_operations WHERE run_id=? AND (state='unknown' OR tool IN (?,?))",
                 (claim["run_id"], *_MODEL_RESUME_REVIEW_TOOLS),
             ).fetchone()
+            lane = claim.get("discovery")
+            if lane:
+                lane.release(db, claim, "model_limited")
             db.execute("UPDATE job_runs SET status='model_limited',message=?,finished_at=? WHERE id=?",
                        (outcome, stamp, claim["run_id"]))
             db.execute("UPDATE bot_runs SET checkpoint=? WHERE run_id=?",
@@ -3060,7 +3231,7 @@ class BotService:
                             RUNNING if review else "processing"))
                 if event["kind"] == MARKET_ASSESSMENT:
                     reset_running(db, event["id"], "failed" if unsafe else PENDING)
-            if not previous and not claim.get("close_review") and not claim.get("delegation"):
+            if not previous and not lane and not claim.get("close_review") and not claim.get("delegation"):
                 resume = limited.until.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
                 self._publish(db, bot, f"model-limit:{claim['run_id']}", "assistant",
                               f"模型额度暂时受限，待处理事项已保留。预计 {resume}（上海时间）后继续。",
@@ -3079,6 +3250,12 @@ class BotService:
         with self.connect(write=True) as db:
             row = db.execute("SELECT r.*,j.status FROM job_runs j JOIN bot_runs r ON r.run_id=j.id WHERE j.id=? AND r.lease_token=?", (claim["run_id"], claim["token"])).fetchone()
             if not row or row["status"] != "running" or (interrupted and not self._valid(db, claim)):
+                return
+            if lane := claim.get("discovery"):
+                status = "interrupted" if interrupted else "timed_out" if timed_out else "skipped" if cancelled else "failed"
+                lane.release(db, claim, "interrupted" if status != "failed" else "execution_failed")
+                db.execute("UPDATE job_runs SET status=?,finished_at=?,error=? WHERE id=?",
+                           (status, now(), reason, claim["run_id"]))
                 return
             batch = run_batch(db, claim["run_id"])
             review = row["purpose"] == "assessment"
@@ -3340,7 +3517,7 @@ class BotService:
         return PreparedOrder(claim["run_id"], draft, card.model_dump_json())
 
     def finish(self, claim, action: Action, *, degraded=False, verification=None, config=None, prepared_order=None,
-               skill_proposal=None, paired_drawdown=None, file_lab_report=False, accepted_follow_up=False, flush=True):
+               skill_proposal=None, paired_drawdown=None, file_lab_report=False, accepted_follow_up=False, flush=True, followup_action=None):
         from trade_compass_agent.bots.close_review import settle as settle_close
         from trade_compass_agent.bots.work_events import end_work_subscriptions, finish_batch, run_batch
 
@@ -3396,6 +3573,9 @@ class BotService:
         with order_lock, self.connect(write=True) as db:
             if not self._valid(db, claim):
                 raise BotError("stale_run", "工作要求或执行所有权已改变，旧结果不发布")
+            if claim.get("discovery_inputs") and action.kind == "finish_work":
+                from trade_compass_agent.bots.discovery_work import require_read
+                require_read(db, claim)
             if claim.get("delegation"):
                 from trade_compass_agent.bots.delegation import finish
 
@@ -3414,6 +3594,12 @@ class BotService:
                 if order_block is None and built_order_card is None:
                     order_block = "拟单期间自主交易设置发生变化。可以继续这项工作重新拟单。"
             bot, event, work = claim["bot"], claim["event"], claim["work"]
+            followup_metadata = {}
+            if followup_action is not None:
+                from trade_compass_agent.bots.discovery_chat import commit
+                if action.kind != "reply" or action.work_id or action.study:
+                    raise BotError("scope_violation", "跟踪控制需要独立回复。", 403)
+                action.text, followup_metadata = commit(self, db, claim, followup_action)
             if self.offer_is_reply_only(db, claim, action):
                 action = Action(kind="reply", text=action.text)
             offer = handoff.offered_research(db, event)
@@ -3832,6 +4018,14 @@ class BotService:
                 message = action.text.strip() if action.kind == "ask_user" else action.text
                 if action.kind == "ask_user" and action.question.strip() not in message:
                     message = "\n\n".join(part for part in (message, action.question.strip()) if part)
+                notify = action.kind != "offer_follow_up" and (automatic or must_ask or action.kind == "finish_work")
+                if notify and work and work.get("origin_event_id"):
+                    # The owner asked for an in-chat review. Attaching material to an existing
+                    # assignment, however, must preserve its original delivery policy.
+                    notify = not db.execute(
+                        "SELECT 1 FROM bot_events WHERE id=? AND bot_id=? AND kind='user_message' "
+                        "AND json_extract(payload,'$.discovery_origin') IS NOT NULL",
+                        (work["origin_event_id"], bot["id"])).fetchone()
                 self._publish(
                     db,
                     bot,
@@ -3843,7 +4037,8 @@ class BotService:
                     attention_id=created_attention_id,
                     run_id=claim["run_id"],
                     **({"taint": "external"} if self._evidence_tainted(db, claim["run_id"]) else {}),
-                    notify=action.kind != "offer_follow_up" and (automatic or must_ask or action.kind == "finish_work"),
+                    **followup_metadata,
+                    notify=notify,
                 )
         if flush:
             self.flush_outbox()

@@ -66,6 +66,33 @@ def test_research_events_use_existing_opt_in_and_push_dedup(setup):
     assert len(f.calls) == 1 and 'private' not in json.dumps(f.calls[0][0])
 
 
+@pytest.mark.parametrize("mode", ["valid", "expired", "revoked", "unconfirmed", "late_enqueue"])
+def test_research_single_respects_current_grant_and_original_deadline(setup, mode):
+    f = setup
+    f.push.tasks.set_enabled(f.device, True)
+    f.clock[0] += 1
+    study = "f"*64
+    cutoff = f.clock[0] + 8
+    row = Notification(channel="bot:" + "a"*32, title="private title", message="private evidence")
+    f.source.append(row, event_id="bot-update:research-" + study, once=True, expires_at=cutoff)
+    f.source.append(row, event_id="research-brief:" + "b"*64, once=True)
+    if mode == "late_enqueue":
+        f.clock[0] = cutoff
+    reconcile(f)
+    if mode == "expired":
+        f.clock[0] = cutoff
+    def lookup(key):
+        assert key == study
+        return None if mode == "revoked" else cutoff
+    dispatch = f.push.tasks.dispatch_one
+    assert dispatch(f.devices, research_deadline=lookup if mode != "unconfirmed" else None) == (mode != "late_enqueue")
+    assert len(f.calls) == int(mode == "valid")
+    if f.calls:
+        payload, options = f.calls[0]
+        assert options["ttl"] == 8 and all(k not in str(payload) for k in ("private", study))
+    assert not dispatch(f.devices, research_deadline=lookup)
+
+
 @pytest.mark.parametrize("kind", ["announcement", "suspension"])
 def test_time_sensitive_bot_push_uses_confirmed_expiry_and_device_bound_target(setup, kind):
     f = setup

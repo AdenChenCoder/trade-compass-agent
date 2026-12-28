@@ -1112,6 +1112,43 @@ def test_delivery_rejects_changes_even_if_all_published_copies_agree(fault):
         MODEL["delivery_evidence"](detail, artifact, receipt, calls, missing=False)
 
 
+def test_native_turn_binds_one_tool_and_original_answer(tmp_path):
+    from types import SimpleNamespace
+
+    detail, artifact, receipt, existing = delivery_fixture()
+    recording = []
+    results = []
+    tool = SimpleNamespace(name="get_bars", arguments='{"symbol":"002415"}')
+
+    def agent(messages, *, tools, execute_tool, **kw):
+        assert kw == {"conversation": "same"} and messages == ["original"]
+        results.append(execute_tool(tool))
+        return SimpleNamespace(provider="codex", model="test", content=existing[-1]["content"], incomplete_reason="")
+
+    client = SimpleNamespace(run_agent=agent, name="codex", model="test")
+    out = tmp_path/"calls.json"
+    run = MODEL["record_native_turn"](client, tool.name, recording, out)
+    options = dict(tools=[{"function": {"name": tool.name}}], execute_tool=lambda _: artifact["receipts"][0]["result"], conversation="same")
+    run(["original"], **options)
+    assert json.loads(out.read_text()) == recording and results == [artifact["receipts"][0]["result"]]
+    assert MODEL["delivery_evidence"](detail, artifact, receipt, recording, missing=False, provider="codex")
+    with pytest.raises(RuntimeError):
+        run(["original"], **options)
+    for changed in [dict(provider="lmstudio"), dict(tool_calls=[]), dict(granted_tools=["trade"]),
+                    dict(incomplete_reason="timeout"), dict(content="edited")]:
+        with pytest.raises(RuntimeError):
+            MODEL["delivery_evidence"](detail, artifact, receipt, [recording[0] | changed],
+                                       missing=False, provider="codex")
+    with pytest.raises(RuntimeError):
+        MODEL["delivery_evidence"](detail, artifact, receipt, recording, missing=False)
+    with pytest.raises(RuntimeError):
+        MODEL["delivery_evidence"](detail, artifact, receipt, existing, missing=False, provider="codex")
+    recording.clear()
+    with pytest.raises(RuntimeError):
+        run(["original"], **(options | {"tools": [{"name": "get_bars"}, {"name": "trade"}]}))
+    assert results == [artifact["receipts"][0]["result"]]
+
+
 def test_frozen_stock_preserves_exchange_and_asset_type():
     matches = MODEL["matches_frozen_stock"]
     for code in ("002415", "000001"):

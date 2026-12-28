@@ -193,3 +193,33 @@ def test_late_completion_cannot_publish_after_deadline(research):
     row = s.get_check(task, check["run_id"])
     assert row["status"] == "timed_out" and row["result"] is None
     assert row["notification"]["state"] == "pending"
+
+
+@pytest.mark.parametrize("already_queued", [False, True])
+def test_merged_research_checks_wait_for_trading_day_after_downtime(tmp_path, already_queued):
+    now = [datetime(2026, 12, 30, 8, tzinfo=timezone.utc)]
+    config = AppConfig(data_dir=tmp_path/"data", memory_dir=tmp_path/"memory", llm=LLMConfig(provider="fixture"))
+    service = ResearchTaskService(config.data_dir/"scheduler.db", clock=lambda: now[0], config=config)
+    task = service.create(CreateResearchTask(
+        request_key="calendar", title="检查需求", original_request="持续复查",
+        spec=dict(symbols=["SZ000001"], hypotheses=[dict(id="a", statement="需求变化", evidence_requirements=["公告"])],
+                  schedule=dict(time="13:00", timezone="Asia/Shanghai"),
+                  ends_at=now[0] + timedelta(days=10), budget=dict(max_checks=5, max_check_seconds=30))))["task"]
+    service.checks.maintain()
+    check = service.checks.claim()
+    assert check["trigger_kind"] == "baseline"
+    assert service.checks.finish(check, result=dict(outcome="inconclusive", summary="未取得公告。", changes=[], gaps=[], assessments=[]))
+    if already_queued:
+        now[0] = datetime(2026, 12, 31, 5, tzinfo=timezone.utc)
+        service.checks.maintain()
+        assert service.list_checks(task["id"])["total"] == 2
+    service = ResearchTaskService(config.data_dir/"scheduler.db", clock=lambda: now[0], config=config)
+    for day in (1, 2, 3):
+        now[0] = datetime(2027, 1, day, 7, tzinfo=timezone.utc)
+        service.checks.maintain()
+        assert service.checks.claim() is None
+    now[0] = datetime(2027, 1, 4, 5, tzinfo=timezone.utc)
+    service.checks.maintain()
+    service.checks.maintain()
+    assert service.list_checks(task["id"])["total"] == 2
+    assert service.checks.claim()["trigger_kind"] == "scheduled"
