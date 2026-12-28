@@ -662,7 +662,7 @@ blocks automatic continuation. Preserve the book for inspection.
 Read `tool_usage` as started tools per observation day and plan, plus
 unstarted reservations. Each item has its own receipt. Distinguish
 `not_started`, `execution_failed`, `unavailable` and `observed`.
-See [scope and outstanding gaps](bot-discovery-alignment.md).
+See [scope and outstanding gaps](bot-discovery-history.md#alignment).
 
 ### Market-first exploration
 

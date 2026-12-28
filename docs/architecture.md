@@ -31,7 +31,7 @@ receipts live under the isolated data directory. Topic decisions, evidence
 excerpts and the cursor share the Bot ledger. No background discovery
 provider is enabled by default. The [daily service](bot-discovery-native-daily.md) takes the
 owner's per-Bot settings from the Bot database. The earlier [opt-in resident
-binding](bot-discovery-native-resident.md) retains ownership of existing research.
+binding](bot-discovery-history.md#native-resident) retains ownership of existing research.
 Both use the Web service observation pool and shared work queue. The [public observation worker](bot-discovery-architecture.md)
 uses the configured Codex provider and Bot service admission. The
 [local review interface](bot-discovery-delivery.md) reconstructs decisions from

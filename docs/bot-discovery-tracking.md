@@ -1,6 +1,6 @@
 # 主动研究的条件跟踪契约
 
-[产品提案](bot-proactive-discovery-proposal.md) · [研究架构](bot-discovery-architecture.md#证据价值和可比财务) · [差距清单](bot-discovery-alignment.md)
+[产品提案](bot-proactive-discovery-proposal.md) · [研究架构](bot-discovery-architecture.md#证据价值和可比财务) · [差距清单](bot-discovery-history.md#alignment)
 
 ## ValuePlan 提案兼容范围
 
