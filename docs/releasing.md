@@ -85,6 +85,43 @@ PyPI files and versions are immutable. A bad release can be yanked to discourage
 new installations, but consumers may still possess it. Restore service by
 publishing a corrected version and keeping the affected release notes explicit.
 
+### Bot history compatibility
+
+After a Bot has written a conversation, do not start 0.5.24 on that data root.
+Its ordinary chat API can expose Bot messages and loses the links from a
+research brief to its decisions. Restoring an earlier snapshot would also
+discard newer history. Before enabling Bots, retain a separately installed,
+reviewed and published compatible recovery build. A local rehearsal alone
+does not authorize using it in production.
+
+Run the following from outside the checkout. Install the candidate with the
+development test dependencies and the recovery wheel with its service extras.
+Use separate environments. The script creates fresh disposable roots, uses
+a frozen model and market, and refuses to test a wheel against itself.
+
+```bash
+/path/to/candidate/bin/python -IB /checkout/scripts/release_bot_rollback.py \
+  --wheel /artifacts/candidate.whl \
+  --fallback-python /path/to/recovery/bin/python \
+  --fallback-wheel /artifacts/recovery.whl \
+  --output /private/new-evidence-directory
+```
+
+Require a passing acceptance.json for the exact pair. The candidate creates
+an ordinary chat, two Bot decisions and a combined notification, then revokes
+research. The recovery interpreter reads this state twice in separate processes
+before the candidate reopens it. Both ordinary chat entry points must exclude
+the Bot transcript. Compare message bodies, decision identities, links, receipts
+and the saved revocation. This synthetic check does not replace verification
+on a consistent offline copy of the actual state.
+
+For an incident, disable daily research for the affected Bots first. Check
+pending work and delivery receipts. If a binary rollback is necessary, quiesce
+the writer, preserve the entire new state, test the retained build on a copy
+and verify the normal access paths above. Keep the same supervisor, origin
+and pairing. If compatibility fails, keep the compatible reader available and
+repair forward. Never start a second writer or replay jobs during recovery.
+
 ## Production installation and upgrade
 
 Source checkouts are development and validation environments. Keep their ports,

@@ -508,12 +508,9 @@ def test_interrupted_approval_must_still_match_saved_inputs(tmp_path, monkeypatc
     assert daily.view(svc, cfg, args.bot_id)["last_ended"] == str(args.start)
 
 
-@pytest.mark.parametrize("mode", ["end_of_turn", "scheduled", "urgent", "uncited", "expired",
-                                   "revoked", "partial_takeover", "lost", "lost_then_revoked", "disabled"])
-def test_native_main_updates_and_combined_reminders_have_independent_receipts(tmp_path, monkeypatch, mode):
+def prepare_native_reminders(tmp_path, monkeypatch, mode):
     from trade_compass_agent.bots import discovery_delivery as delivery
     from trade_compass_agent.evaluation import discovery_sources
-    from trade_compass_agent.ops.notifications import JsonNotificationStore
 
     service, cfg, args = setup(tmp_path)
     bid = args.bot_id
@@ -562,6 +559,16 @@ def test_native_main_updates_and_combined_reminders_have_independent_receipts(tm
         finally:
             sup.stop()
     assert len(calls) == 1
+    return service, cfg, bid, minute
+
+
+@pytest.mark.parametrize("mode", ["end_of_turn", "scheduled", "urgent", "uncited", "expired",
+                                   "revoked", "partial_takeover", "lost", "lost_then_revoked", "disabled"])
+def test_native_main_updates_and_combined_reminders_have_independent_receipts(tmp_path, monkeypatch, mode):
+    from trade_compass_agent.bots import discovery_delivery as delivery
+    from trade_compass_agent.ops.notifications import JsonNotificationStore
+
+    service, cfg, bid, minute = prepare_native_reminders(tmp_path, monkeypatch, mode)
     if mode == "expired":
         minute[0] = "20:35"
     delivery.drain(service, bid, notify=True)

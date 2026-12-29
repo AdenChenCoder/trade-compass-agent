@@ -1158,3 +1158,45 @@ def test_frozen_stock_preserves_exchange_and_asset_type():
         assert not matches({"symbol": code, "asset_type": "index"}, code)
         assert not matches({"symbol": "600519"}, code)
         assert not matches({"symbol": int(code)}, code)
+
+
+@pytest.mark.parametrize("damage", ["none", "list", "direct", "links", "revoked", "receipt"])
+def test_rollback_checks_consumer_history(tmp_path, monkeypatch, damage):
+    from types import SimpleNamespace
+    from test_discovery_settings import change, daily, prepare_native_reminders
+    from trade_compass_agent.bots import discovery_delivery
+    from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
+    from trade_compass_agent.web import agent_api, api, bots_api
+
+    check = runpy.run_path(str(ROOT / "scripts/release_bot_rollback.py"))["projection"]
+    monkeypatch.chdir(tmp_path)
+    svc, cfg, bid, _ = prepare_native_reminders(tmp_path, monkeypatch, "end_of_turn")
+    discovery_delivery.drain(svc, bid, notify=True)
+    monkeypatch.setattr(bots_api, "load_app_config", lambda: cfg)
+    if damage != "revoked":
+        daily.configure(svc, cfg, bid, change(version=1, enabled=False))
+    store = SessionStore(cfg.data_dir / "agent_sessions")
+    session = store.create()
+    store.append(session, SessionMessageRecord(role="user", content="ordinary conversation"))
+    (tmp_path / "ids.json").write_text(json.dumps([session.session_id, bid]))
+    if damage == "none":
+        assert len(check(cfg)["links"]) == 2
+        return
+    if damage == "list":
+        listing = agent_api.list_sessions_payload(store, 100)
+        listing.sessions.append(SimpleNamespace(session_id="bot-" + bid))
+        monkeypatch.setattr(agent_api, "list_sessions_payload", lambda *_: listing)
+    elif damage == "direct":
+        original = agent_api.session_messages_payload
+        monkeypatch.setattr(agent_api, "session_messages_payload", lambda *a: original(
+            store, session.session_id, 10, None))
+    elif damage == "links":
+        notices = api.notifications_payload(cfg, 100)
+        notices[0].bot_research.pop()
+        monkeypatch.setattr(api, "notifications_payload", lambda *_: notices)
+    elif damage == "receipt":
+        inbox = bots_api.research_inbox(bid)
+        inbox["native_reviews"][0]["decisions"][0]["delivery"] = "pending"
+        monkeypatch.setattr(bots_api, "research_inbox", lambda _: inbox)
+    with pytest.raises(RuntimeError, match="Bot|revocation"):
+        check(cfg)
