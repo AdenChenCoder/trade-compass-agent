@@ -113,7 +113,8 @@ export function DailyResearch({ botId, onView }: { botId: string; onView?: () =>
     </div>
     {query.isError && <p role="alert">无法刷新，当前为上次读取的设置。<Button size="sm" variant="ghost" onClick={() => void query.refetch()}>重试</Button></p>}
     {!draft && recovery && <div className="bot-daily-recovery">
-      <p>{recovery.day} 的研究{recovery.cause === 'uncertain' ? '结果尚未确认' : recovery.cause === 'incomplete' ? '未形成完整结论' : '执行失败'}，已保存 {recovery.saved} 条进度。</p>
+      <p>{recovery.day} 的研究{recovery.cause === 'uncertain' ? '结果尚未确认' : recovery.cause === 'incomplete' ? '未形成完整结论'
+        : recovery.cause === 'model_limited' ? '因模型限流中断' : '执行失败'}，已保存 {recovery.saved} 条进度。</p>
       {!recovery.can_resume && <p>没有与当前研究范围和资料相符的进度，暂时无法继续。</p>}
       {ending ? <p>结束后不会补做这次研究，原记录保留。</p> : null}
       <div className="bot-actions">

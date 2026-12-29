@@ -103,7 +103,8 @@ it('never carries an end confirmation to a different observation or offers an in
   expect(button('从已存进度继续')).toBeDefined();
   await click('结束这次研究');
   expect(button('确认结束')).toBeDefined();
-  await refresh({ ...defaults, stage: 'incomplete', recovery: { ...recovery, observation: 'b', can_resume: false } });
+  await refresh({ ...defaults, stage: 'incomplete', recovery: { ...recovery, observation: 'b', cause: 'model_limited', can_resume: false } });
+  expect(container.textContent).toContain('因模型限流中断');
   expect(button('确认结束')).toBeUndefined();
   expect(button('从已存进度继续')).toBeUndefined();
   await click('结束这次研究');

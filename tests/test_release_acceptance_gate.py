@@ -1160,7 +1160,7 @@ def test_frozen_stock_preserves_exchange_and_asset_type():
         assert not matches({"symbol": int(code)}, code)
 
 
-@pytest.mark.parametrize("damage", ["none", "list", "direct", "links", "revoked", "receipt"])
+@pytest.mark.parametrize("damage", ["none", "list", "direct", "links", "revoked", "receipt", "prompt"])
 def test_rollback_checks_consumer_history(tmp_path, monkeypatch, damage):
     from types import SimpleNamespace
     from test_discovery_settings import change, daily, prepare_native_reminders
@@ -1194,6 +1194,11 @@ def test_rollback_checks_consumer_history(tmp_path, monkeypatch, damage):
         notices = api.notifications_payload(cfg, 100)
         notices[0].bot_research.pop()
         monkeypatch.setattr(api, "notifications_payload", lambda *_: notices)
+    elif damage == "prompt":
+        from trade_compass_agent.bots import runtime
+        build = runtime.build_prompt
+        message = bots_api.messages(bid)[0]
+        monkeypatch.setattr(runtime, "build_prompt", lambda ctx: build(ctx) + message["metadata"]["discovery_study"])
     elif damage == "receipt":
         inbox = bots_api.research_inbox(bid)
         inbox["native_reviews"][0]["decisions"][0]["delivery"] = "pending"

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,30 @@ def seed():
         discovery_delivery.drain(svc, bot_id, notify=True)
         daily.configure(svc, config, bot_id, change(version=1, enabled=False))
     Path("ids.json").write_text(json.dumps([session.session_id, bot_id]))
+
+
+def check_chat(config, bot_id, messages):
+    """Claim a synthetic user turn on a disposable fork without invoking a model."""
+    from trade_compass_agent.bots.context import BotRuntimeContext
+    from trade_compass_agent.bots.models import MessageInput
+    from trade_compass_agent.bots.runtime import build_prompt
+    from trade_compass_agent.bots.store import BotService
+    from trade_compass_agent.config import AppConfig, LLMConfig
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        cfg = AppConfig(data_dir=root / "data", memory_dir=root / "memory",
+                        llm=LLMConfig(provider="codex", model="test"))
+        shutil.copytree(config.data_dir, cfg.data_dir)
+        service = BotService(cfg.data_dir, cfg.memory_dir)
+        question = "今天有哪些待办？"
+        service.send(bot_id, MessageInput(request_id="rollback-chat", content=question))
+        claim = service.claim("coordinate", config=cfg)
+        prompt = build_prompt(BotRuntimeContext(service, claim))
+        if question not in prompt or any(
+            m["metadata"]["discovery_study"] in prompt or m["content"] in prompt for m in messages
+        ):
+            raise RuntimeError("Bot research isolation failed in ordinary chat")
 
 
 def projection(config):
@@ -76,6 +101,7 @@ def projection(config):
             or {link["id"] for link in links} != {row["id"] for row in decisions}
             or any(row["delivery"] != "delivered" for row in decisions)):
         raise RuntimeError("missing or mismatched Bot history, links or receipts")
+    check_chat(config, bot_id, messages)
     return dict(messages=messages, links=links, decisions=decisions, options=settings["options"])
 
 
