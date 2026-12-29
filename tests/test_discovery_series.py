@@ -81,7 +81,7 @@ def test_native_series_reconciles_each_decision_and_never_assumes_ambiguous_cont
         assert "000001.SZ" not in json.dumps(records) and "合约金额变化 0" not in json.dumps(records, ensure_ascii=False)
         assert records[0]["message_id"] == "research-"+rows[1]["id"]
         executor = BotExecutor(cfg, fresh)
-        monkeypatch.setattr(executor, "_review_user_request", lambda *a, **kw: dict(kind="pause"))
+        monkeypatch.setattr(executor, "_review_user_request", lambda *a, **kw: dict(kind="pause", hypothesis=None))
         assert api.post(base+"/messages", json=dict(request_id=uuid4().hex, content="暂停这条")).status_code == 202
         executor.execute(fresh.claim("coordinate", config=cfg))
         decisions = api.get(base+"/discovery").json()["native_reviews"][0]["decisions"]
@@ -102,7 +102,7 @@ def test_native_series_reconciles_each_decision_and_never_assumes_ambiguous_cont
     assert [g["finding"] for g in grouped] == [r["finding"] for r in rows]
     assert grouped[0]["id"] == grouped[count//2]["id"]
     executor = BotExecutor(cfg, fresh)
-    monkeypatch.setattr(executor, "_review_user_request", lambda *a, **kw: dict(kind="pause"))
+    monkeypatch.setattr(executor, "_review_user_request", lambda *a, **kw: dict(kind="pause", hypothesis=None))
 
     def send_chat(text):
         answer = api.post(base+"/messages", json=dict(request_id=uuid4().hex, content=text))

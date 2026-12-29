@@ -12,12 +12,29 @@ CUES = {"pause": ("暂停", "暂缓", "先停", "先别跟", "先放一放"),
         "resume": ("恢复", "继续跟", "重新跟", "接着跟"),
         "takeover": ("接管", "我来", "我自己跟")}
 INTENT = """仅判断用户本轮是否明确要求立刻控制一条已有的主动研究跟踪。只输出 JSON。
-用户要求暂时停止该跟踪返回 {"kind":"pause"}，恢复跟踪返回 {"kind":"resume"}，
-明确由用户自己接管、Bot 不再跟踪返回 {"kind":"takeover"}。
+控制请求必须返回 {"kind":"pause"|"resume"|"takeover","hypothesis":字符串或null}。
+暂时停止用 pause，恢复用 resume，明确由用户接管、Bot 不再跟踪用 takeover。
+hypothesis 必须逐字摘取用户指定的完整研究主题，不含操作、证券代码或泛称“跟踪”。
+即使有证券代码也不能忽略主题。仅指定代码或仅用指代时填 null。
 这条指紧邻的研究判断。若未给出唯一目标也只判操作，不猜目标。
 对象由本机独立匹配，不猜测省略的对象。指代冲突或包含多个对象时返回 {"kind":"discuss"}。
 讨论、引用、假设性说法、提问、否定、附条件、多个要求、仅修改提醒、全局开关、交易、
 其他工作或不能确定意图均返回 {"kind":"discuss"}。"""
+
+
+CODE = re.compile(r"(?<!\d)\d{6}(?!\d)(?:\.[A-Z]{2})?", re.I)
+
+
+def _code_only(text, kind):
+    """A missing model extraction cannot authorize dropping a qualifier."""
+    rest, count = CODE.subn("", text)
+    if count != 1:
+        return False
+    for cue in CUES[kind]:
+        if cue in rest:
+            rest = rest.replace(cue, "", 1)
+            break
+    return bool(re.fullmatch(r"(?:[\s，。！？、,.!请的把先]|跟踪|研究|假设)*", rest))
 
 
 def _multiple_alerts(messages):
@@ -52,7 +69,7 @@ def bind(service, db, bot, request):
     notes = [n for r in reviews for n in r["decisions"] if n.get("control") or n.get("tracking_blocked")]
     if not notes:
         return {}
-    codes = set(re.findall(r"(?<!\d)\d{6}(?!\d)(?:\.[A-Z]{2})?", text.upper()))
+    codes = set(CODE.findall(text.upper()))
     named = [n for n in notes if n.get("hypothesis") and n["hypothesis"] in text]
     if codes or named:
         matches = [n for n in (named or notes) if not codes or codes <= {n["subject"], n["subject"][:6]}]
@@ -92,10 +109,20 @@ def classify(review, config, payload, cancelled):
         return "unclear"
     if result == {"kind": "discuss"}:
         return None
-    for kind, cues in CUES.items():
-        if result == {"kind": kind} and any(word in text for word in cues):
-            return kind
-    return "unclear"
+    if not isinstance(result, dict) or set(result) != {"kind", "hypothesis"}:
+        return "unclear"
+    kind, named = result["kind"], result["hypothesis"]
+    if not isinstance(kind, str) or not any(word in text for word in CUES.get(kind, ())):
+        return "unclear"
+    target = payload["followup_target"]
+    if target:
+        title = target.get("hypothesis")
+        if named is None:
+            if (title and title in text) or (CODE.search(text) and not _code_only(text, kind)):
+                return "mismatch"
+        elif not isinstance(named, str) or not named or named not in text or named != title:
+            return "mismatch"
+    return kind
 
 
 def commit(service, db, claim, kind):
@@ -112,6 +139,8 @@ def commit(service, db, claim, kind):
     if payload != event.get("payload") or "followup_target" not in payload:
         raise BotError("scope_violation", "原消息无法核实。", 403)
     target = payload["followup_target"]
+    if kind == "mismatch":
+        return "未改变跟踪。请核对证券代码和研究主题后再试。", {}
     if kind not in CUES or not any(word in payload["content"] for word in CUES[kind]):
         return "未改变跟踪。请明确要暂停、恢复还是由你接管。", {}
     if not target:

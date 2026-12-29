@@ -1105,7 +1105,7 @@ def test_native_control_by_chat_across_restart(tmp_path, monkeypatch):
         def review(config, value, instructions, cancelled, **kwargs):
             seen.append(value)
             assert kwargs["require_complete"]
-            return dict(kind=intent)
+            return dict(kind=intent, hypothesis="盈利分歧" if "盈利分歧" in text else None)
         monkeypatch.setattr(ex, "_review_user_request", review)
         from trade_compass_agent.bots.context import BotRuntimeContext
         from trade_compass_agent.bots.runtime import build_prompt
@@ -1165,7 +1165,7 @@ def test_chat_control_stale_global_and_no_implicit_mutation(tmp_path, monkeypatc
         control_research(svc, bot, ResearchControl(action=action, request_id="global-"+action,
                          expected_revision=inbox(svc, bot)["control"]["revision"]))
     executor = BotExecutor(cfg, svc)
-    monkeypatch.setattr(executor, "_review_user_request", lambda *a, **kw: {"kind": "pause"})
+    monkeypatch.setattr(executor, "_review_user_request", lambda *a, **kw: {"kind": "pause", "hypothesis": None})
     executor.execute(claim)
     assert "未改变" in svc.snapshot(bot, config=cfg)["messages"][-1]["content"]
     assert inbox(svc, bot)["native_reviews"] == state["native_reviews"]
@@ -1316,3 +1316,40 @@ def test_audit_older_filing_requires_matching_scoped_receipt(status):
     assert result["entries"][key]["reads"][0]["status"] == status
     action["receipt"]["subject"] = "000003.SZ"
     assert native._disclosure_audit({}, [key], [action])["missing"] == [key]
+
+
+@pytest.mark.parametrize("phrase,quoted,expected", [
+    ("库存风险", "库存风险", "mismatch"),
+    ("库存风险", None, "mismatch"),
+    ("库存风险", "盈利分歧", "mismatch"),
+    ("盈利分歧", "盈利分歧", "takeover"),
+    ("盈利分歧", None, "mismatch"),
+    ("", None, "takeover"),
+])
+def test_validate_explicit_topic_on_single_security(phrase, quoted, expected):
+    from trade_compass_agent.bots.discovery_chat import classify
+
+    payload = dict(content=f"接管 000001.SZ 的{phrase}跟踪",
+                   followup_target=dict(subject="000001.SZ", hypothesis="盈利分歧"))
+    def review(config, value, *args, **kwargs):
+        assert value == {"用户本轮": payload["content"]}
+        return dict(kind="takeover", hypothesis=quoted)
+    assert classify(review, None, payload, lambda: False) == expected
+
+
+def test_wrong_topic_does_not_take_over_unique_code(tmp_path, monkeypatch):
+    from trade_compass_agent.bots.discovery_review import inbox
+    from trade_compass_agent.bots.models import MessageInput
+    from trade_compass_agent.bots.runtime import BotExecutor
+
+    svc, cfg, bot = _delivered_history(tmp_path, monkeypatch, parallel=False)
+    before = inbox(svc, bot)["native_reviews"]
+    svc.send(bot, MessageInput(request_id="wrong-topic", content="接管 000001.SZ 的库存风险跟踪"))
+    claim = svc.claim("coordinate", config=cfg)
+    assert claim["event"]["payload"]["followup_target"]["subject"] == "000001.SZ"
+    executor = BotExecutor(cfg, svc)
+    monkeypatch.setattr(executor, "_review_user_request",
+                        lambda *a, **kw: dict(kind="takeover", hypothesis="库存风险"))
+    executor.execute(claim)
+    assert "请核对" in svc.snapshot(bot)["messages"][-1]["content"]
+    assert inbox(svc, bot)["native_reviews"] == before
