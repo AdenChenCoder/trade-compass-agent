@@ -14,6 +14,18 @@ Before the repository's first public release, complete the
 - The GitHub `pypi` and `testpypi` environments are configured.
 - PyPI Trusted Publishers match the repository, workflow, and environment.
 
+### Temporary Pillow audit exception
+
+The Security workflow still scans all locked packages. Until 2027-01-12
+00:00 Asia/Shanghai, it may warn on [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+as the sole finding for Pillow 13.0.0. Current image handling does not call
+ImageMath. Review that assumption before introducing new image operations.
+The installed library remains affected. A known fix, a new PyPI release,
+missing coverage, an unavailable registry, or any other finding blocks
+the exception. Re-run Security on the release commit before publishing.
+When a fixed version is available, upgrade it, verify image and PDF handling,
+and remove the temporary exception and its tests.
+
 ## TestPyPI
 
 Run the `TestPyPI Publish` workflow manually. It:

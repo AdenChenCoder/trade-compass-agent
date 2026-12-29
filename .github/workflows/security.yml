@@ -50,10 +50,14 @@ jobs:
             --all-groups \
             --no-emit-project \
             --output-file "$RUNNER_TEMP/python-audit/pylock.toml"
+          status=0
           uv run --locked --extra dev pip-audit \
             --locked \
             --progress-spinner off \
-            "$RUNNER_TEMP/python-audit"
+            --format json --output "$RUNNER_TEMP/audit.json" \
+            "$RUNNER_TEMP/python-audit" || status=$?
+          python scripts/check_locked_audit.py "$RUNNER_TEMP/python-audit/pylock.toml" \
+            "$RUNNER_TEMP/audit.json" "$status"
       - name: Audit locked Web dependencies
         run: |
           pnpm install --frozen-lockfile
