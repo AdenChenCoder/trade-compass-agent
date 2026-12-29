@@ -635,3 +635,68 @@ def test_one_brief_for_two_independent_conclusions(tmp_path, monkeypatch):
         assert [t["subject"] for t in delivery.notification_targets(svc, db, bot, reverse)] == [
             drivers.CODES[i] for i in (0, 2)]
     assert {r["delivery"]["status"] for r in review.inbox(svc, bot)["items"]} == {"delivered"}
+
+
+@pytest.mark.parametrize("portable", [True, False])
+def test_restore_preserves_unacknowledged_brief(tmp_path, monkeypatch, portable):
+    from trade_compass_agent import concurrency
+    from trade_compass_agent.domain import Notification
+    from trade_compass_agent.portability import create_portable_export, import_portable_export
+    from trade_compass_agent.recovery import (
+        BackupValidationError, RecoveryLayout, create_backup, restore_backup,
+    )
+
+    monkeypatch.setattr(delivery, "minute", lambda: "20:30")
+    lane = prepare(tmp_path, monkeypatch, briefing="21:00")
+    svc, bot = lane.service, lane.bot_id
+    store = JsonNotificationStore(svc.data_dir / "notifications.jsonl")
+    store.append(Notification(channel="local", title="其他任务", message="old"))
+    layout = RecoveryLayout(config_path=tmp_path / "config.yaml", env_path=tmp_path / ".env",
+                            mcp_path=tmp_path / "mcp.json", data_dir=svc.data_dir,
+                            memory_dir=svc.memory_dir, backup_dir=tmp_path / "backups")
+    layout.config_path.write_text("profile: local\n")
+    save, restore = ((create_portable_export, import_portable_export) if portable
+                     else (create_backup, restore_backup))
+    delivery.drain(svc, bot, notify=True)
+    old = save(layout=layout).path
+    monkeypatch.setattr(delivery, "minute", lambda: "21:03")
+    write = concurrency.atomic_write
+
+    def interrupt(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        if path == store.path:
+            raise OSError("lost log acknowledgement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(concurrency, "atomic_write", interrupt)
+        with pytest.raises(OSError, match="lost log"):
+            delivery.drain(svc, bot, notify=True)
+    before = store.events()
+    assert before[-1]["event_id"].startswith("research-brief:")
+    assert restore(old, layout=layout).conflicts == ("data/notifications.jsonl",)
+    with pytest.raises(BackupValidationError):
+        restore(old, layout=layout, force=True)
+    assert not store._receipts.exists()
+    assert store.events() == before
+    matched = save(layout=layout).path
+    assert restore(matched, layout=layout, force=True).recovery_backup
+    restarted = BotService(svc.data_dir, svc.memory_dir)
+    delivery.drain(restarted, bot, notify=True)
+    assert store.events() == before
+    assert review.inbox(restarted, bot)["items"][0]["delivery"]["status"] == "delivered"
+
+
+@pytest.mark.parametrize("limit,count", [(1000, 550), (100, 100), (500, 500)])
+@pytest.mark.parametrize("briefing", [None, "21:00"])
+def test_research_respects_shared_inbox_retention(tmp_path, monkeypatch, limit, count, briefing):
+    monkeypatch.setattr(delivery, "minute", lambda: "20:30")
+    lane = prepare(tmp_path, monkeypatch, briefing=briefing)
+    svc = lane.service
+    store = JsonNotificationStore(svc.data_dir / "notifications.jsonl", limit)
+    store.path.write_text("".join(json.dumps(dict(channel="local", event_id=str(i), title="其他任务",
+                                                  message="old", severity="info")) + "\n" for i in range(count)))
+    monkeypatch.setattr(delivery, "minute", lambda: "21:03")
+    delivery.drain(svc, lane.bot_id, notify=True, max_records=limit)
+    rows = store.events(None)
+    assert rows[-1]["channel"] == f"bot:{lane.bot_id}"
+    assert [row["event_id"] for row in rows[:-1]] == [str(i) for i in range(max(0, count+1-limit), count)]

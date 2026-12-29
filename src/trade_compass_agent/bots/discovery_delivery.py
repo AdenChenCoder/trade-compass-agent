@@ -4,6 +4,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from trade_compass_agent.bots.store import now
+from trade_compass_agent.config import NotificationConfig
 from trade_compass_agent.evaluation.discovery_followup import cited_deadline, delivery_key, quoted_time, track
 from trade_compass_agent.evaluation.agent_research import _hash
 
@@ -383,10 +384,9 @@ def deadline(service, key):
         return None
 
 
-def _batch(service, bot_id, original, at, entries):
+def _batch(service, bot_id, original, at, entries, store):
     from trade_compass_agent.bots.discovery_review import _active, _load
     from trade_compass_agent.domain import Notification
-    from trade_compass_agent.ops.notifications import JsonNotificationStore
 
     with service.connect(write=True) as db:
         bot, state = _load(service, db, bot_id)
@@ -412,9 +412,8 @@ def _batch(service, bot_id, original, at, entries):
                 text = item["finding"] if item.get("native") else item["expectation"]["variant"]
                 status = " · 未经核验" if item.get("native") else ""
                 rows.append(f"{titles[history[key]['kind']]} · {item['subject']}{status} · {text}")
-        log = JsonNotificationStore(service.data_dir/"notifications.jsonl")
-        log.append(Notification(channel=f"bot:{bot_id}", title=bot["spec"]["name"]+" · 研究简报",
-                                message="\n".join(rows), severity="info"), event_id=event, once=True)
+        store.append(Notification(channel=f"bot:{bot_id}", title=bot["spec"]["name"]+" · 研究简报",
+                                  message="\n".join(rows), severity="info"), event_id=event, once=True)
         db.executemany("UPDATE bot_research_delivery SET status='delivered' WHERE study=?", [(k,) for k in ready])
 
 
@@ -460,7 +459,7 @@ def _may_publish(db, service, bot, state, item):
     return report_shared(service, bot, options, report)
 
 
-def drain(service, bot_id, *, notify):
+def drain(service, bot_id, *, notify, max_records=NotificationConfig.max_records):
     """Reconcile durable decisions. Each destination is idempotent across a lost commit."""
     from trade_compass_agent.bots.discovery_review import _active, _load, inbox
 
@@ -476,7 +475,7 @@ def drain(service, bot_id, *, notify):
     items.update((i["id"], i) for i in _native_items(view))
     series = _series(items.values()) if original and original.get("managed_enabled") else {}
     from trade_compass_agent.ops.notifications import JsonNotificationStore
-    store = JsonNotificationStore(service.data_dir/"notifications.jsonl")
+    store = JsonNotificationStore(service.data_dir / "notifications.jsonl", max_records)
     confirmed = store.received_research(f"bot:{bot_id}", set(pending))
     batches = {}
     waiting = False
@@ -577,5 +576,5 @@ def drain(service, bot_id, *, notify):
                     db.execute("UPDATE bot_research_delivery SET status=? WHERE study=?",
                                ("delivered" if enabled else "local", key))
     for at, entries in batches.items():
-        _batch(service, bot_id, original, at, entries)
+        _batch(service, bot_id, original, at, entries, store)
     return waiting

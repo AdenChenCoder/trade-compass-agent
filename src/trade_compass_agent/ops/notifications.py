@@ -59,6 +59,29 @@ def _version(record):
     return hashlib.sha256(json.dumps(content, ensure_ascii=False).encode()).hexdigest()
 
 
+def notification_records(payload: bytes):
+    for line in payload.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(raw, dict):
+            yield raw
+
+
+def research_receipts(records):
+    """The same channel, decision and content version identify both forms of a local receipt."""
+    for record in records:
+        keys = research_keys(record.get("event_id"))
+        channel = record.get("channel")
+        if keys and isinstance(channel, str) and channel.startswith("bot:"):
+            digest = _version(record)
+            for key in keys:
+                yield channel, key, digest
+
+
 class JsonNotificationStore:
     def __init__(self, path: Path, max_records: int = 500) -> None:
         self.path = path
@@ -72,13 +95,7 @@ class JsonNotificationStore:
     def _retain(self, records):
         # No private text in the receipt ledger. The rolling inbox and each
         # decision's receipt are two representations of an actual local write.
-        rows = []
-        for record in records:
-            keys = research_keys(record.get("event_id"))
-            if not keys or not str(record.get("channel")).startswith("bot:"):
-                continue
-            digest = _version(record)
-            rows.extend((record["channel"], key, digest) for key in keys)
+        rows = list(research_receipts(records))
         if rows:
             with closing(sqlite3.connect(self._receipts)) as db, db:
                 db.execute("CREATE TABLE IF NOT EXISTS received(channel TEXT,study TEXT,version TEXT NOT NULL, "
@@ -159,16 +176,7 @@ class JsonNotificationStore:
     def events(self, limit: int | None = 500) -> list[dict]:
         if not self.path.exists():
             return []
-        records = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                raw = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(raw, dict):
-                records.append(raw)
+        records = list(notification_records(self.path.read_bytes()))
         return records if limit is None else records[-limit:]
 
 

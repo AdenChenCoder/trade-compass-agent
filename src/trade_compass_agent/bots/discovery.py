@@ -208,7 +208,8 @@ def cycle(lane, config, day, *, watch=False):
             time.sleep(30)
             if lane.local_updates:
                 from trade_compass_agent.bots.discovery_delivery import drain
-                drain(service, lane.bot_id, notify=config.notifications.enabled)
+                drain(service, lane.bot_id, notify=config.notifications.enabled,
+                      max_records=config.notifications.max_records)
             continue
         try:
             executor.execute(claim)
@@ -229,7 +230,8 @@ def cycle(lane, config, day, *, watch=False):
             break
         if lane.local_updates:
             from trade_compass_agent.bots.discovery_delivery import drain
-            drain(service, lane.bot_id, notify=config.notifications.enabled)
+            drain(service, lane.bot_id, notify=config.notifications.enabled,
+                  max_records=config.notifications.max_records)
     report = history(service, lane.bot_id)
     if getattr(lane, "research_account", None) is not None and report["status"] == "stopped":
         local = portfolio_history(service, lane.bot_id, lane.research_account)
@@ -438,7 +440,8 @@ def _run(service, config, args, calendar):
         waiting_for_brief = False
         if local_updates:
             from trade_compass_agent.bots.discovery_delivery import drain
-            waiting_for_brief = drain(service, args.bot_id, notify=config.notifications.enabled)
+            waiting_for_brief = drain(service, args.bot_id, notify=config.notifications.enabled,
+                                      max_records=config.notifications.max_records)
         now = datetime.now(shadow.ZONE)
         state = lane.snapshot()
         stage = phase(state)

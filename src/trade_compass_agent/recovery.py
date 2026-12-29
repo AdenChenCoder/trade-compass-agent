@@ -90,16 +90,21 @@ class RestorePlan:
             )
 
 
+def _copy_history_db(live: Path, copy: Path) -> None:
+    """Preview must not create WAL files or checkpoint the live database."""
+    wal = Path(str(live) + "-wal")
+    if live.is_symlink() or wal.is_symlink():
+        raise OSError("Cannot verify linked history")
+    shutil.copyfile(live, copy)
+    if wal.is_file() and wal.stat().st_size:
+        shutil.copyfile(wal, Path(str(copy) + "-wal"))
+
+
 def _loses_bot_history(source, member: str, destination: Path) -> bool:
     """Compare logical records in disposable copies. Preview must not create WAL files at the destination."""
     with tempfile.TemporaryDirectory(prefix="compass-history-") as folder:
         local, incoming = Path(folder)/"current.db", Path(folder)/"incoming.db"
-        shutil.copyfile(destination, local)
-        wal = Path(str(destination)+"-wal")
-        if wal.is_symlink():
-            return True
-        if wal.is_file() and wal.stat().st_size:
-            shutil.copyfile(wal, Path(str(local)+"-wal"))
+        _copy_history_db(destination, local)
         with closing(sqlite3.connect(local)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA query_only=ON")
@@ -130,19 +135,58 @@ def _loses_bot_history(source, member: str, destination: Path) -> bool:
     return False
 
 
+def _loses_research_receipts(source, name, target, members):
+    """A crash can leave the rolling log as the only proof of local delivery."""
+    from trade_compass_agent.ops.notifications import notification_records, research_receipts
+
+    def receipts(stream):
+        return set(research_receipts(notification_records(stream.read())))
+
+    with target.open("rb") as current:
+        missing = receipts(current)
+    if not missing:
+        return False
+    with source(name) as proposed:
+        missing -= receipts(proposed)
+    if not missing:
+        return False
+
+    # Normal rotation retains proof in the sidecar. An omitted sidecar stays in
+    # place on restore. Never open the live database during preview.
+    ledger = name + ".receipts.db"
+    with tempfile.TemporaryDirectory(prefix="compass-receipts-") as folder:
+        copy = Path(folder) / "receipts.db"
+        if ledger in members:
+            with source(ledger) as src, copy.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+        else:
+            live = target.with_name(target.name + ".receipts.db")
+            _copy_history_db(live, copy)
+        with closing(sqlite3.connect(copy)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            return any(not db.execute(
+                "SELECT 1 FROM received WHERE channel=? AND study=? AND version=?", row
+            ).fetchone() for row in missing)
+
+
 def _history_conflicts(archive: Path, planned: Iterable[tuple[str, Path]]) -> tuple[str, ...]:
     """Compare during the preview and again with the exact verified bytes before replacement."""
     conflicts = []
+    members = dict(planned)
     with (nullcontext() if archive.is_dir() else zipfile.ZipFile(archive)) as bundle:
         def source(name):
             return bundle.open(name) if bundle else (archive / name).open("rb")
 
-        for name, target in planned:
+        for name, target in members.items():
             if not target.is_file():
                 continue
             try:
                 if name in ("data/scheduler.db", "data/notifications.jsonl.receipts.db"):
                     if _loses_bot_history(source, name, target):
+                        conflicts.append(name)
+                elif name == "data/notifications.jsonl":
+                    if _loses_research_receipts(source, name, target, members):
                         conflicts.append(name)
                 elif (re.fullmatch(r"data/agent_sessions/bot-(?:run-)?[a-f0-9]{32}\.jsonl", name)
                       or name.startswith("data/discovery/")):
@@ -155,7 +199,7 @@ def _history_conflicts(archive: Path, planned: Iterable[tuple[str, Path]]) -> tu
                         else:
                             if name.startswith("data/discovery/") and candidate.read(1):
                                 conflicts.append(name)
-            except (OSError, sqlite3.Error):
+            except (OSError, sqlite3.Error, UnicodeError):
                 # Failure to compare is not permission to replace an existing ledger.
                 conflicts.append(name)
     return tuple(conflicts)

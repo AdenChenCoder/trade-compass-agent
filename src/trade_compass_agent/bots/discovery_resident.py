@@ -90,7 +90,8 @@ class Resident:
         lane = self.lane
         if lane.local_updates:
             from trade_compass_agent.bots.discovery_delivery import drain
-            drain(self.service, lane.bot_id, notify=lane.notify and self.config.notifications.enabled)
+            drain(self.service, lane.bot_id, notify=lane.notify and self.config.notifications.enabled,
+                  max_records=self.config.notifications.max_records)
         state = lane.snapshot()
         stage = worker.phase(state)
         last = (state.get("frontier") or {}).get("day")

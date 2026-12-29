@@ -345,3 +345,66 @@ def test_restore_reconciles_legacy_rules_archive_and_preserves_structured_rollba
         ("旧版规则", False),
         ("升级后新增规则", True),
     ]
+
+
+@pytest.mark.parametrize("case", ["rolled", "retained", "channel", "version", "partial"])
+def test_research_inbox_restore_requires_matching_proof_for_each_decision(tmp_path, case):
+    from trade_compass_agent.domain import Notification
+    from trade_compass_agent.ops.notifications import JsonNotificationStore
+
+    layout = _layout(tmp_path)
+    _seed(layout)
+    store = JsonNotificationStore(layout.data_dir / "notifications.jsonl", max_records=100)
+    keys = ["a" * 64, "b" * 64]
+    event = "research-brief:" + ":".join(keys)
+    channel = "bot:" + "1" * 32
+    store.append(Notification(channel=channel, title="简报", message="结论"), event_id=event, once=True)
+    original = store.path.read_bytes()
+    if case == "retained":
+        store.path.write_bytes(b"")
+        store._receipts.rename(tmp_path / "saved.db")
+        snapshot = create_backup(layout=layout)
+        (tmp_path / "saved.db").rename(store._receipts)
+    else:
+        for i in range(100):
+            store.append(Notification(channel="local", title="其他", message=str(i)))
+        with closing(sqlite3.connect(store._receipts)) as db, db:
+            if case == "channel":
+                db.execute("UPDATE received SET channel='bot:other'")
+            elif case == "version":
+                db.execute("UPDATE received SET version='other'")
+            elif case == "partial":
+                db.execute("DELETE FROM received WHERE study=?", (keys[0],))
+        snapshot = create_backup(layout=layout)
+        store._receipts.unlink()
+    store.path.write_bytes(original)
+    preview = restore_backup(snapshot.path, layout=layout)
+    if case in ("rolled", "retained"):
+        assert not preview.conflicts
+        restore_backup(snapshot.path, layout=layout, force=True)
+        assert store.received_research(channel, set(keys)) == set(keys)
+    else:
+        assert preview.conflicts == ("data/notifications.jsonl",)
+        assert store.path.read_bytes() == original
+
+
+def test_staged_restore_rechecks_new_inbox_only_receipt(tmp_path, monkeypatch):
+    from trade_compass_agent import recovery
+
+    layout = _layout(tmp_path)
+    _seed(layout)
+    path = layout.data_dir / "notifications.jsonl"
+    path.write_bytes(b"")
+    old = create_backup(layout=layout)
+    event = json.dumps(dict(channel="bot:test", event_id="bot-update:research-" + "d"*64,
+                            title="研究", message="首次收件", severity="info"))
+
+    def after_backup(**kwargs):
+        saved = create_backup(**kwargs)
+        path.write_text(event)
+        return saved
+
+    monkeypatch.setattr(recovery, "create_backup", after_backup)
+    with pytest.raises(BackupValidationError, match="Bot"):
+        restore_backup(old.path, layout=layout, force=True)
+    assert path.read_text() == event
