@@ -38,6 +38,7 @@ def seed():
 def check_chat(config, bot_id, messages):
     """Claim a synthetic user turn on a disposable fork without invoking a model."""
     from trade_compass_agent.bots.context import BotRuntimeContext
+    from trade_compass_agent.bots.discovery_chat import classify
     from trade_compass_agent.bots.models import MessageInput
     from trade_compass_agent.bots.runtime import build_prompt
     from trade_compass_agent.bots.store import BotService
@@ -57,6 +58,20 @@ def check_chat(config, bot_id, messages):
             m["metadata"]["discovery_study"] in prompt or m["content"] in prompt for m in messages
         ):
             raise RuntimeError("Bot research isolation failed in ordinary chat")
+    # An older classifier might silently substitute the only study on a security.
+    target = dict(subject="000001.SZ", hypothesis="盈利分歧")
+
+    def review(_, value, *args, **kwargs):
+        if value != {"用户本轮": question}:
+            raise RuntimeError("Bot target disclosed to classifier")
+        return dict(kind="takeover", hypothesis=topic)
+
+    for topic, allowed in (("库存风险", False), ("盈利分歧", True)):
+        question = f"接管 000001.SZ 的{topic}跟踪"
+        payload = dict(content=question, followup_target=target)
+        action = classify(review, config, payload, lambda: False)
+        if (allowed and action != "takeover") or (not allowed and action in ("takeover", "pause", "resume", None)):
+            raise RuntimeError("Bot control does not distinguish conflicting hypotheses")
 
 
 def projection(config):

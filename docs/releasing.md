@@ -114,7 +114,9 @@ before the candidate reopens it. Both ordinary chat entry points must exclude
 the Bot transcript. Compare message bodies, decision identities, links, receipts
 and the saved revocation. Each interpreter also assembles a new ordinary Bot
 turn on a disposable copy. The new question must reach the prompt without
-the revoked research messages or study identifiers. This synthetic check does not replace verification
+the revoked research messages or study identifiers. A conflicting topic on the
+same security must leave the existing study under its original owner. This
+synthetic check does not replace verification
 on a consistent offline copy of the actual state.
 
 For an incident, disable daily research for the affected Bots first. Check
