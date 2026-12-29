@@ -107,11 +107,11 @@ class Resident:
         if stage == "pending":
             if self.managed:
                 with self.service.connect(write=True) as db:
-                    if (lane.authorized(self.service._bot(db, lane.bot_id))
-                            and lane.retire_unstarted(db, lane._book(db))):
+                    bot = self.service._bot(db, lane.bot_id)
+                    if lane.authorized(bot) and lane.reconcile_pending(db, lane._book(db), bot):
                         state = lane._book(db).snapshot()
                         stage = worker.phase(state)
-            if stage == "pending":
+            if stage not in ("waiting", "stopped"):
                 return dict(stage=stage, day=last, waiting=wait)
         plan = lane.plan
         index = state["index"] + 1

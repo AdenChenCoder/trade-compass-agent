@@ -393,7 +393,7 @@ def _recovery(state, options, revision):
         return None
     failed = [(key, t["status"]) for key, t in state["topics"].items()
               if t["status"] not in {"open", "closed"}]
-    if len(failed) != 1 or failed[0][1] not in ("uncertain", "execution_failed", "incomplete"):
+    if len(failed) != 1 or failed[0][1] not in worker.BotDiscovery.recoverable:
         return None
     cp = state.get("native_checkpoint") or {}
     day = state["frontier"]["day"]

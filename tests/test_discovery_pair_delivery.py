@@ -220,3 +220,27 @@ def test_recovered_old_comparison_keeps_original_wording_only_for_the_same_messa
     message, = resumed.snapshot(bid)["messages"]
     assert "同方向比较基准为" in message["content"] and "原基准可能更合适的条件为" in message["content"]
     assert not (cfg.data_dir / "notifications.jsonl").exists()
+
+
+@pytest.mark.parametrize("after", ["disabled", "changed", "active"])
+def test_research_history_is_not_implicit_permission_for_chat(tmp_path, monkeypatch, after):
+    from trade_compass_agent.bots.models import MessageInput
+    from trade_compass_agent.bots.runtime import build_prompt
+
+    svc, cfg, args, _ = paired(tmp_path, monkeypatch)
+    bid = args.bot_id
+    delivery.drain(svc, bid, notify=False)
+    original, = svc.snapshot(bid)["messages"]
+    assert "000001.SZ" in original["content"] and original["metadata"]["discovery_study"]
+    if after == "disabled":
+        daily.configure(svc, cfg, bid, change(version=1, enabled=False))
+    elif after == "changed":
+        write_ledger(cfg.data_dir, "000001", "000002")
+    fresh = BotService(cfg.data_dir, cfg.memory_dir)
+    fresh.send(bid, MessageInput(request_id=uuid4().hex, content="今天有哪些待办？"))
+    claim = fresh.claim("coordinate", config=cfg)
+    prompt = build_prompt(BotRuntimeContext(fresh, claim))
+    assert "今天有哪些待办？" in prompt
+    assert "质保支出不确定" not in prompt and "000001.SZ" not in prompt
+    assert original["metadata"]["discovery_study"] not in prompt
+    assert fresh.snapshot(bid)["messages"][0] == original

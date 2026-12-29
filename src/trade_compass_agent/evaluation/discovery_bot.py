@@ -67,6 +67,8 @@ def _release(state, cause):
 class BotDiscovery:
     """Explicit registration only. No publication unless opted in by the local worker."""
 
+    recoverable = frozenset({"uncertain", "execution_failed", "incomplete", "model_limited"})
+
     def __init__(self, service, bot_id, plan: Plan, *, factory=create_chat_client, settings_revision=None):
         self.settings_revision = settings_revision
         self.notify = True
@@ -161,22 +163,38 @@ class BotDiscovery:
         with self.service.connect(write=True) as db:
             self._book(db).control(revoke=True)
 
-    def retire_unstarted(self, db, book):
+    def reconcile_pending(self, db, book, bot):
         """Recheck the observation clock at reservation, including cached ready lanes."""
         if self.settings_revision is None or not self.native_research or not self.settings_current(db):
             return False
         from trade_compass_agent.bots import discovery as worker
         current = worker.datetime.now(worker.shadow.ZONE)
         with book._transaction() as state:
-            if (worker.phase(state) != "pending" or state.get("native_checkpoint")
-                    or (self.is_stopping and self.is_stopping())):
+            if worker.phase(state) != "pending" or (self.is_stopping and self.is_stopping()):
                 return False
             day = self.plan.sessions[state["index"]]
+            key = f"new/@market/{day}"
+            topic = state["topics"][key]
+            checkpoint = state.get("native_checkpoint")
+            if checkpoint or topic.get("deferred") or "native_resume" in topic["pending"]:
+                # Owner approval and admission may be separated by a restart,
+                # a scope change or a new close. Preserve evidence for review.
+                from trade_compass_agent.evaluation.discovery_sources import latest_close
+                expired = self.live_web and day != latest_close()
+                if checkpoint:
+                    valid = checkpoint.get("topic") == key and self.workspace_matches(
+                        state, checkpoint, bot, str(day), scope=self._scope(),
+                        independent_review=self.independent_review, live_web=self.live_web)
+                else:
+                    valid = "native_resume" not in topic["pending"]
+                if valid and not expired:
+                    return False
+                _done(topic, "incomplete")
+                _log(state, key, "resume_invalidated", cause="expired" if expired else "scope_changed")
+                return True
             following = worker.next_trading_day(day)
             if current.date() < following or (current.date() == following and current.hour < 19):
                 return False
-            key = f"new/@market/{day}"
-            topic = state["topics"][key]
             if (topic["pending"] != ["market"] or topic["used"] or topic.get("deferred") or topic["status"] != "open"
                     or state["frontier"]["day"] != str(day)):
                 return False
@@ -189,7 +207,7 @@ class BotDiscovery:
         if (not self.settings_current(db) or not self.authorized(bot) or not config or config.llm.provider != "codex" or not config.llm.model):
             return None
         book = self._book(db)
-        if self.retire_unstarted(db, book):
+        if self.reconcile_pending(db, book, bot):
             return None
         result = book.claim(daily=self.settings_revision is not None)
         if not result:
@@ -304,7 +322,7 @@ class BotDiscovery:
             raise ValueError("当前没有可安全恢复的原生研究。")
         self._verify_workspace(state, cp, bot, day)
         topic = state["topics"][cp["topic"]]
-        if topic["status"] not in ("uncertain", "execution_failed", "incomplete") or topic.get("taken_over"):
+        if topic["status"] not in self.recoverable or topic.get("taken_over"):
             raise ValueError("研究状态不允许恢复。")
         topic["status"] = "open"
         _due(topic, "native_resume")

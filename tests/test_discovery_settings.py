@@ -755,3 +755,84 @@ def test_older_calendar_can_reopen_a_new_book_but_cannot_replace_its_sealed_date
         daily.discovery_book.update(db, args.bot_id, state)
     with pytest.raises(ValueError, match="不匹配"):
         worker.bind(svc, cfg, old)
+
+
+@pytest.mark.parametrize("case", ["scope", "web_expired", "limited_resume", "limited_end"])
+def test_managed_pending_work_remains_recoverable_across_restart(tmp_path, monkeypatch, case):
+    from datetime import datetime, timedelta, timezone
+
+    from trade_compass_agent.bots import store
+    from trade_compass_agent.evaluation import discovery_sources
+    from trade_compass_agent.runtime.exceptions import ModelRateLimited
+
+    svc, cfg, args = setup(tmp_path)
+    bid = args.bot_id
+    at(monkeypatch, args.start)
+    clock = [datetime.now(timezone.utc)]
+    latest = [args.start]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    monkeypatch.setattr(store, "datetime", Clock)
+    monkeypatch.setattr(discovery_sources, "latest_close", lambda: latest[0])
+    limited = case.startswith("limited")
+    daily.configure(svc, cfg, bid, change(live_web=case == "web_expired"))
+
+    def interrupt(_):
+        if limited and len(calls) <= 2:
+            raise ModelRateLimited(clock[0] + timedelta(minutes=3), provider="codex", model="test")
+        if not limited and len(calls) == 1:
+            raise RuntimeError("interrupted after one receipt")
+
+    calls = mock_research(monkeypatch, interrupt)
+
+    def restart():
+        sup = BotSupervisor(cfg, automatic=False, research_automatic=True)
+        try:
+            cycle(sup)
+        finally:
+            sup.stop()
+        return daily.view(svc, cfg, bid)
+
+    def resolve(view, action):
+        return daily.recover(svc, cfg, bid, daily.Recovery(
+            request_id=uuid4().hex, action=action, expected_revision=view["revision"],
+            observation=view["recovery"]["observation"]))
+
+    first = restart()
+    assert len(calls) == 1
+    if limited:
+        assert first["retry_at"]
+        restart()
+        assert len(calls) == 1
+        clock[0] += timedelta(minutes=4)
+        restart()
+        assert len(calls) == 2
+        clock[0] += timedelta(minutes=4)
+    else:
+        resolve(first, "resume")
+        if case == "scope":
+            daily.configure(svc, cfg, bid, change(version=1, independent_review=True))
+        else:
+            latest[0] = args.end
+            at(monkeypatch, args.end)
+    current = restart()
+    assert current["stage"] == "incomplete" and current["recovery"], current["stage"]
+    assert current["recovery"]["can_resume"] == limited
+    assert current["recovery"]["saved"] >= 1
+    assert not svc.snapshot(bid)["messages"]
+    assert not worker.history(svc, bid)["native_reports"]
+    assert len(calls) == (2 if limited else 1)
+    if case == "limited_resume":
+        resolve(current, "resume")
+        assert restart()["stage"] == "stopped"
+        assert len(calls) == 3
+        return
+    resolve(current, "end")
+    latest[0] = args.end
+    at(monkeypatch, args.end)
+    assert restart()["stage"] == "stopped"
+    assert [r["day"] for r in worker.history(svc, bid)["native_reports"]] == [str(args.end)]

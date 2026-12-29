@@ -1107,8 +1107,16 @@ def test_native_control_by_chat_across_restart(tmp_path, monkeypatch):
             assert kwargs["require_complete"]
             return dict(kind=intent)
         monkeypatch.setattr(ex, "_review_user_request", review)
-        ex.execute(fresh.claim("coordinate", config=cfg))
-        assert seen and seen[0]["用户本轮"] == text
+        from trade_compass_agent.bots.context import BotRuntimeContext
+        from trade_compass_agent.bots.runtime import build_prompt
+
+        claim = fresh.claim("coordinate", config=cfg)
+        if uid == "resume":
+            assert claim["event"]["payload"]["followup_target"]["hypothesis"] == "盈利分歧"
+            prompt = build_prompt(BotRuntimeContext(fresh, claim))
+            assert text in prompt and "followup_target" not in prompt and "盈利分歧" not in prompt
+        ex.execute(claim)
+        assert seen == [{"用户本轮": text}]
         assert client.post(path+"/messages", json=payload).json() == res.json()
         assert not fresh.claim("coordinate", config=cfg)
         message = client.get(path+"/messages").json()[-1]

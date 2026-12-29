@@ -377,10 +377,15 @@ def build_prompt(context: BotRuntimeContext, checkpoint=None):
         event = {**event, "payload": {k: event["payload"][k] for k in (
             "taint", "source_ids", "responsibility_id", "due_at", "observed_at", "market_phase",
         ) if k in event["payload"]}}
+    if event and "followup_target" in event["payload"]:
+        event = {**event, "payload": {k: v for k, v in event["payload"].items() if k != "followup_target"}}
     recent = [
         {**message, "content": "[已有研究结果，可通过成果记录查看]"}
         if (message.get("metadata") or {}).get("taint") == "external" else message
         for message in view["messages"][-30:]
+        # Publication grants display, not reuse. Even series metadata can
+        # contain findings. Only the scoped handoff below may supply evidence.
+        if not {"discovery_study", "controlled_followup"}.intersection(message.get("metadata") or {})
     ]
     # An approved handoff is supplied separately through the claimed inputs, never the Bot-wide catalog.
     source_references = [{"id": s["id"], "media_type": s["media_type"], "collection": s["collection"]}
