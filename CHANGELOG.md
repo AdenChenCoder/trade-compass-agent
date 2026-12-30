@@ -4,14 +4,12 @@ This project follows [Semantic Versioning](https://semver.org/) and records user
 
 ## [Unreleased]
 
-- Opt into daily research for individual Bots. They can investigate market
-  developments while you work, revisit earlier findings and post updates or
-  corrections in the main conversation. Pause or take over a follow-up.
-- Compare holdings with alternatives after granting read-only access and
-  approving symbol sharing. Optional account constraints stay on this device.
-- Use the Shanghai Stock Exchange annual holiday schedule for trading-day
-  jobs and Bot reviews. Missing years are checked automatically. The job list
-  warns when the scheduler has to estimate trading days from weekdays.
+## [0.6.0rc4] - 2026-12-30
+
+- This recovery build keeps ordinary Bot scheduling, chat history, research
+  decisions, permissions and notification links available while the daily
+  research scheduler is offline. Existing settings are retained. Review them
+  before switching back to the full version.
 
 ## [0.5.24] - 2026-12-04
 

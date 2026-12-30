@@ -112,12 +112,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 set_active_scheduler(scheduler)
                 logger.info("Scheduler started via lifespan")
 
-            from trade_compass_agent.bots.runtime import BotSupervisor
-            research_enabled = os.getenv("TRADE_COMPASS_BOT_RESEARCH_SCHEDULER", "").lower() in {"1", "true", "yes"}
-            bot_supervisor = BotSupervisor(config, automatic=not skip, research_automatic=research_enabled)
-            binding = os.getenv("TRADE_COMPASS_NATIVE_DISCOVERY")
-            if binding and bot_supervisor.research_automatic:
-                bot_supervisor.enable_native(binding)
+            from trade_compass_agent.bots.continuity import ContinuitySupervisor
+
+            bot_supervisor = ContinuitySupervisor(config, automatic=not skip)
             app.state.bot_supervisor = bot_supervisor
             bot_supervisor.start()
             stack.callback(bot_supervisor.stop)
