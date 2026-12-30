@@ -4,6 +4,8 @@ This project follows [Semantic Versioning](https://semver.org/) and records user
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
 - Opt into daily research for individual Bots. They can investigate market
   developments while you work, revisit earlier findings and post updates or
   corrections in the main conversation. Pause or take over a follow-up.
