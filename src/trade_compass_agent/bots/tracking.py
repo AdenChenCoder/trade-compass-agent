@@ -123,12 +123,27 @@ def release(service, db, row, trigger, stamp):
     if work["state"] not in {"waiting_source", "failed"}:
         return
     local = datetime.fromisoformat(stamp).astimezone(SHANGHAI)
+    plan = context(work_plan(db, work)) or {}
+    interval = plan.get("interval_sessions", 1)
+    # A new notice can also invalidate an intervening day of a multi-session review.
+    # Count from the last actual review (or registration), retaining the local review time.
+    if interval > 1 or not is_trading_day(datetime.fromisoformat(due).astimezone(SHANGHAI).date()):
+        previous = db.execute(
+            "SELECT created_at FROM bot_events WHERE bot_id=? AND kind='research_review_due' "
+            "AND json_extract(payload,'$.work_id')=? ORDER BY seq DESC LIMIT 1",
+            (row["bot_id"], work["id"]),
+        ).fetchone()
+        anchor = (datetime.fromisoformat(previous[0]).astimezone(SHANGHAI).replace(hour=23, minute=59).isoformat()
+                  if previous else row["created_at"])
+        due = next_review(trigger, anchor, interval)
+        if datetime.fromisoformat(due) > datetime.fromisoformat(stamp):
+            db.execute("UPDATE bot_triggers SET next_due_at=? WHERE id=?", (due, row["id"]))
+            return
     if not is_trading_day(local.date()):
         return
-    plan = context(work_plan(db, work)) or {}
     # Start the next interval from the actual review day, also after downtime.
     anchor = local.replace(hour=23, minute=59).isoformat()
-    next_due = next_review(trigger, anchor, plan.get("interval_sessions", 1))
+    next_due = next_review(trigger, anchor, interval)
     db.execute("UPDATE bot_triggers SET next_due_at=? WHERE id=?", (next_due, row["id"]))
     work.update(state="queued", revision=work["revision"] + 1, continuation_count=0, updated_at=stamp)
     db.execute("UPDATE bot_work_items SET state='queued',revision=?,continuation_count=0,updated_at=? WHERE id=?",

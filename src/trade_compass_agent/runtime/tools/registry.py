@@ -505,7 +505,7 @@ BASE_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_institute_recommend",
-            "description": "Get institutional buy/hold/sell recommendations for a stock (机构推荐) — ratings and target prices.",
+            "description": "Get institutional ratings (机构推荐). target_price is empty unless an explicit single price is available.",
             "parameters": {
                 "type": "object",
                 "properties": {

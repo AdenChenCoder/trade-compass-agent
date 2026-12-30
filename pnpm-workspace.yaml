@@ -4,7 +4,7 @@ overrides:
   browserslist: 4.28.7
   nanoid: 3.3.18
   postcss: 8.5.24
-  postcss-selector-parser: 6.1.5
+  postcss-selector-parser: 6.1.6
   # xcode only uses uuid.v4(); v11 retains its CommonJS API and fixes GHSA-w5hq-g745-h8pq.
   "xcode>uuid": 11.1.1
   # Keep rimraf's glob API and use the patched release for GHSA-qxr8-q827-836c.
@@ -14,7 +14,8 @@ overrides:
   # Patch the WebSocket dependency within jsdom's supported major.
   "jsdom>ws": 8.23.1
   # Capacitor already requires Node 22 and uses tar's CommonJS extract API.
-  "@capacitor/cli>tar": 8.0.4
+  "@capacitor/cli>tar": 8.2.3
+  "glob>minimatch": 11.0.25
 allowBuilds:
   esbuild: true
   sharp: true

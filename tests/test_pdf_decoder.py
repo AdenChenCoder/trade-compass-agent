@@ -12,7 +12,7 @@ from trade_compass_agent.runtime.report_quality import report_facts
 from trade_compass_agent.runtime.tools import fetch_url
 
 
-def small_pdf(padding_bytes=0):
+def small_pdf(padding_bytes=0, *, page_count=1):
     """A tiny generated ruled table; no fonts, external files or network required."""
     stream = b"BT /F1 12 Tf 55 635 Td (Metric) Tj 150 0 Td (Value) Tj ET\nBT /F1 12 Tf 55 605 Td (Revenue) Tj 150 0 Td (100) Tj ET\n"
     stream += b"50 650 m 350 650 l S 50 620 m 350 620 l S 50 590 m 350 590 l S 50 590 m 50 650 l S 200 590 m 200 650 l S 350 590 m 350 650 l S\n"
@@ -23,6 +23,10 @@ def small_pdf(padding_bytes=0):
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"endstream",
     ]
+    if page_count > 1:
+        kids = " ".join(f"{n} 0 R" for n in [3, *range(6, 5 + page_count)])
+        objects[1] = f"<< /Type /Pages /Kids [{kids}] /Count {page_count} >>".encode()
+        objects.extend([objects[2]] * (page_count - 1))
     if padding_bytes:
         objects.append(f"<< /Length {padding_bytes} >>\nstream\n".encode() + b" " * padding_bytes + b"\nendstream")
     result, offsets = b"%PDF-1.4\n", [0]
@@ -130,3 +134,31 @@ def test_pdf_worker_does_not_accept_evidence_for_a_different_input(monkeypatch):
                         lambda *a, **kw: actual([sys.executable, "-c", worker], **kw))
     body = small_pdf()
     assert pdf_evidence.extract_pdf(body) == pdf_evidence.unavailable("parser_input_mismatch", body)
+
+
+def test_larger_public_disclosure_is_separate_from_ordinary_and_user_documents():
+    body = small_pdf(pdf_evidence.MAX_PDF_INPUT_BYTES + 1)
+    assert pdf_evidence.extract_pdf(body)["limitations"] == ["input_size_limit"]
+    parsed = pdf_evidence.extract_pdf(body, public_filing=True)
+    assert parsed["status"] == "extracted" and parsed["sha256"] == hashlib.sha256(body).hexdigest()
+    assert parsed["pages"][0]["tables"][0]["rows"][1] == ["Revenue", "100"]
+    assert pdf_evidence.extract_pdf(b" " * (pdf_evidence.PUBLIC_FILING_BYTES+1),
+                                    public_filing=True)["limitations"] == ["input_size_limit"]
+    for wrong in (0, -1, True, 1.5):
+        with pytest.raises(ValueError):
+            pdf_evidence.extract_pdf(body, public_filing=True, page_number=wrong)
+    with pytest.raises(ValueError):
+        pdf_evidence.extract_pdf(body, page_number=1)
+    assert pdf_evidence.extract_pdf(body, public_filing=True, page_number=1)["pages"] == parsed["pages"]
+    assert pdf_evidence.extract_pdf(body, public_filing=True, page_number=2)["status"] == "unavailable"
+
+
+def test_public_filing_worker_keeps_absolute_page_after_first_batch():
+    body = small_pdf(page_count=23)
+    initial = pdf_evidence.extract_pdf(body, public_filing=True)
+    assert initial["status"] == "partial" and initial["page_count"] == 23
+    assert initial["pages"][-1]["page"] == pdf_evidence.MAX_PAGES
+    later = pdf_evidence.extract_pdf(body, public_filing=True, page_number=22)
+    assert later["sha256"] == initial["sha256"] and later["page_count"] == 23
+    assert later["limitations"] == ["page_limit"]
+    assert later["pages"] == [dict(initial["pages"][0], page=22)]

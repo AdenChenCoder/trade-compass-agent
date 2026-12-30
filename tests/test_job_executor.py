@@ -191,6 +191,49 @@ def test_job_timeout_waits_for_worker_exit_before_terminal_status(tmp_path, monk
     asyncio.run(run())
 
 
+def test_deadline_allows_workflow_to_publish_its_timeout_record(tmp_path, monkeypatch):
+    """A nested step can consume its cleanup grace before its owner closes the trace."""
+    import json
+    import time
+    from dataclasses import replace
+    from trade_compass_agent.runtime.workflows import engine
+
+    config = AppConfig(data_dir=tmp_path / "data", memory_dir=tmp_path / "memory")
+    store = SqliteRunStore(config.data_dir / "scheduler.db")
+    stack = engine.MarketStack.from_config(config)
+    manifest = replace(engine.load_workflow_asset(engine.BUILTIN_WORKFLOW_DIR / "postmarket_archive/workflow.yaml"),
+                       timeout_seconds=30)
+    job = JobDefinition(id="timeout_record", name="timeout", description="", schedule="",
+                        workflow_id=manifest.id, trading_day_only=False, timeout_seconds=.1)
+    completed = threading.Event()
+    publish = engine._persist_run_record
+
+    def delayed(context, record):
+        # Simulate the last step winding down followed by the durable record write.
+        time.sleep(.13)
+        path = publish(context, record)
+        completed.set()
+        return path
+
+    def controlled(_id, inputs, **kwargs):
+        def step(*args, **options):
+            assert kwargs["cancel_event"].wait(2)
+
+        monkeypatch.setattr(engine, "_execute_steps_once", step)
+        return engine.run_workflow_asset(manifest, inputs, stack=stack, **kwargs)
+
+    monkeypatch.setattr(engine, "_persist_run_record", delayed)
+    monkeypatch.setattr(engine, "run_workflow_asset_by_id", controlled)
+    try:
+        run = asyncio.run(JobExecutor(config, store).execute(job, trigger="api"))
+        assert run.status == store.get_run(run.id).status == "timed_out"
+        assert completed.is_set()
+        record = json.loads((config.data_dir / "workflow_runs" / run.id / "run.json").read_text())
+        assert record["run_id"] == run.id and record["status"] == "timed_out"
+    finally:
+        assert completed.wait(2)
+
+
 def test_l5_screener_returns_structured_signals_and_summary(tmp_path, monkeypatch):
     def fake_run_specialist(stack, specialist_id, task, *, config=None, on_event=None):
         assert specialist_id == "screener"

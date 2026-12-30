@@ -239,16 +239,48 @@ def _amount_value(match, family):
     return value.replace(",", ""), units
 
 
+def _amount(document, family):
+    amounts = {value: passage for match, passage in _passages(document, _AMOUNTS[family])
+               if (value := _amount_value(match, family)) is not None}
+    if len(amounts) == 1:
+        (value, units), evidence = next(iter(amounts.items()))
+        return {"value": value, "per_shares": units, **evidence}
+
+
+def _issuer_header(page, security, family):
+    header = "\n".join((page.get("text") or "").splitlines()[:5])
+    if (len(header) <= 500 and set(_HEADER.findall(_compact(header))) == {security[:6]}
+            and _TITLES[family].search(_compact(header))):
+        return header
+
+
+def dividend_terms(document, security):
+    """Extract a complete set of terms from an already parsed implementation notice."""
+    if document.get("status") != "extracted" or document.get("limitations"):
+        return
+    pages = document.get("pages")
+    if not pages or pages[0].get("page") != 1 or not _issuer_header(pages[0], security, "dividend"):
+        return
+    record = _body_dates(document, "dividend_record")
+    ex = _body_dates(document, "dividend_ex")
+    amount = _amount(document, "dividend")
+    if len(record) != 1 or len(ex) != 1 or not amount:
+        return
+    r, e = next(iter(record)), next(iter(ex))
+    if r < e:
+        return dict(record=r, ex=e, amount=amount["value"], per_shares=amount["per_shares"],
+                    record_page=record[r]["page"], ex_page=ex[e]["page"], amount_page=amount["page"])
+
+
 def _details(document, notice, kind, event_day):
     if not document or document.get("status") not in {"extracted", "partial"}:
         return {"state": "unreadable"}
     pages = document.get("pages", [])
     if not pages or pages[0].get("page") != 1:
         return {"state": "unreadable"}
-    header = "\n".join((pages[0].get("text") or "").splitlines()[:5])
     family = KINDS[kind]
-    if (set(_HEADER.findall(_compact(header))) != {notice.security[:6]} or not _TITLES[family].search(_compact(header))
-            or len(header) > 500):
+    header = _issuer_header(pages[0], notice.security, family)
+    if not header:
         return {"state": "unmatched_date"}
     dates = _body_dates(document, kind)
     if len(dates) > 1 or (dates and event_day not in dates):
@@ -258,11 +290,8 @@ def _details(document, notice, kind, event_day):
     receipt = {"state": "confirmed", "security": notice.security, "kind": kind, "day": event_day,
                "notice_id": notice.id, "published_on": notice.day, "url": notice.url, "sha256": document["sha256"],
                "header": header, "date_evidence": dates[event_day]}
-    amounts = {value: passage for match, passage in _passages(document, _AMOUNTS[family])
-               if (value := _amount_value(match, family)) is not None}
-    if len(amounts) == 1:
-        (value, units), evidence = next(iter(amounts.items()))
-        receipt["amount"] = {"value": value, "per_shares": units, **evidence}
+    if amount := _amount(document, family):
+        receipt["amount"] = amount
     return receipt
 
 

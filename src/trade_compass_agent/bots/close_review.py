@@ -52,7 +52,7 @@ def schedule(service, db, stamp: str) -> None:
             continue
         due = datetime.fromisoformat(row["next_due_at"]).astimezone(SHANGHAI).date()
         rid = row["id"]
-        if due < today:
+        if due < today and is_trading_day(due):
             db.execute(
                 """INSERT OR IGNORE INTO bot_close_checks(responsibility_id,responsibility_revision,day,state,started_at)
                    VALUES(?,?,?,'missed',?)""", (rid, row["revision"], str(due), stamp),

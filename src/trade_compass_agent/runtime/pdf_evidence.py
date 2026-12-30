@@ -18,18 +18,27 @@ MAX_PAGES = 20
 MAX_TABLES = 60
 MAX_CELLS = 4000
 MAX_PDF_INPUT_BYTES = 2 * 1024 * 1024
+PUBLIC_FILING_BYTES = 8 * 1024 * 1024
 PARSER_SECONDS = 30
 
 
-def extract_pdf(body: bytes, *, max_chars: int = 30000) -> dict:
+def extract_pdf(body: bytes, *, max_chars: int = 30000, public_filing: bool = False,
+                page_number: int | None = None) -> dict:
     """Keep parser CPU and pipe I/O within the caller's cancellation/deadline."""
     from trade_compass_agent.llm.providers import check_execution_active
 
     check_execution_active()
-    if len(body) > MAX_PDF_INPUT_BYTES:
+    if page_number is not None and (public_filing is not True or type(page_number) is not int or page_number < 1):
+        raise ValueError("Invalid public filing page")
+    if len(body) > (PUBLIC_FILING_BYTES if public_filing is True else MAX_PDF_INPUT_BYTES):
         return unavailable("input_size_limit", body)
+    args = [sys.executable, "-m", __name__, str(max_chars)]
+    if public_filing is True:
+        args.append("public-filing")
+        if page_number is not None:
+            args.append(str(page_number))
     process = subprocess.Popen(
-        [sys.executable, "-m", __name__, str(max_chars)], stdin=subprocess.PIPE,
+        args, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
@@ -117,7 +126,7 @@ def table_text_lines(page):
     return result
 
 
-def extract_in_process(body: bytes, max_chars=30000) -> dict:
+def extract_in_process(body: bytes, max_chars=30000, *, page_number=None) -> dict:
     """Worker-only entry point; production callers use the bounded subprocess."""
     import pdfplumber
 
@@ -128,7 +137,13 @@ def extract_in_process(body: bytes, max_chars=30000) -> dict:
     try:
         with pdfplumber.open(io.BytesIO(body)) as document:
             result["page_count"] = len(document.pages)
-            for index, page in enumerate(document.pages[:MAX_PAGES]):
+            start, count = 0, MAX_PAGES
+            if page_number is not None:
+                if type(page_number) is not int or not 1 <= page_number <= result["page_count"]:
+                    return unavailable("page_out_of_range", body)
+                start, count = page_number - 1, 1
+                result["max_pages"] = count
+            for index, page in enumerate(document.pages[start:start+count], start):
                 text = page.extract_text() or ""
                 if len(text) > remaining:
                     result["limitations"].append("text_limit")
@@ -158,7 +173,7 @@ def extract_in_process(body: bytes, max_chars=30000) -> dict:
                         "context_before": context})
                     previous_bottom = table.bbox[3]
                 result["pages"].append(record)
-            if len(document.pages) > MAX_PAGES:
+            if len(document.pages) > count:
                 result["limitations"].append("page_limit")
     except Exception as exc:
         return unavailable("encrypted_pdf" if "password" in type(exc).__name__.lower() else "invalid_pdf", body)
@@ -173,12 +188,15 @@ def extract_in_process(body: bytes, max_chars=30000) -> dict:
 
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
-    document = sys.stdin.buffer.read(MAX_PDF_INPUT_BYTES + 1)
+    public_filing = sys.argv[2:3] == ["public-filing"]
+    limit = PUBLIC_FILING_BYTES if public_filing else MAX_PDF_INPUT_BYTES
+    document = sys.stdin.buffer.read(limit + 1)
     try:
-        if len(document) > MAX_PDF_INPUT_BYTES:
+        if len(document) > limit:
             output = unavailable("input_size_limit", document)
         else:
-            output = extract_in_process(document, int(sys.argv[1]))
+            requested = int(sys.argv[3]) if public_filing and len(sys.argv) > 3 else None
+            output = extract_in_process(document, int(sys.argv[1]), page_number=requested)
     except Exception:
         output = unavailable("parser_failed", document)
     sys.stdout.write(json.dumps(output, ensure_ascii=False))

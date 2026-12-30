@@ -169,7 +169,8 @@ def patch_requests_default_timeout(default_timeout: float = 8.0) -> None:
 
 def run_with_timeout(func: Callable[[], T], timeout: float, description: str, *,
                      is_cancelled: Callable[[], bool] | None = None,
-                     on_timeout: Callable[[], None] | None = None) -> T:
+                     on_timeout: Callable[[], None] | None = None,
+                     cleanup_seconds: float = .1) -> T:
     """Bound caller wait time; the callable must bound its own network requests.
 
     Python cannot stop the daemon worker when the caller's deadline expires.
@@ -205,7 +206,7 @@ def run_with_timeout(func: Callable[[], T], timeout: float, description: str, *,
         if _drain_timeout_workers.get():
             # Python cannot terminate a thread. Commit guards must reject late
             # writes; waiting forever here would prevent a visible failure state.
-            worker.join(.1)
+            worker.join(cleanup_seconds)
         raise TimeoutError(f"{description} timed out after {timeout:.0f}s")
     succeeded, value = outcome.get_nowait()
     if succeeded:

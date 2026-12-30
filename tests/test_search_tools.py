@@ -534,21 +534,21 @@ class TestIndustryBoards:
         assert result["boards"] == []
 
 
+def analyst_response(*rows):
+    reply = MagicMock()
+    reply.__enter__.return_value = reply
+    reply.status_code = 200
+    items = [dict({"stockCode": "600519", "market": "SHANGHAI"}, **row) for row in rows]
+    body = dict(data=items, hits=len(items), size=len(items), pageNo=1, TotalPage=int(bool(items)))
+    reply.iter_content.return_value = [json.dumps(body).encode()]
+    reply.json.return_value = body
+    return reply
+
+
 class TestResearchReports:
     def test_returns_reports(self):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = {
-            "data": [
-                {
-                    "title": "茅台2024年报点评：业绩稳健增长",
-                    "orgSName": "中信证券",
-                    "researcher": "张三",
-                    "publishDate": "2024-03-18",
-                    "emRatingName": "买入",
-                },
-            ]
-        }
+        mock_resp = analyst_response(dict(title="茅台2024年报点评：业绩稳健增长", orgSName="中信证券",
+                                           researcher="张三", publishDate="2024-03-18", emRatingName="买入"))
 
         with patch("requests.get", return_value=mock_resp):
             result = json.loads(tool_search_research_reports(symbol="600519", limit=5))
@@ -567,14 +567,12 @@ class TestResearchReports:
 
 class TestInstituteRecommend:
     def test_returns_recommendations(self):
-        mock_resp = MagicMock()
-        mock_resp.raise_for_status = MagicMock()
-        mock_resp.json.return_value = {
-            "data": [
-                {"orgSName": "中信证券", "emRatingName": "买入", "predictThisYearEps": "2100", "publishDate": "2024-03-15", "title": "茅台点评"},
-                {"orgSName": "国泰君安", "emRatingName": "增持", "predictThisYearEps": "1980", "publishDate": "2024-03-10", "title": "茅台调研"},
-            ]
-        }
+        mock_resp = analyst_response(
+            dict(orgSName="中信证券", emRatingName="买入", predictThisYearEps="74.1", publishDate="2024-03-15",
+                 indvAimPriceT="2100.00", indvAimPriceL=2100, title="茅台点评"),
+            dict(orgSName="国泰君安", emRatingName="增持", predictThisYearEps="73.5", publishDate="2024-03-10",
+                 title="茅台调研"),
+        )
 
         with patch("requests.get", return_value=mock_resp):
             result = json.loads(tool_search_institute_recommend(symbol="600519", limit=5))
@@ -583,6 +581,29 @@ class TestInstituteRecommend:
         assert result["count"] == 2
         assert result["recommendations"][0]["org"] == "中信证券"
         assert result["recommendations"][0]["rating"] == "买入"
+        assert [item["target_price"] for item in result["recommendations"]] == ["2100.00", ""]
+
+    @pytest.mark.parametrize("upper,lower", [
+        ("86", "76"), (None, "23"), (0, 0), (True, True), ("-1", "-1"), ("NaN", "NaN"), ("inf", "inf"),
+    ])
+    def test_uncertain_target_is_not_a_point_quote_or_eps(self, upper, lower):
+        reply = analyst_response(dict(indvAimPriceT=upper, indvAimPriceL=lower, predictThisYearEps="1.23"))
+        with patch("requests.get", return_value=reply) as get:
+            output = json.loads(tool_search_institute_recommend(symbol="600519.SH"))
+        assert output["recommendations"][0]["target_price"] == ""
+        assert get.call_args.kwargs["params"]["code"] == "600519"
+
+    @pytest.mark.parametrize("call,key", [
+        (tool_search_institute_recommend, "recommendations"), (tool_search_research_reports, "reports"),
+    ])
+    @pytest.mark.parametrize("change", [dict(market="SHENZHEN"), dict(stockCode="600520"), dict(stockCode=None)])
+    def test_mismatched_issuer_is_not_a_rating_or_an_empty_result(self, call, key, change):
+        with patch("requests.get", return_value=analyst_response({}, change)):
+            output = json.loads(call(symbol="sh600519"))
+        assert output[key] == [] and output["error"]
+        with patch("requests.get", return_value=analyst_response()):
+            output = json.loads(call(symbol="sh600519"))
+        assert output == {"symbol": "sh600519", "count": 0, key: []}
 
     def test_returns_empty_on_error(self):
         with patch("requests.get", side_effect=Exception("no data")):

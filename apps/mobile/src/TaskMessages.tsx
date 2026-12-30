@@ -1,10 +1,11 @@
 import { executionLabels } from '../../shared/execution-labels';
+import { researchLinks, type ResearchNotice } from '../../shared/research-notice';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { ReadState } from './ReadState';
 
-export interface Notice { bot_id?: string | null; bot_work_id?: string | null; bot_artifact_id?: string | null; bot_observation_event_id?: string | null; bot_observation_kind?: 'suspension' | null; title: string; message: string; severity: string; task_status?: string | null; research_task_id?: string | null; research_check_id?: string | null }
+export interface Notice extends ResearchNotice { bot_work_id?: string | null; bot_artifact_id?: string | null; bot_observation_event_id?: string | null; bot_observation_kind?: 'suspension' | null; title: string; message: string; severity: string; task_status?: string | null; research_task_id?: string | null; research_check_id?: string | null }
 
 function noticeResult(notice: Notice): { tone: 'error' | 'warning' | ''; label: string } {
   if (notice.task_status === 'failed') return { tone: 'error', label: executionLabels.failed };
@@ -63,6 +64,7 @@ function ResultBadge({ notice }: { notice: Notice }) {
 }
 
 function NoticeDetails({ notice, opener, entry, onReturn, onClose }: { notice: Notice; opener: HTMLButtonElement; entry: string; onReturn: () => void; onClose: () => void }) {
+  const links = researchLinks(notice);
   const dialog = useRef<HTMLDialogElement>(null);
   const dismissalRequested = useRef(false);
   const backdropPressed = useRef(false);
@@ -118,8 +120,9 @@ function NoticeDetails({ notice, opener, entry, onReturn, onClose }: { notice: N
         <button className="icon-button sheet-close" aria-label="关闭详情" autoFocus onClick={dismiss}><Icon name="close" /></button></div>
       <div className="notice-sheet-content" tabIndex={0} aria-label="完整任务消息">
         <h3 className="detail-section-title">完整消息</h3>
-        <Markdown text={notice.message} />
-        {notice.bot_id ? <a className="secondary notice-bot-link" href={`?${new URLSearchParams({
+        {links.length > 1 ? <p className="notice-research-brief">{notice.message}</p> : <Markdown text={notice.message} />}
+        {links.length ? links.map(link => <a key={link.key} className="secondary notice-bot-link"
+          href={`?bot=${notice.bot_id}&${link.query}`}>查看依据 · {link.name}</a>) : notice.bot_id ? <a className="secondary notice-bot-link" href={`?${new URLSearchParams({
           bot: notice.bot_id, ...(notice.bot_observation_event_id ? { observation: notice.bot_observation_event_id } : {}),
         })}`}>{notice.bot_observation_kind === 'suspension' ? '查看停牌依据' : notice.bot_observation_event_id ? '查看公告依据' : '打开 Bot 继续交流'}</a> : null}
       </div>

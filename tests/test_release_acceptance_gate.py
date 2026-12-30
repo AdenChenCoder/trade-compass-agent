@@ -1112,6 +1112,43 @@ def test_delivery_rejects_changes_even_if_all_published_copies_agree(fault):
         MODEL["delivery_evidence"](detail, artifact, receipt, calls, missing=False)
 
 
+def test_native_turn_binds_one_tool_and_original_answer(tmp_path):
+    from types import SimpleNamespace
+
+    detail, artifact, receipt, existing = delivery_fixture()
+    recording = []
+    results = []
+    tool = SimpleNamespace(name="get_bars", arguments='{"symbol":"002415"}')
+
+    def agent(messages, *, tools, execute_tool, **kw):
+        assert kw == {"conversation": "same"} and messages == ["original"]
+        results.append(execute_tool(tool))
+        return SimpleNamespace(provider="codex", model="test", content=existing[-1]["content"], incomplete_reason="")
+
+    client = SimpleNamespace(run_agent=agent, name="codex", model="test")
+    out = tmp_path/"calls.json"
+    run = MODEL["record_native_turn"](client, tool.name, recording, out)
+    options = dict(tools=[{"function": {"name": tool.name}}], execute_tool=lambda _: artifact["receipts"][0]["result"], conversation="same")
+    run(["original"], **options)
+    assert json.loads(out.read_text()) == recording and results == [artifact["receipts"][0]["result"]]
+    assert MODEL["delivery_evidence"](detail, artifact, receipt, recording, missing=False, provider="codex")
+    with pytest.raises(RuntimeError):
+        run(["original"], **options)
+    for changed in [dict(provider="lmstudio"), dict(tool_calls=[]), dict(granted_tools=["trade"]),
+                    dict(incomplete_reason="timeout"), dict(content="edited")]:
+        with pytest.raises(RuntimeError):
+            MODEL["delivery_evidence"](detail, artifact, receipt, [recording[0] | changed],
+                                       missing=False, provider="codex")
+    with pytest.raises(RuntimeError):
+        MODEL["delivery_evidence"](detail, artifact, receipt, recording, missing=False)
+    with pytest.raises(RuntimeError):
+        MODEL["delivery_evidence"](detail, artifact, receipt, existing, missing=False, provider="codex")
+    recording.clear()
+    with pytest.raises(RuntimeError):
+        run(["original"], **(options | {"tools": [{"name": "get_bars"}, {"name": "trade"}]}))
+    assert results == [artifact["receipts"][0]["result"]]
+
+
 def test_frozen_stock_preserves_exchange_and_asset_type():
     matches = MODEL["matches_frozen_stock"]
     for code in ("002415", "000001"):
@@ -1121,3 +1158,50 @@ def test_frozen_stock_preserves_exchange_and_asset_type():
         assert not matches({"symbol": code, "asset_type": "index"}, code)
         assert not matches({"symbol": "600519"}, code)
         assert not matches({"symbol": int(code)}, code)
+
+
+@pytest.mark.parametrize("damage", ["none", "list", "direct", "links", "revoked", "receipt", "prompt"])
+def test_rollback_checks_consumer_history(tmp_path, monkeypatch, damage):
+    from types import SimpleNamespace
+    from test_discovery_settings import change, daily, prepare_native_reminders
+    from trade_compass_agent.bots import discovery_delivery
+    from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
+    from trade_compass_agent.web import agent_api, api, bots_api
+
+    check = runpy.run_path(str(ROOT / "scripts/release_bot_rollback.py"))["projection"]
+    monkeypatch.chdir(tmp_path)
+    svc, cfg, bid, _ = prepare_native_reminders(tmp_path, monkeypatch, "end_of_turn")
+    discovery_delivery.drain(svc, bid, notify=True)
+    monkeypatch.setattr(bots_api, "load_app_config", lambda: cfg)
+    if damage != "revoked":
+        daily.configure(svc, cfg, bid, change(version=1, enabled=False))
+    store = SessionStore(cfg.data_dir / "agent_sessions")
+    session = store.create()
+    store.append(session, SessionMessageRecord(role="user", content="ordinary conversation"))
+    (tmp_path / "ids.json").write_text(json.dumps([session.session_id, bid]))
+    if damage == "none":
+        assert len(check(cfg)["links"]) == 2
+        return
+    if damage == "list":
+        listing = agent_api.list_sessions_payload(store, 100)
+        listing.sessions.append(SimpleNamespace(session_id="bot-" + bid))
+        monkeypatch.setattr(agent_api, "list_sessions_payload", lambda *_: listing)
+    elif damage == "direct":
+        original = agent_api.session_messages_payload
+        monkeypatch.setattr(agent_api, "session_messages_payload", lambda *a: original(
+            store, session.session_id, 10, None))
+    elif damage == "links":
+        notices = api.notifications_payload(cfg, 100)
+        notices[0].bot_research.pop()
+        monkeypatch.setattr(api, "notifications_payload", lambda *_: notices)
+    elif damage == "prompt":
+        from trade_compass_agent.bots import runtime
+        build = runtime.build_prompt
+        message = bots_api.messages(bid)[0]
+        monkeypatch.setattr(runtime, "build_prompt", lambda ctx: build(ctx) + message["metadata"]["discovery_study"])
+    elif damage == "receipt":
+        inbox = bots_api.research_inbox(bid)
+        inbox["native_reviews"][0]["decisions"][0]["delivery"] = "pending"
+        monkeypatch.setattr(bots_api, "research_inbox", lambda _: inbox)
+    with pytest.raises(RuntimeError, match="Bot|revocation"):
+        check(cfg)

@@ -28,6 +28,7 @@ from trade_compass_agent.ops.job_executor import JobExecutor
 from trade_compass_agent.ops.prompt_jobs import PromptJob, PromptJobExecutor, PromptJobStore
 from trade_compass_agent.ops.run_store import SqliteRunStore
 from trade_compass_agent.ops.session_cleanup import sweep_scheduler_sessions
+from trade_compass_agent.ops.trading_calendar import CalendarSync, calendar_root
 from trade_compass_agent.ops.watch_plans import WatchPlanMonitor, WatchPlanStore
 
 logger = logging.getLogger(__name__)
@@ -182,7 +183,8 @@ class TickScheduler:
         """Run admitted work without holding the scheduler's polling thread."""
         def worker():
             try:
-                execute()
+                with calendar_root(self.config.data_dir):
+                    execute()
             except Exception:
                 logger.exception("Failed to execute job %s", name)
             finally:
@@ -286,10 +288,15 @@ class TickScheduler:
 
     def _run_loop(self) -> None:
         stop = self._stop
+        calendar = CalendarSync(self.config.data_dir, stop.is_set)
         try:
             while not stop.is_set():
                 try:
-                    self._tick()
+                    if calendar.data_dir != self.config.data_dir:
+                        calendar = CalendarSync(self.config.data_dir, stop.is_set)
+                    calendar.poll()
+                    if not stop.is_set():
+                        self._tick()
                 except Exception:
                     logger.exception("Tick error")
                 stop.wait(TICK_INTERVAL_SECONDS)
@@ -345,6 +352,10 @@ class TickScheduler:
         self.run_store.reap_orphan_step_runs()
 
     def _tick(self) -> None:
+        with calendar_root(self.config.data_dir):
+            self._tick_jobs()
+
+    def _tick_jobs(self) -> None:
         now = datetime.now()
         self._reap_stale_runs()
         try:
@@ -422,7 +433,8 @@ class TickScheduler:
                 continue
             if (now - slot).total_seconds() > GRACE_WINDOW_SECONDS:
                 continue
-            if pjob.trading_day_only and not _is_trading_day_cached(slot.date()):
+            market_only = pjob.trading_day_only or re.match(r"trading_day\s+", pjob.schedule.strip())
+            if market_only and not _is_trading_day_cached(slot.date()):
                 continue
             if not self._claim_slot(pjob_key, slot_key):
                 continue
@@ -654,7 +666,6 @@ def _compute_prompt_slot(pjob: PromptJob, now: datetime) -> datetime | None:
     return _parse_schedule_slot(pjob.schedule, now)
 
 
-_trading_day_cache: dict[date, bool] = {}
 def _configured_zone(config: AppConfig) -> ZoneInfo | None:
     try:
         return ZoneInfo(config.scheduler.timezone)
@@ -663,14 +674,10 @@ def _configured_zone(config: AppConfig) -> ZoneInfo | None:
         return None
 
 
-_trading_day_cache: dict[str, bool] = {}
-
-
 def _is_trading_day_cached(day: date) -> bool:
-    if day not in _trading_day_cache:
-        from trade_compass_agent.ops.trading_calendar import is_trading_day
-        _trading_day_cache[day] = is_trading_day(day)
-    return _trading_day_cache[day]
+    # Only the verified calendar file is cached. A weekday guess can change mid-run.
+    from trade_compass_agent.ops.trading_calendar import is_trading_day
+    return is_trading_day(day)
 
 
 # ---------------------------------------------------------------------------

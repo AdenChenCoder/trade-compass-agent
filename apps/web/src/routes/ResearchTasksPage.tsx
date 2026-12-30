@@ -67,11 +67,18 @@ function ResearchNotices() {
   return <section className="space-y-2">
     <h2 className="font-medium">最近的研究通知</h2>
     <Card className="divide-y">
-      {query.data.map(row => <Link key={row.check} to={`?task=${row.task}&check=${row.check}`}
-        className="block p-4 [overflow-wrap:anywhere] hover:bg-muted">
-        <span>{row.title}</span>
-        <p className="line-clamp-2 text-sm text-muted-foreground">{row.message}</p>
-      </Link>)}
+      {query.data.map(row => row.links.length === 1
+        ? <Link key={row.links[0].key} to={row.links[0].url}
+            className="block p-4 [overflow-wrap:anywhere] hover:bg-muted">
+            <span>{row.title}</span>
+            <p className="line-clamp-2 text-sm text-muted-foreground">{row.message}</p>
+          </Link>
+        : <div key={row.links[0].key} className="p-4 [overflow-wrap:anywhere]">
+            <span>{row.title}</span>
+            <p className="whitespace-pre-wrap text-sm text-muted-foreground">{row.message}</p>
+            {row.links.map(link => <Link key={link.key} to={link.url}
+              className="mt-2 block text-sm underline">查看依据 · {link.label}</Link>)}
+          </div>)}
     </Card>
   </section>;
 }

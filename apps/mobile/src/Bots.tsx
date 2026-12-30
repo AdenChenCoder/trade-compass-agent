@@ -6,6 +6,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { api, browserBotAttachments, RequestError } from './native';
 import { Markdown, type ReportRun } from './Markdown';
 import { Icon } from './Icon';
+import { BotDiscovery, type StudyTarget } from './BotDiscovery';
+import { researchTarget as targetFromNotice } from '../../shared/research-notice';
 import { BotRunReport } from './BotRunReport';
 import { BotAttentionCard, BotConditionalOrders, BotConversationAttention, BotDelegationReceipt, LabSummary } from '../../shared/BotAttentionCard';
 import { BotLiveActivity } from '../../shared/BotLiveActivity';
@@ -22,6 +24,7 @@ import { latestTimestampMs, sortByRecency } from '../../shared/recency';
 import { botAttachmentAccept, botAttachmentLimit, readBotAttachments } from '../../shared/bot-attachments';
 import {
   attentionAnchor,
+  conversationWarnings,
   focusAttention,
   isConversationAttention,
   latestQuestion,
@@ -33,6 +36,7 @@ import {
   type BotNotificationTarget,
   type Lab,
 } from '../../shared/bot-attention';
+import { BotResearchSeries } from '../../shared/BotResearchSeries';
 import '../../shared/bot-attention.css';
 import type { Bot, Snapshot } from '../../web/src/lib/bot-api';
 import {
@@ -223,11 +227,15 @@ function MobileBot({
   onTargetOpened: () => void;
   onReceiptRequest: (request: { botId: string; requestId: string } | null) => void;
 }) {
+  const [researchTarget, setResearchTarget] = useState<StudyTarget | undefined>(() => {
+    const params = new URLSearchParams(location.search);
+    return params.get('bot') === view.bot.id && !params.has('observation') ? targetFromNotice(params) : undefined;
+  });
   const [observation, setObservation] = useState(() => new URLSearchParams(location.search).get('observation'));
   const [observationDuty, setObservationDuty] = useState<{ id: string; title: string }>();
   const [whySelection, setWhySelection] = useState<WhySelection>();
-  const [tab, setTab] = useState(observation ? 'observations' : 'work');
-  const [drawer, setDrawer] = useState(Boolean(observation));
+  const [tab, setTab] = useState(observation ? 'observations' : researchTarget ? 'artifacts' : 'work');
+  const [drawer, setDrawer] = useState(Boolean(observation || researchTarget));
   const [approvalTarget, setApprovalTarget] = useState<string | null>(null);
   const returnControl = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
@@ -268,6 +276,9 @@ function MobileBot({
   const [rejectedReply, setRejectedReply] = useState<string>();
   const draftLifetime = useRef<object | null>(null);
   const [artifactId, setArtifactId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!drawer || tab !== 'artifacts' || artifactId) setResearchTarget(undefined);
+  }, [drawer, tab, artifactId]);
   const [artifactFromWork, setArtifactFromWork] = useState(false);
   const readingWorkArtifact = tab === 'observations' && whySelection?.kind === 'work' && artifactFromWork && Boolean(artifactId);
   const [artifact, setArtifact] = useState<{
@@ -281,6 +292,20 @@ function MobileBot({
   const [attempt, setAttempt] = useState(0);
   const latestMessage = view.messages.at(-1)?.message_id;
   const entries = timeline(view.messages, view.attentions);
+  function researchLink(message: (typeof view.messages)[number]) {
+    const study = message.metadata?.discovery_study;
+    if (!view.has_discovery || message.role !== 'assistant' || !study) return null;
+    return (
+      <button type="button" className="mobile-bot-artifact-card" onClick={() => {
+        setResearchTarget({ id: study, decision: message.message_id.replace(/^research-/, '') });
+        setArtifactId(null);
+        setTab('artifacts');
+        setDrawer(true);
+      }}>
+        查看研究依据与跟踪<Icon name="chevron" />
+      </button>
+    );
+  }
   const { reply, save: saveReply, reset: resetReply } = useBotQuestionDraft(
     key, draft, attachmentDraft?.sources.length ? undefined : latestQuestion(entries, view.attentions),
   );
@@ -480,7 +505,7 @@ function MobileBot({
   }
 
   async function send(answer?: NonNullable<AttachmentDraft['request']>) {
-    if (sendLock.current || busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
+    if (view.conversation_issue || sendLock.current || busy || readingFiles || !attachmentDraft || view.bot.lifecycle === 'archived') return;
     if (answer ? pendingRequest : !pendingRequest && !draft.trim()) return;
     if (specialistRejected || (pendingRequest && pendingRequest.id === rejectedReply)) return;
     const lifetime = draftLifetime.current;
@@ -792,6 +817,9 @@ function MobileBot({
         />
       ) : null}
 
+      {view.conversation_issue && (
+        <p role="alert" className="notice error mobile-bot-banner">{conversationWarnings[view.conversation_issue]}</p>
+      )}
       <div
         className="mobile-bot-messages"
         aria-label="对话记录"
@@ -801,7 +829,7 @@ function MobileBot({
           follow.current = scrollHeight - scrollTop - clientHeight < 80;
         }}
       >
-        {!view.messages.length && !view.attentions.length ? (
+        {!view.conversation_issue && !view.messages.length && !view.attentions.length ? (
           <div className="empty conversation-welcome mobile-bot-welcome">
             <span className="brand-mark" aria-hidden="true" />
             <h3>今天想研究什么？</h3>
@@ -826,7 +854,7 @@ function MobileBot({
           </div>
         ) : null}
 
-        {entries.map(({ key: itemKey, message, card }) => {
+        {entries.map(({ key: itemKey, message, card, series }) => {
           const notice = card && isConversationAttention(card.kind) ? (
             <BotConversationAttention
               card={card}
@@ -836,7 +864,7 @@ function MobileBot({
               messageText={message?.content}
               workTitle={view.work.find(work => work.id === card.work_id)?.title}
               onOpenObservation={showObservation}
-              choicesDisabled={busy || readingFiles || !attachmentDraft || !!pendingRequest || archived}
+              choicesDisabled={!!view.conversation_issue || busy || readingFiles || !attachmentDraft || !!pendingRequest || archived}
               onReply={choice => void chooseReply(card, choice)}
               answerDelivery={inlineAnswer && answerId === card.id ? {
                 attentionId: card.id, busy, error, rejected: pendingRequest?.id === rejectedReply,
@@ -863,7 +891,12 @@ function MobileBot({
                     {message.role === 'user' && message.metadata?.specialist && !message.content.includes(botMentionText(message.metadata.specialist)) ? (
                       <BotSpecialistLabel specialist={message.metadata.specialist} />
                     ) : null}
-                    {notice ?? <Markdown
+                    {notice ?? (series ? (
+                      <BotResearchSeries messages={series} render={row => <>
+                        <Markdown text={row.content} />
+                        {researchLink(row)}
+                      </>} />
+                    ) : <Markdown
                       text={message.content}
                       reportRun={linkedRun}
                       onOpenReport={setReportRun}
@@ -884,7 +917,7 @@ function MobileBot({
                             }
                           : undefined
                       }
-                    />}
+                    />)}
                     {sourceIds.length ? (
                       <ul className="mobile-bot-attachments" aria-label="已发送附件">
                         {sourceIds.map(id => (
@@ -912,6 +945,7 @@ function MobileBot({
                       <Icon name="chevron" />
                     </button>
                   ) : null}
+                  {!series && researchLink(message)}
                   {message.metadata?.delegation_receipt ? (
                     <BotDelegationReceipt
                       receipt={message.metadata.delegation_receipt}
@@ -1074,7 +1108,7 @@ function MobileBot({
               onClick={() => void editRejectedSpecialist()}>重新选择专员</button>
           ) : <button
             className="primary mobile-bot-send"
-            disabled={busy || readingFiles || !attachmentDraft || (!pendingRequest && !draft.trim()) || archived || inlineAnswer}
+            disabled={!!view.conversation_issue || busy || readingFiles || !attachmentDraft || (!pendingRequest && !draft.trim()) || archived || inlineAnswer}
           >
             {busy ? '正在保存' : '发送'}
           </button>}
@@ -1159,6 +1193,15 @@ function MobileBot({
                           </span>
                         </div>
                         <Markdown text={work.outcome || work.objective} />
+                        {work.discovery_links?.map(link => <button key={link.study_id + '/' + link.revision}
+                          type="button" className="mobile-bot-artifact-card" onClick={() => {
+                            setResearchTarget({ id: link.report_id, decision: link.study_id });
+                            setArtifactId(null);
+                            setTab('artifacts');
+                          }}>
+                          {link.day} · {link.revision !== work.revision ? '原版本判断' : link.pending ? '待附入的判断' : '查看原判断'}
+                          <Icon name="chevron" />
+                        </button>)}
                         {work.has_followup_history ? <BotFollowupReplay workId={work.id} request={request} /> : null}
                         <div className="mobile-bot-card-actions">
                           {artifact ? (
@@ -1300,6 +1343,7 @@ function MobileBot({
                 />
               ) : null}
 
+              {tab === 'artifacts' && !artifactId && view.has_discovery && <BotDiscovery request={request} target={researchTarget} />}
               {tab === 'artifacts' || readingWorkArtifact ? (
                 artifactId ? (
                   <article className="task-card mobile-bot-artifact-reader">
@@ -1353,7 +1397,7 @@ function MobileBot({
                       </button>
                     ))}
                   </div>
-                ) : (
+                ) : view.has_discovery ? null : (
                   <p className="empty">研究成果会保存在这里</p>
                 )
               ) : null}
