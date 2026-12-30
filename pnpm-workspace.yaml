@@ -14,7 +14,8 @@ overrides:
   # Patch the WebSocket dependency within jsdom's supported major.
   "jsdom>ws": 8.23.1
   # Capacitor already requires Node 22 and uses tar's CommonJS extract API.
-  "@capacitor/cli>tar": 8.0.4
+  "@capacitor/cli>tar": 8.2.3
+  "glob>minimatch": 11.0.25
 allowBuilds:
   esbuild: true
   sharp: true
