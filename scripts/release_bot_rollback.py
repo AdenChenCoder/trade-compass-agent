@@ -1,6 +1,7 @@
 """Exercise two installed wheels on a fresh synthetic Bot history, never on a user root."""
 
 import argparse
+import asyncio
 import hashlib
 import json
 import os
@@ -120,6 +121,54 @@ def projection(config):
     return dict(messages=messages, links=links, decisions=decisions, options=settings["options"])
 
 
+async def exercise_service(step, config):
+    """Reproduce an unavailable research runtime, then recover under the same fault."""
+    from unittest.mock import patch
+
+    from fastapi import FastAPI
+    from trade_compass_agent.runtime.session import SessionMessageRecord, SessionStore
+    from trade_compass_agent.web.agent_api import create_session_payload, session_messages_payload
+    from trade_compass_agent.web.app import _lifespan
+
+    module = "trade_compass_agent.bots.discovery_resident"
+    env = dict(TRADE_COMPASS_NO_SCHEDULER="true", TRADE_COMPASS_BOT_RESEARCH_SCHEDULER="true",
+               TRADE_COMPASS_NATIVE_DISCOVERY="{}")
+    app = FastAPI()
+    recovery = step in ("fallback", "restart")
+    fault = step != "return"
+    if not fault:
+        env.pop("TRADE_COMPASS_NATIVE_DISCOVERY")
+    # Each probe runs in a fresh interpreter. Exercise the installed entry point
+    # without fetching a live holiday calendar during the synthetic test.
+    if fault:
+        sys.modules[module] = None
+    with patch.dict(os.environ, env), patch("trade_compass_agent.ops.trading_calendar.CalendarSync.poll"):
+        try:
+            async with _lifespan(app):
+                if step == "candidate":
+                    raise RuntimeError("startup fault was not reproduced")
+                supervisor = app.state.bot_supervisor
+                async with asyncio.timeout(20):
+                    while not supervisor.last_tick and not supervisor.error:
+                        await asyncio.sleep(0.05)
+                status = supervisor.status()
+                if not status["running"] or status["error"] or status["research_automatic"] == recovery:
+                    raise RuntimeError("unexpected supervisor state")
+                store = SessionStore(config.data_dir / "agent_sessions")
+                marker = Path("during-recovery.txt")
+                if step == "fallback":
+                    sid = create_session_payload(store).session_id
+                    store.append(store.get(sid), SessionMessageRecord(role="user", content="during recovery"))
+                    marker.write_text(sid)
+                if "during recovery" not in session_messages_payload(store, marker.read_text(), 10, None).model_dump_json():
+                    raise RuntimeError("history written during recovery unavailable")
+        except ModuleNotFoundError as exc:
+            if step != "candidate" or exc.name != module:
+                raise
+            return "research_import_failed"
+    return "ordinary_service_recovered" if recovery else "full_service_restored"
+
+
 def probe(step, wheel):
     from trade_compass_agent.config import load_app_config
 
@@ -131,8 +180,9 @@ def probe(step, wheel):
         raise RuntimeError("requires isolated Python and disposable roots")
     if step == "candidate":
         seed()
+    startup = asyncio.run(exercise_service(step, config))
     body = json.dumps(projection(config), sort_keys=True, ensure_ascii=False).encode()
-    return dict(step=step, artifact=artifact, history_sha256=hashlib.sha256(body).hexdigest())
+    return dict(step=step, startup=startup, artifact=artifact, history_sha256=hashlib.sha256(body).hexdigest())
 
 
 def run(candidate, fallback_python, fallback, output):

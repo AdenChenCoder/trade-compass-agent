@@ -116,8 +116,17 @@ and the saved revocation. Each interpreter also assembles a new ordinary Bot
 turn on a disposable copy. The new question must reach the prompt without
 the revoked research messages or study identifiers. A conflicting topic on the
 same security must leave the existing study under its original owner. This
-synthetic check does not replace verification
-on a consistent offline copy of the actual state.
+synthetic check does not replace verification on a consistent offline copy
+of the actual state.
+
+The recovery build must start the ordinary service without loading the daily
+research supervisor, even when a native binding is configured. The probe
+makes the resident module unavailable in isolated processes, verifies that
+the full build fails for that specific reason and that the recovery service
+ticks, then writes a new ordinary conversation. The recovery restart and
+the restored full build must both read it. A second version with the same
+startup path fails this check. For an incident affecting shared storage,
+chat execution or authentication, this recovery build is insufficient.
 
 For an incident, disable daily research for the affected Bots first. Check
 pending work and delivery receipts. If a binary rollback is necessary, quiesce
