@@ -1023,7 +1023,11 @@ class AgentLoop:
                         "筛选回执仅证明入选、评分与覆盖范围，L5 回执仅证明给出的评级和意见，均不能证明实时行情。"
                     )
                 try:
-                    issues.extend(review_report_evidence(content, review_task, full_evidence, read_only_report_call))
+                    # Skill documents guide the agent but cannot substantiate a note.
+                    # Keep structured failures and the unabridged publication history.
+                    facts = [(tool, raw) for tool, raw in full_evidence
+                             if tool != "load_skill" or raw.lstrip().startswith("{")]
+                    issues.extend(review_report_evidence(content, review_task, facts, read_only_report_call))
                 except TurnInterruptedError:
                     raise
                 except Exception as exc:

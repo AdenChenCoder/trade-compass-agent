@@ -65,10 +65,10 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
     from trade_compass_agent.runtime.tools.short_stock_review import prepare_short_stock_review
 
     morning_plan = read_morning_plan(ctx.config.data_dir, ctx.date.isoformat())
-    now = _market_now()
+    started_at = _market_now()
     candidate_prompt = ""
     review = None
-    if now.date() == ctx.date:
+    if started_at.date() == ctx.date:
         review = await asyncio.to_thread(prepare_short_stock_review, ctx.config, morning_plan, now=_market_now)
         if ctx.run_id:
             review.persist(ctx.config.data_dir, ctx.date, ctx.run_id)
@@ -87,6 +87,8 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
         ]
         candidate_prompt = (
             "\n以下为本轮短线股票账户的新建仓评估名单。榜单只提供发现线索，未给出行情时点。"
+            f"候选取证核验时间（上海）为 {review.observed_at}。"
+            "下方行情是本轮工具取得并在该时刻核验的报价，可依据各自的行情日期和时间作判断。"
             "上一交易日日线用于判断历史结构，交易前须另行核验实时价。"
             "晨间候选按 L5 评级排列，先核验强买入和买入，再核验其余标的。逐只评估证据充足的股票。"
             "盘中新发现的股票按同一套短线入场规则独立核验。"
@@ -100,7 +102,11 @@ async def agent_autonomous_trading(ctx: StepContext) -> StepOutput:
         )
 
     prompt = (
-        f"当前上海时间 {now.isoformat(timespec='seconds')}。执行本轮盘中自主模拟交易。\n"
+        f"本轮盘中自主模拟交易启动时间（上海）为 {started_at.isoformat(timespec='seconds')}。\n"
+        "本轮持续取证，启动时间不限制后续行情。按每次决策时已取得且仍有效的行情判断，"
+        "后续工具回执可更新候选快照，获取时间不能代替行情观测时间。"
+        "不得使用决策后的数据；尚未结束的分钟K线不能作为已收盘证据，"
+        "不影响独立有效的实时报价。缺少策略必需的已完成K线时保留证据缺口。\n"
         "先 load_skill(name=autonomous-paper-trading)，按该流程查看当前账户、"
         "读取今日晨间计划与近期执行记录、刷新市场热点和行情，判断买入、卖出或持有。\n"
         "这是已授权的执行任务：形成当前可执行的买卖决策后直接 place_paper_trade，"
