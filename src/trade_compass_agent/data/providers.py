@@ -720,11 +720,15 @@ class LocalBarCacheProvider:
 
     def get_bars(self, symbol: str, timeframe: str = "1d", limit: int = 120) -> list[Bar]:
         path = self._path(symbol, timeframe)
-        bars, requested_limit = self._read_cached_bars(path, symbol, timeframe)
+        through = None
         if timeframe == "1d" and self.closed_daily_only:
             now = _market_now()
-            last_closed = _prev_trading_date(now.date(), now.hour)
-            bars = [bar for bar in bars if bar.timestamp.date() <= last_closed]
+            through = _prev_trading_date(now.date(), now.hour)
+        bars, requested_limit = self._read_cached_bars(
+            path, symbol, timeframe, finalized_through=through if self.allow_historical else None,
+        )
+        if through is not None and not self.allow_historical:
+            bars = [bar for bar in bars if bar.timestamp.date() <= through]
         if not bars:
             raise ProviderError(f"empty cache for {symbol} {timeframe}")
         if self.required_source is not None and any(bar.source != self.required_source for bar in bars):

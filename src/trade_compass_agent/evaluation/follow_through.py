@@ -43,6 +43,7 @@ class FollowThroughEvaluator:
         recommendations = select_signal_audit_events(events, limit=limit)
         now = _market_now()
         last_closed = _prev_trading_date(now.date(), now.hour)
+        waiting = gaps = 0
         for event in recommendations:
             symbol = str(event.payload.get("symbol", ""))
             if not symbol:
@@ -52,9 +53,15 @@ class FollowThroughEvaluator:
                 days_ago = max(0, (now.date() - event.timestamp.date()).days)
                 bar_limit = 180 if days_ago <= 180 else min(1000, days_ago + 30)
                 bars = self.provider.get_bars(symbol, timeframe="1d", limit=bar_limit)
+                bars = [bar for bar in bars if bar.timestamp.date() <= last_closed]
                 ft, missing_day = self._evaluate_event(event, bars)
                 results.append(ft)
-                if missing_day is not None and missing_day <= last_closed:
+                if missing_day is None:
+                    continue
+                if missing_day > last_closed:
+                    waiting += 1
+                else:
+                    gaps += 1
                     first_day = bars[0].timestamp.date() if bars else None
                     if first_day is not None and first_day > missing_day:
                         warnings.append(
@@ -68,7 +75,12 @@ class FollowThroughEvaluator:
                 warnings.append(f"{event.id}/{symbol}: follow-through unavailable: {exc}")
         return FollowThroughReport(
             results=results,
-            metrics=self.metrics.follow_through_metrics(results),
+            metrics=[
+                *self.metrics.follow_through_metrics(results),
+                EvaluationMetric(name="waiting_for_session_count", value=waiting, unit="signals"),
+                EvaluationMetric(name="missing_daily_bar_count", value=gaps, unit="signals"),
+                EvaluationMetric(name="unavailable_count", value=len(recommendations) - len(results), unit="signals"),
+            ],
             warnings=warnings,
         )
 
