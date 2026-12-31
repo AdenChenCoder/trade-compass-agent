@@ -4,6 +4,18 @@ This project follows [Semantic Versioning](https://semver.org/) and records user
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-01
+
+- Intraday paper trading can use valid quotes collected after a task starts.
+  An unfinished minute bar still cannot establish a closing price.
+- Scheduled note checks leave Skill instructions out of the evidence budget.
+  Morning plans can record proposed actions while factual claims still need evidence.
+- Daily and weekly reviews distinguish unsupported statistics from timing and
+  ledger conflicts. Signal evaluation uses closed daily bars and separates
+  pending sessions, missing bars and unavailable data.
+- Update the Web and mobile development dependencies ws and glob to fix
+  security advisories.
+
 ## [0.6.0] - 2026-12-30
 
 - Opt into daily research for individual Bots. They can investigate market
