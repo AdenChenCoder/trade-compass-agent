@@ -37,7 +37,25 @@ def started_turns(config):
     path = config.data_dir.parent / "protocol.jsonl"
     if not path.exists():
         return 0
-    return sum(call.get("method") == "turn/start" for call in protocol(config))
+    # Cancellation polls while the fake Codex process is still appending JSONL.
+    # Only a newline commits a record. Final protocol() assertions stay strict.
+    with path.open("rb") as stream:
+        return sum(json.loads(line).get("method") == "turn/start" for line in stream if line.endswith(b"\n"))
+
+
+def test_turn_poll_waits_for_complete_protocol_record(budget_config):
+    path = budget_config.data_dir.parent / "protocol.jsonl"
+    path.write_bytes(b'{"method":"turn/start"}\n{"method":"turn/st')
+    assert started_turns(budget_config) == 1
+    with pytest.raises(json.JSONDecodeError):
+        protocol(budget_config)
+    with path.open("ab") as stream:
+        stream.write(b'art"}\n')
+    assert started_turns(budget_config) == 2
+    with path.open("ab") as stream:
+        stream.write(b'{"method":\n')
+    with pytest.raises(json.JSONDecodeError):
+        started_turns(budget_config)
 
 
 def test_native_turn_keeps_more_than_thirty_receipts_and_resumes(budget_config, monkeypatch):
