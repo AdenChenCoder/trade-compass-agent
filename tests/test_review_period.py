@@ -74,7 +74,9 @@ def _run(config, workflow, day):
 
 
 @pytest.mark.parametrize(("workflow", "day", "draft", "expected", "headline"), [
-    ("eod_review", date(2026, 12, 2), "账本没有成交，因此今天没有拒单。", "conflict", "当日模拟成交 **0 笔**"),
+    ("eod_review", date(2026, 12, 2), "今日无成交，账本未记录拒单数，无法判断有无拒单。", "accepted", "当日模拟成交 **0 笔**"),
+    ("eod_review", date(2026, 12, 2), "今日模拟成交两笔。", "ledger", "当日模拟成交 **0 笔**"),
+    ("eod_review", date(2026, 12, 2), "账本没有成交，因此今天没有拒单。", "unsupported", "当日模拟成交 **0 笔**"),
     ("eod_review", date(2026, 12, 2), "## 今日做错\n001282 在 11 月 13 日追高入场，11 月 16 日清仓。", "conflict", "当日模拟成交 **0 笔**"),
     ("eod_review", date(2026, 12, 2), "<tool_call><function=get_bars></function></tool_call>", "missing", "当日模拟成交 **0 笔**"),
     ("eod_review", date(2026, 12, 2), "002042 是当日仍在手的持仓。11 月 26 日买入价是本期成本背景。", "accepted", "当日模拟成交 **0 笔**"),
@@ -84,6 +86,9 @@ def _run(config, workflow, day):
     ("weekend_review", date(2026, 11, 28), "本期 601598 的卖出结算来自上周买入，002042 是期末持仓。", "accepted", "4 笔（2 买 2 卖）"),
 ])
 def test_period_review_through_scheduled_workflow_and_reopened_api(tmp_path, monkeypatch, workflow, day, draft, expected, headline):
+    category = expected if expected in {"ledger", "unsupported"} else None
+    if category:
+        expected = "conflict"
     accepted = expected == "accepted"
     config = _config(tmp_path)
     _ledger(config, with_sale=day == date(2026, 12, 1))
@@ -98,8 +103,8 @@ def test_period_review_through_scheduled_workflow_and_reopened_api(tmp_path, mon
                 assert tools is None
                 assert '{"decision":"accepted"}' in messages[0].content
                 requests.append(json.loads(messages[-1].content))
-                if "拒单" in draft:
-                    return ChatCompletion(content='{"decision":"conflict","category":"unsupported"}')
+                if category:
+                    return ChatCompletion(content=json.dumps({"decision": expected, "category": category}))
                 return ChatCompletion(content=json.dumps({"decision": expected}))
             names = {entry["function"]["name"] for entry in tools or []}
             assert {"analyze_portfolio", "search_decisions", "get_risk_status"} <= names
@@ -110,7 +115,9 @@ def test_period_review_through_scheduled_workflow_and_reopened_api(tmp_path, mon
 
     monkeypatch.setattr("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Model())
     run, detail = _run(config, workflow, day)
-    if "拒单" in draft:
+    if category == "ledger":
+        assert "部分绩效数字与复盘期间的成交或结算记录不符" in detail["analysis"]
+    if category == "unsupported":
         assert "部分统计结论缺少对应的账本依据" in detail["analysis"]
     assert headline in detail["analysis"], detail
     assert (draft in detail["analysis"]) is accepted
