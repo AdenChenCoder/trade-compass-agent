@@ -1,7 +1,7 @@
 """Tencent's public chart data, also used by AKShare's Tencent adapter."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 import math
 import threading
 import time
@@ -13,6 +13,10 @@ from .providers import (
     ALL_TIMEFRAMES, DEFAULT_REQUEST_TIMEOUT, ProviderError,
     infer_instrument_kind, is_index_symbol, to_sina_code,
 )
+
+
+class TencentRequestError(ProviderError):
+    """Admission or upstream failure before any usable response was available."""
 
 
 class TencentProvider:
@@ -30,7 +34,9 @@ class TencentProvider:
         return Instrument(symbol=symbol, name=symbol, kind=infer_instrument_kind(symbol))
 
     def get_bars(self, symbol: str, timeframe: str = "1d", limit: int = 120, *,
-                 adjusted: bool = True) -> list[Bar]:
+                 adjusted: bool = True, through: date | None = None) -> list[Bar]:
+        if through is not None and (type(through) is not date or timeframe != "1d" or adjusted):
+            raise ValueError("A dated window requires unadjusted daily bars.")
         if timeframe not in self.supported_timeframes:
             raise ProviderError(f"unsupported timeframe: {timeframe}")
         code = to_sina_code(symbol)
@@ -39,7 +45,7 @@ class TencentProvider:
         count = max(1, min(limit, 640 if daily else 320))
         if daily:
             url = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
-            params = {"param": f"{code},day,,,{count},{'qfq' if adjusted else ''}"}
+            params = {"param": f"{code},day,,{through or ''},{count},{'qfq' if adjusted else ''}"}
         else:
             url = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
             params = {"param": f"{code},{period},,{count}"}
@@ -47,29 +53,30 @@ class TencentProvider:
         # A bounded queue and pacing prevent the screener from bursting 40 calls.
         deadline = time.monotonic() + self.timeout
         if not self._slots.acquire(timeout=self.timeout):
-            raise ProviderError("Tencent request queue timeout")
+            raise TencentRequestError("Tencent request queue timeout")
         try:
             cls = type(self)
             with cls._lock:
                 now = time.monotonic()
                 if now < cls._cooldown_until:
-                    raise ProviderError("Tencent rate limited; retry after cooldown")
+                    raise TencentRequestError("Tencent rate limited; retry after cooldown")
                 scheduled = max(now, cls._next_request)
                 if scheduled >= deadline:
-                    raise ProviderError("Tencent request queue timeout")
+                    raise TencentRequestError("Tencent request queue timeout")
                 cls._next_request = scheduled + 0.05
             time.sleep(max(0, scheduled - time.monotonic()))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ProviderError("Tencent request queue timeout")
-            response = requests.get(url, params=params, timeout=remaining)
+                raise TencentRequestError("Tencent request queue timeout")
+            options = {"allow_redirects": False} if through else {}
+            response = requests.get(url, params=params, timeout=remaining, **options)
             if response.status_code in {403, 429, 456}:
                 with cls._lock:
                     cls._cooldown_until = time.monotonic() + 60
             response.raise_for_status()
             payload = response.json()
             if payload.get("code") != 0:
-                raise ProviderError(f"Tencent data error: {payload.get('code')}")
+                raise TencentRequestError(f"Tencent data error: {payload.get('code')}")
             data = (payload.get("data") or {}).get(code) or {}
             key = "qfqday" if daily and adjusted and data.get("qfqday") else period
             rows = data.get(key) or []
@@ -81,8 +88,12 @@ class TencentProvider:
             bars.sort(key=lambda bar: bar.timestamp)
             if len({bar.timestamp for bar in bars}) != len(bars):
                 raise ProviderError("Tencent returned duplicate timestamps")
+            if through and bars[-1].timestamp.date() > through:
+                raise ProviderError("Tencent returned a later session")
             return bars[-count:]
-        except (KeyError, IndexError, TypeError, ValueError, requests.RequestException) as exc:
+        except requests.RequestException as exc:
+            raise TencentRequestError(f"Tencent bars failed for {symbol}: {exc}") from exc
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise ProviderError(f"Tencent bars failed for {symbol}: {exc}") from exc
         finally:
             self._slots.release()

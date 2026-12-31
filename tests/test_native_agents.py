@@ -119,13 +119,18 @@ def native_config(tmp_path):
                      cli_path=str(binary), api_key_env="", timeout=5))
 
 
-def test_native_text_and_learning_do_not_require_api_key(native_config):
+def test_native_text_and_learning_do_not_require_api_key(native_config, monkeypatch):
+    protocol = native_config.data_dir.parent / "plain.jsonl"
+    monkeypatch.setenv("FAKE_PROTOCOL", str(protocol))
     client = create_chat_client(native_config)
     assert isinstance(client, NativeAgentClient)
     assert client.complete([ChatMessage(role="user", content="你好")]).content == "原生回答"
     provider = create_llm_provider(provider="codex", model="", enabled=True, config=native_config)
     from trade_compass_agent.llm.providers import LLMRequest
     assert provider.complete(LLMRequest(prompt="摘要", purpose="learning")).text == "原生回答"
+    frames = [json.loads(line) for line in protocol.read_text().splitlines()]
+    starts = [f["params"] for f in frames if f.get("method") == "thread/start"]
+    assert starts and all(not p["dynamicTools"] and "JSON.parse(raw)" not in p["baseInstructions"] for p in starts)
 
 
 
@@ -543,6 +548,9 @@ def test_native_resumes_vendor_thread_after_application_restart(native_config, m
     resumes = [f for f in frames if f.get('method') == 'thread/resume']
     turns = [f['params'] for f in frames if f.get('method') == 'turn/start']
     assert len(starts) == len(resumes) == 1
+    assert all("JSON.parse(raw)" in f["params"]["baseInstructions"] for f in [*starts, *resumes])
+    replies = [f["result"]["contentItems"][0]["text"] for f in frames if "contentItems" in f.get("result", {})]
+    assert replies and all(isinstance(raw, str) and "600519" in raw for raw in replies)
     assert starts[0]['params']['ephemeral'] is False
     assert turns[0]['threadId'] == turns[1]['threadId'] == resumes[0]['params']['threadId']
     assert '查询茅台行情' not in turns[1]['input'][0]['text']

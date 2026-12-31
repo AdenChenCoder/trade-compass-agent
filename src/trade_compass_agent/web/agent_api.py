@@ -314,9 +314,10 @@ def agent_turn(body: TurnRequest) -> TurnResponsePayload:
 
 
 def _owned_by_bot(store, session_id):
-    from trade_compass_agent.bots.ownership import bot_sessions
+    from trade_compass_agent.bots.ownership import bot_sessions, has_bot_record
 
-    return bool(session_id and session_id in bot_sessions(store.path.parent))
+    root = store.path.parent
+    return bool(session_id and (session_id in bot_sessions(root) or has_bot_record(root, session_id)))
 
 
 def execute_agent_turn(body: TurnRequest, *, reserved_turn_id=None, reserved_cancel=None):
@@ -614,9 +615,9 @@ def list_sessions_payload(store: SessionStore, limit: int, cursor: str | None = 
             before = (value[0], value[1])
         except (ValueError, binascii.Error, UnicodeDecodeError) as exc:
             raise HTTPException(422, "invalid session cursor") from exc
-    from trade_compass_agent.bots.ownership import bot_sessions
+    from trade_compass_agent.bots.ownership import protected_sessions
     items = store.list_recent(limit + 1, exclude_prefix=SCHEDULER_SESSION_PREFIX, before=before,
-                              exclude_session_ids=set(bot_sessions(store.path.parent)))
+                              exclude_session_ids=protected_sessions(store.path.parent))
     next_cursor = None
     if len(items) > limit:
         last = items[limit - 1]
@@ -778,8 +779,7 @@ def update_agent_session(session_id: str, body: SessionUpdateRequest) -> Session
 @router.delete("/sessions/{session_id}", status_code=204)
 def delete_agent_session(session_id: str) -> None:
     store = _session_store()
-    from trade_compass_agent.bots.ownership import bot_sessions
-    if session_id in bot_sessions(store.path.parent):
+    if _owned_by_bot(store, session_id):
         raise HTTPException(409, "请从 Bot 设置归档，保留工作和研究历史。")
     if not store.delete(session_id):
         raise HTTPException(status_code=404, detail="session not found")

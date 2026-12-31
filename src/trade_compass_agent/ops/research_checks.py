@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from trade_compass_agent.ops.trading_calendar import is_trading_day
+from trade_compass_agent.ops import trading_calendar
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS research_checks (
@@ -57,7 +57,7 @@ def next_slot(spec, after):
     hour, minute = map(int, spec["schedule"]["time"].split(":"))
     for offset in range(370):
         candidate = (local + timedelta(days=offset)).replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if candidate > local and is_trading_day(candidate.date()):
+        if candidate > local and trading_calendar.is_trading_day(candidate.date()):
             return candidate.astimezone(timezone.utc)
     return None
 
@@ -130,7 +130,10 @@ class ResearchChecks:
             return None
         # Merge missed slots into one current read; never replay missed historical checks.
         if at < now:
-            at = now
+            local = now.astimezone(ZoneInfo(task["spec"]["schedule"]["timezone"]))
+            at = now if trading_calendar.is_trading_day(local.date()) else next_slot(task["spec"], now)
+            if at is None:
+                return None
         return (at, "scheduled", f"scheduled:{task['revision']}:{at.isoformat()}", None)
 
     def enqueue(self, conn, task, *, trigger, key, scheduled_for, retry_of=None):
@@ -209,6 +212,10 @@ class ResearchChecks:
                         or datetime.fromisoformat(task["spec"]["ends_at"]) <= now):
                     invalidate(conn, task["id"], now.isoformat(), "requirements_changed")
                     continue
+                if row["trigger_kind"] == "scheduled":
+                    local = now.astimezone(ZoneInfo(task["spec"]["schedule"]["timezone"]))
+                    if not trading_calendar.is_trading_day(local.date()):
+                        continue
                 token = uuid4().hex
                 seconds = task["spec"]["budget"]["max_check_seconds"]
                 deadline = min(now.timestamp() + seconds, datetime.fromisoformat(task["spec"]["ends_at"]).timestamp())

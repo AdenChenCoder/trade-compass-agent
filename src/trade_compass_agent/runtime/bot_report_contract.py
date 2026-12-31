@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timezone
@@ -47,6 +48,13 @@ class HistoricalExcerpt(Item):
     type: Literal["historical_excerpt"]
     ref: str = Field(description="引用获批既有报告原文的事实目录 id")
     quote: str = Field(min_length=1, max_length=3000, description="逐字复制该报告的一段连续原文")
+
+    def literal(self):
+        """Keep exact source lines inert even if the original contains Markdown fences."""
+        longest = max(map(len, re.findall(r"~+", self.quote)), default=0)
+        fence = "~" * max(3, longest+1)
+        ending = "" if self.quote.endswith("\n") else "\n"
+        return f"{fence}\n{self.quote}{ending}{fence}"
 
 
 class PdfExcerpt(Item):
@@ -133,6 +141,10 @@ class Fact:
     @property
     def historical_report_quote(self) -> bool:
         return self.kind == "quotation" and bool(json.loads(self.scope or "{}").get("bot_artifact_id"))
+
+    @property
+    def study_source(self) -> str:
+        return json.loads(self.scope or "{}").get("study_source", "") if self.kind == "quotation" else ""
 
     @property
     def pdf_page(self) -> dict | None:
@@ -398,7 +410,7 @@ class EvidenceCatalog:
         }
 
     @classmethod
-    def build(cls, tool_results, *, run_scope: str):
+    def build(cls, tool_results, *, run_scope: str, study_sources: dict[str, str] | None = None):
         catalog = cls()
         tool_results = list(tool_results)
         from trade_compass_agent.runtime.bot_report_execution import execution_evidence
@@ -446,6 +458,12 @@ class EvidenceCatalog:
                     isinstance(source_id, str) and len(source_id) == 32
                     and all(char in "0123456789abcdef" for char in source_id)
                 ) else {}
+                # Client-supplied collections and logical IDs cannot establish a handoff.
+                if (source_scope and is_source and study_sources and source_id in study_sources
+                        and data.get("logical_id") == study_sources[source_id]
+                        and data.get("collection") == "discovery_reference" and data.get("media_type") == "text/plain"
+                        and isinstance(data.get("name"), str)):
+                    source_scope["study_source"] = " ".join(data["name"].split())
                 if is_source and data.get("media_type") == "application/pdf":
                     source_scope["pdf_document_text"] = True
                     if isinstance(data.get("extraction"), dict):
@@ -904,16 +922,22 @@ def validate_document(document: ReportDocument, catalog: EvidenceCatalog):
                         raise ValueError("PDF 原文用于核对依据。财务数据须引用对应单元格，原文摘录须指定页内行号")
                     if item.id not in source_ids:
                         catalog.derived[item.id] = fact
-                    rendered[item.id] = fact.display()
+                    if name := fact.study_source:
+                        rendered[item.id] = f"复核材料 · {name.translate(_MARKDOWN_ESCAPES)}（未经独立核实）"
+                    else:
+                        rendered[item.id] = fact.display()
                     continue
                 if isinstance(item, HistoricalExcerpt):
                     fact = catalog.resolve(item.ref)
-                    if (not fact.historical_report_quote or not item.quote.strip()
+                    if (not (fact.historical_report_quote or fact.study_source) or not item.quote.strip()
                             or item.quote not in fact.value or item.ref in catalog.derived):
                         raise ValueError("摘录须逐字对应获批旧报告中的连续原文")
                     catalog.derived[item.id] = replace(fact, value=item.quote)
-                    quote = "\n".join(f"> {line}" for line in item.quote.splitlines())
-                    rendered[item.id] = f"旧报告原文摘录\n\n{quote}"
+                    quote = (item.literal() if fact.study_source else
+                             "\n".join(f"> {line}" for line in item.quote.splitlines()))
+                    title = (f"复核材料摘录 · {fact.study_source.translate(_MARKDOWN_ESCAPES)}（未经独立核实）"
+                             if fact.study_source else "旧报告原文摘录")
+                    rendered[item.id] = f"{title}\n\n{quote}"
                     continue
                 if isinstance(item, PdfExcerpt):
                     fact = catalog.resolve(item.ref)

@@ -561,8 +561,10 @@ class AgentLoop:
         from trade_compass_agent.llm.providers import _request_cancelled, llm_request_deadline
 
         if session_id:
-            from trade_compass_agent.bots.ownership import bot_sessions
+            from trade_compass_agent.bots.ownership import bot_sessions, has_bot_record
             bot_id = bot_sessions(self.config.data_dir).get(session_id)
+            if not bot_id and has_bot_record(self.config.data_dir, session_id):
+                raise AgentTurnError("无法核对原 Bot 归属，请先核对历史和备份。", status_code=409)
             if bot_id and (self.bot_context is None or self.bot_context.claim["bot"]["id"] != bot_id or self.bot_context.claim["session_id"] != session_id):
                 raise AgentTurnError("请从对应 Bot 的对话入口继续，保留它的工作范围和历史。", status_code=409)
         resolved_session = self.session_store.get_or_create(session_id)

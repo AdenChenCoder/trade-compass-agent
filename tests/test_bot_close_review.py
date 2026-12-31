@@ -383,3 +383,26 @@ def test_close_report_preserves_the_original_provider_of_finalized_cached_bars(s
     assert "tencent · 缓存" in message["content"]
     report = reopened.read_artifact(bot, message["metadata"]["artifact_id"])["content"]
     assert "tencent · 缓存" in report and "；cache）" not in report
+
+
+def test_late_holiday_is_never_a_missed_close_after_restart(scene, monkeypatch):
+    from trade_compass_agent.ops import trading_calendar as calendar
+
+    svc, bot, cfg, at = scene
+    at[0] = market("2026-12-31", 17)
+    published = calendar._PUBLISHED_HOLIDAYS[2027]
+    monkeypatch.setitem(calendar._PUBLISHED_HOLIDAYS, 2027, set())
+    approve(svc, bot, ask(svc, bot))
+    with svc.connect() as db:
+        assert db.execute("SELECT next_due_at FROM bot_close_plans").fetchone()[0].startswith("2027-01-01")
+    monkeypatch.setitem(calendar._PUBLISHED_HOLIDAYS, 2027, published)
+    svc = BotService(svc.data_dir, svc.memory_dir)
+    at[0] = market("2027-01-04", 14)
+    svc.maintain(config=cfg)
+    assert svc.claim("work") is None
+    at[0] = market("2027-01-04")
+    svc.maintain(config=cfg)
+    svc.maintain(config=cfg)
+    assert svc.claim("work")["close_review"]
+    with svc.connect() as db:
+        assert [row[0] for row in db.execute("SELECT day FROM bot_close_checks")] == ["2027-01-04"]

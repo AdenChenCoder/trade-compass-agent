@@ -40,6 +40,7 @@ import {
   fetchJobRunDetail,
   fetchJobRuns,
   fetchJobs,
+  fetchCalendarWarnings,
   fetchSchedulerConfig,
   runCustomJob,
   runJob,
@@ -438,6 +439,13 @@ export function JobsPage() {
     refetchInterval: 15_000,
   });
 
+  const calendarQuery = useQuery({
+    queryKey: ["scheduler-calendar"],
+    queryFn: fetchCalendarWarnings,
+    refetchInterval: 60_000,
+    retry: false,
+  });
+
   const schedulerQuery = useQuery({
     queryKey: ["scheduler-config"],
     queryFn: fetchSchedulerConfig,
@@ -599,6 +607,14 @@ export function JobsPage() {
     <div className="workspace-page jobs-page">
       <div className="page-container">
         <PageHeading icon={Clock} title="定时任务" actions={<Button onClick={() => { setView("tasks"); setShowAddForm(true); }}><Plus size={16} className="mr-2" />新建任务</Button>} />
+        {calendarQuery.error && (
+          <QueryNotice title="暂时无法核对交易日历" error={calendarQuery.error} retry={() => void calendarQuery.refetch()} />
+        )}
+        {calendarQuery.data?.map((warning) => (
+          <p key={warning} role="alert" className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">
+            {warning}
+          </p>
+        ))}
         {schedulerQuery.isPending ? <Skeleton className="h-52 w-full" /> : schedulerQuery.error ? <QueryNotice title="无法读取日程" error={schedulerQuery.error} retry={() => void schedulerQuery.refetch()} /> : schedulerQuery.data ? <section className="schedule-board" aria-label="已保存的交易日日程">
           <div className="schedule-board-heading"><div><span className="schedule-eyebrow"><CalendarDays size={14} />已保存日程</span><h2>交易日节奏</h2></div><span className="schedule-status"><i aria-hidden="true" />{schedulerQuery.data.enabled ? "自动调度开启" : "自动调度关闭"}</span></div>
           <div className="schedule-track">{[...DAY_STATIONS].sort((a, b) => schedulerQuery.data![a.key].localeCompare(schedulerQuery.data![b.key])).map(({key,label,icon:Icon}) => <motion.button key={key} type="button" className="schedule-station" whileHover={{ y: -5 }} whileTap={{ scale: .97 }} aria-label={`修改${label}时间 ${schedulerQuery.data![key]}`} onClick={() => { setView("schedule"); setScheduleFocus(key); if (view === "schedule") document.getElementById(key)?.focus(); }}><span className="station-time">{schedulerQuery.data![key]}</span><span className="station-node"><Icon size={20} strokeWidth={1.6} aria-hidden="true" /></span><span className="station-name">{label}</span></motion.button>)}</div>

@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.staticfiles import StaticFiles
 
+from trade_compass_agent.bots import discovery_review
 from trade_compass_agent.bots.decisions import DecisionCreateInput, DecisionRemoveInput, DecisionUpdateInput
 from trade_compass_agent.bots.models import ControlInput, MessageInput, PriceAlertChange, PriceAnalysisChange, ResolveAttentionInput
 from trade_compass_agent.bots.store import BotError, BotService
@@ -228,7 +229,10 @@ def create_mobile_app(config: AppConfig, devices: DeviceStore, identity: Compute
         if load_app_config().data_dir.resolve() != config.data_dir.resolve():
             raise HTTPException(503, "电脑数据目录已变化，请重新连接")
         try:
-            return getattr(BotService(config.data_dir, config.memory_dir), method)(*args, **kwargs)
+            service = BotService(config.data_dir, config.memory_dir)
+            if callable(method):
+                return method(service, *args, **kwargs)
+            return getattr(service, method)(*args, **kwargs)
         except BotError as exc:
             raise HTTPException(exc.status, str(exc)) from exc
 
@@ -261,6 +265,18 @@ def create_mobile_app(config: AppConfig, devices: DeviceStore, identity: Compute
         if target is None:
             raise HTTPException(404, "找不到这条 Bot 通知")
         return bot_call(*target)
+
+    @protected.get("/bots/{bot_id}/discovery")
+    def research_inbox(bot_id: str):
+        return bot_call(discovery_review.inbox, bot_id)
+
+    @protected.post("/bots/{bot_id}/discovery/control")
+    def research_control(bot_id: str, body: discovery_review.ResearchControl):
+        return bot_call(discovery_review.control_research, bot_id, body)
+
+    @protected.post("/bots/{bot_id}/discovery/feedback")
+    def research_feedback(bot_id: str, body: discovery_review.Feedback):
+        return bot_call(discovery_review.react, bot_id, body)
 
     @protected.get("/bots/{bot_id}/labs")
     def bot_labs(bot_id: str):

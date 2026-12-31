@@ -1,7 +1,8 @@
-"""Fixed, fail-closed LM Studio acceptance using synthetic receipts and real inference.
+"""Fixed, fail-closed LM Studio or Codex acceptance using synthetic receipts and real inference.
 
 Run with the candidate wheel's Python, outside the checkout. No production config,
-credentials, history, tools or deliveries are read or executed. Each continuation
+history, business tools or deliveries are read or executed. Codex uses its
+existing sign-in in an isolated runtime. Each continuation
 uses a new Python process. Every planned case runs once; failures remain failures.
 """
 from __future__ import annotations
@@ -608,7 +609,7 @@ def check_report(detail, artifact, receipt, *, missing):
         check_missing_revenue(clauses, expected, len(receipt["bars"]), symbol)
 
 
-def delivery_evidence(detail, artifact, receipt, calls, *, missing):
+def delivery_evidence(detail, artifact, receipt, calls, *, missing, provider="lmstudio"):
     """Bind the original model answer to this run and prepare independent reading."""
     from trade_compass_agent.runtime.loop import _build_provenance_footer
 
@@ -620,9 +621,17 @@ def delivery_evidence(detail, artifact, receipt, calls, *, missing):
     require(not artifact.get("review_valid") and not artifact.get("factual_model_calls")
             and not artifact.get("body_review_model_calls"), "unexpected review")
     tool = artifact["receipts"][0]["tool"]
-    require(len(calls) == 2 and [t["name"] for t in calls[0]["tool_calls"]] == [tool]
-            and not calls[1]["tool_calls"], "expected exactly one tool turn and one original answer")
-    answer = calls[1]["content"] or ""
+    if provider == "codex":
+        require(len(calls) == 1 and calls[0].get("operation") == "native_agent"
+                and calls[0].get("provider") == provider and not calls[0].get("incomplete_reason")
+                and calls[0]["granted_tools"] == [tool]
+                and [t["name"] for t in calls[0]["tool_calls"]] == [tool]
+                and calls[0]["tool_calls"][0].get("result_sha256") == artifact["receipts"][0]["sha256"],
+                "expected one native turn, one authorized tool and a complete original answer")
+    else:
+        require(provider == "lmstudio" and len(calls) == 2 and [t["name"] for t in calls[0]["tool_calls"]] == [tool]
+                and not calls[1]["tool_calls"], "expected exactly one tool turn and one original answer")
+    answer = calls[-1]["content"] or ""
     body, separator, declaration = answer.rstrip().rpartition("\n")
     require(separator and declaration.strip().startswith("<task-report-status>")
             and declaration.strip().endswith("</task-report-status>"), "missing final completion declaration")
@@ -652,7 +661,36 @@ def matches_frozen_stock(args, symbol):
         return False
 
 
-def worker(root, case, model, fact_model=""):
+def record_native_turn(client, expected_tool, calls, path):
+    """Observe the actual native adapter, retaining its tool callback and single final answer."""
+    original = client.run_agent
+
+    def run(messages, *, tools, execute_tool, **kwargs):
+        require(not calls, "unexpected second native turn")
+        row = {"operation": "native_agent", "provider": client.name, "model": client.model,
+               "granted_tools": [t.get("function", t)["name"] for t in tools], "tool_calls": []}
+        calls.append(row)
+
+        def observe(tc):
+            require(not row["tool_calls"] and tc.name == expected_tool, "unexpected native tool invocation")
+            observed = {"name": tc.name, "arguments": tc.arguments}
+            row["tool_calls"].append(observed)
+            result = execute_tool(tc)
+            observed["result_sha256"] = hashlib.sha256(result.encode()).hexdigest()
+            return result
+
+        try:
+            require(row["granted_tools"] == [expected_tool], "executor capability scope was not applied")
+            answer = original(messages, tools=tools, execute_tool=observe, **kwargs)
+            require(answer.provider == client.name and answer.model == client.model, "native model changed")
+            row.update(content=answer.content, incomplete_reason=answer.incomplete_reason)
+            return answer
+        finally:
+            path.write_text(json.dumps(calls, ensure_ascii=False, indent=2))
+    return run
+
+
+def worker(root, case, model, fact_model="", provider="lmstudio"):
     from dataclasses import replace
     from unittest.mock import patch
 
@@ -677,7 +715,7 @@ def worker(root, case, model, fact_model=""):
     from trade_compass_agent.web.app import create_app
 
     config = AppConfig(data_dir=state/"data", memory_dir=state/"memory", data_provider="sample",
-                       llm=LLMConfig(provider="lmstudio", model=model, api_key_env="", max_retries=0, timeout=180,
+                       llm=LLMConfig(provider=provider, model=model, api_key_env="", max_retries=0, timeout=180,
                                      local_report_review_model=fact_model),
                        agent=AgentConfig(learning_enabled=False, llm_session_titles=False, max_tool_rounds=3))
     config = replace(config, scheduler=replace(config.scheduler, enabled=False),
@@ -703,9 +741,16 @@ def worker(root, case, model, fact_model=""):
     previous = {p.name: p.read_bytes() for p in (state/"data/agent_sessions").glob("*.jsonl")}
     tools, calls = [], []
     real = create_chat_client(config)
+    require(real.name == provider and real.model == model, "requested model profile unavailable")
     profile = {"provider": real.name, "model": real.model,
                "fact_model": fact_model,
-               "context_window": real.context_window, "response_token_limit": real.response_token_limit}
+               "context_window": getattr(real, "context_window", None),
+               "response_token_limit": getattr(real, "response_token_limit", None)}
+    if provider == "codex":
+        from trade_compass_agent.llm.native import NativeAgentClient
+
+        require(isinstance(real, NativeAgentClient) and not fact_model, "expected Codex alone")
+        real.run_agent = record_native_turn(real, expected_tool, calls, root/f"{case}-calls.json")
 
     class Client:
         def __getattr__(self, name):
@@ -741,7 +786,7 @@ def worker(root, case, model, fact_model=""):
     def deny_delivery(_router, _run, delivery):
         require(not delivery.channels, "acceptance cannot deliver notifications")
 
-    with patch("trade_compass_agent.runtime.loop.create_chat_client", lambda _: Client()), \
+    with patch("trade_compass_agent.runtime.loop.create_chat_client", lambda _: real if provider == "codex" else Client()), \
          patch("trade_compass_agent.runtime.loop.shared_consolidation_worker", lambda **_: None), \
          patch.object(AgentLoop, "_maybe_background_review", lambda *a, **kw: None), \
          patch("trade_compass_agent.runtime.tools.registry.ToolRegistry.execute", frozen), \
@@ -766,7 +811,7 @@ def worker(root, case, model, fact_model=""):
         raw = (state/"data/report_artifacts"/(verification["artifact_id"]+".json")).read_bytes()
         require(hashlib.sha256(raw).hexdigest() == verification["artifact_sha256"], "report digest differs")
         artifact = json.loads(raw)
-        reading = delivery_evidence(detail, artifact, receipt, calls, missing=case == "missing")
+        reading = delivery_evidence(detail, artifact, receipt, calls, missing=case == "missing", provider=provider)
         sid = detail["step_runs"][0]["data"]["session_id"]
         if case == "continued":
             first = json.loads((root/"first-run.json").read_text())
@@ -786,14 +831,17 @@ def main():
     parser.add_argument("--wheel", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--provider", choices=("lmstudio", "codex"), default="lmstudio")
     parser.add_argument("--fact-model", default="", help="Independent local LM Studio factual reviewer")
     parser.add_argument("--worker", choices=CASES, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.provider == "codex" and args.fact_model:
+        parser.error("Codex acceptance must not configure a local fact model")
     root, wheel = args.output.resolve(), args.wheel.resolve()
     os.umask(0o077)
     if args.worker:
         try:
-            result = worker(root, args.worker, args.model, args.fact_model)
+            result = worker(root, args.worker, args.model, args.fact_model, args.provider)
         except Exception as exc:
             result = {"case": args.worker, "passed": False, "error": str(exc)}
         (root/f"{args.worker}-result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
@@ -802,7 +850,7 @@ def main():
     root.mkdir(parents=True, exist_ok=False, mode=0o700)
     os.chdir(root)
     verify = runpy.run_path(str(Path(__file__).with_name("release_acceptance.py")))["verify_installed_wheel"]
-    result = {"passed": False, "mode": "real-model", "provider": "lmstudio", "model": args.model,
+    result = {"passed": False, "mode": "real-model", "provider": args.provider, "model": args.model,
               "scope": "execution, receipts and verbatim delivery", "independent_reading_required": True,
               "fact_model": args.fact_model,
               "cases": [], "case_plan": list(CASES), "retries": 0, "business_tools": "synthetic frozen",
@@ -820,7 +868,7 @@ def main():
                 try:
                     child = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()),
                         "--worker", case, "--wheel", str(wheel), "--output", str(root), "--model", args.model,
-                        "--fact-model", args.fact_model],
+                        "--provider", args.provider, "--fact-model", args.fact_model],
                         stdout=log, stderr=subprocess.STDOUT, timeout=WORKER_TIMEOUT_SECONDS)
                     path = root/f"{case}-result.json"
                     entry = json.loads(path.read_text()) if path.exists() else {"case": case, "passed": False}

@@ -5,7 +5,9 @@ from urllib.parse import quote
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
 
+from trade_compass_agent.bots import discovery_settings, discovery_work
 from trade_compass_agent.bots.decisions import DecisionCreateInput, DecisionRemoveInput, DecisionUpdateInput
+from trade_compass_agent.bots.discovery_review import Feedback, ResearchControl, control_research, inbox, react
 from trade_compass_agent.bots.labs import read_labs
 from trade_compass_agent.bots.models import (
     ControlInput,
@@ -93,6 +95,62 @@ def send_message(bot_id: str, body: MessageInput):
 @router.get("/{bot_id}/messages")
 def messages(bot_id: str):
     return call(service().snapshot, bot_id)["messages"]
+
+
+@router.get("/{bot_id}/discovery/settings")
+def research_settings(bot_id: str, request: Request):
+    supervisor = getattr(request.app.state, "bot_supervisor", None)
+    status = supervisor.research_status(bot_id) if supervisor else dict(stage="offline")
+    return dict(call(discovery_settings.view, service(), load_app_config(), bot_id), runtime=status)
+
+
+@router.get("/{bot_id}/discovery/accounts")
+def research_accounts(bot_id: str):
+    return call(discovery_settings.accounts, service(), bot_id)
+
+
+@router.get("/{bot_id}/discovery/work")
+def research_destinations(bot_id: str):
+    return call(discovery_work.destinations, service(), bot_id)
+
+
+@router.post("/{bot_id}/discovery/work")
+def assign_research(bot_id: str, body: discovery_work.Assignment):
+    return call(discovery_work.assign, service(), bot_id, body)
+
+
+@router.post("/{bot_id}/discovery/comparisons")
+def local_research_comparisons(bot_id: str, body: discovery_settings.ComparisonRequest, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return call(discovery_settings.local_comparisons, service(), bot_id, body)
+
+
+@router.post("/{bot_id}/discovery/settings")
+def configure_research(bot_id: str, body: discovery_settings.Change, request: Request):
+    supervisor = getattr(request.app.state, "bot_supervisor", None)
+    if body.options.enabled and supervisor and supervisor.research_status(bot_id)["stage"] == "external":
+        raise HTTPException(409, detail={"code": "external", "message": "已绑定独立研究计划，请在原入口管理。"})
+    return call(discovery_settings.configure, service(), load_app_config(), bot_id, body)
+
+
+@router.post("/{bot_id}/discovery/recovery")
+def recover_research(bot_id: str, body: discovery_settings.Recovery):
+    return call(discovery_settings.recover, service(), load_app_config(), bot_id, body)
+
+
+@router.get("/{bot_id}/discovery")
+def research_inbox(bot_id: str):
+    return call(inbox, service(), bot_id)
+
+
+@router.post("/{bot_id}/discovery/control")
+def research_control(bot_id: str, body: ResearchControl):
+    return call(control_research, service(), bot_id, body)
+
+
+@router.post("/{bot_id}/discovery/feedback")
+def research_feedback(bot_id: str, body: Feedback):
+    return call(react, service(), bot_id, body)
 
 
 @router.get("/{bot_id}/events")

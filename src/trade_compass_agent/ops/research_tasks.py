@@ -21,6 +21,7 @@ from pydantic import (
 )
 
 from trade_compass_agent.concurrency import get_path_lock
+from trade_compass_agent.ops.trading_calendar import calendar_root
 
 TaskStatus = Literal["active", "paused", "ended", "cancelled"]
 TaskAction = Literal["pause", "resume", "end", "cancel", "activate", "check_now"]
@@ -188,7 +189,7 @@ class ResearchTaskService:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
-            with conn:
+            with conn, calendar_root(self.config.data_dir if self.config else self.db_path.parent):
                 yield conn
         finally:
             conn.close()
