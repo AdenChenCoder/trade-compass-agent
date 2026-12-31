@@ -1311,10 +1311,14 @@ def get_jobs() -> list[s.ScheduledJobPayload]:
 @router.get("/scheduler/status")
 def get_scheduler_status():
     from trade_compass_agent.ops.tick_scheduler import get_active_scheduler
+    from trade_compass_agent.ops.trading_calendar import status
+
     active = get_active_scheduler()
+    calendar = status((active.config if active else load_app_config()).data_dir)
     if active is None:
-        return {"running": False, "jobs_count": 0, "custom_jobs_count": 0}
+        return {"running": False, "jobs_count": 0, "custom_jobs_count": 0, "calendar": calendar}
     return {
+        "calendar": calendar,
         "running": active.running,
         "jobs_count": len(active.list_jobs()),
         "custom_jobs_count": len(active.prompt_store.list_all()),
@@ -1803,11 +1807,14 @@ def get_notifications(limit: int = Query(30, ge=1, le=500)) -> list[s.Notificati
 
 
 def notifications_payload(config: AppConfig, limit: int) -> list[s.NotificationPayload]:
+    from trade_compass_agent.ops.notifications import research_keys
+
     store = JsonNotificationStore(
         config.data_dir / "notifications.jsonl",
         max_records=config.notifications.max_records,
     )
     result = []
+    service = None
     for item in store.events(limit):
         payload = s.NotificationPayload(
             channel=str(item.get("channel", "web_log")), title=str(item.get("title", "")),
@@ -1823,13 +1830,20 @@ def notifications_payload(config: AppConfig, limit: int) -> list[s.NotificationP
                 pass  # Historical notifications without an identifiable check remain readable.
             else:
                 payload.research_task_id, payload.research_check_id = str(task), str(check)
-        if payload.channel.startswith("bot:") and event_id_raw.startswith(("bot-update:", "bot-attention:", "bot-announcement:", "bot-suspension:")):
+        if payload.channel.startswith("bot:") and event_id_raw.startswith((
+                "bot-update:", "bot-attention:", "bot-announcement:", "bot-suspension:", "research-brief:")):
             bot_id = payload.channel.removeprefix("bot:")
             if len(bot_id) == 32 and all(ch in "0123456789abcdef" for ch in bot_id):
                 payload.bot_id = bot_id
                 from trade_compass_agent.bots.store import BotService
-                with BotService(config.data_dir, config.memory_dir).connect() as db:
-                    if event_id_raw.startswith("bot-attention:"):
+                if service is None:
+                    service = BotService(config.data_dir, config.memory_dir)
+                with service.connect() as db:
+                    if keys := research_keys(event_id_raw):
+                        from trade_compass_agent.bots.discovery_delivery import notification_targets
+                        targets = notification_targets(service, db, bot_id, keys)
+                        payload.bot_research = [s.ResearchTarget.model_validate(t) for t in targets]
+                    elif event_id_raw.startswith("bot-attention:"):
                         attention_id = event_id_raw.removeprefix("bot-attention:")
                         payload.bot_attention_id = attention_id
                         att_row = db.execute("SELECT work_id FROM bot_attentions WHERE id=? AND bot_id=?", (attention_id, bot_id)).fetchone()

@@ -561,8 +561,10 @@ class AgentLoop:
         from trade_compass_agent.llm.providers import _request_cancelled, llm_request_deadline
 
         if session_id:
-            from trade_compass_agent.bots.ownership import bot_sessions
+            from trade_compass_agent.bots.ownership import bot_sessions, has_bot_record
             bot_id = bot_sessions(self.config.data_dir).get(session_id)
+            if not bot_id and has_bot_record(self.config.data_dir, session_id):
+                raise AgentTurnError("无法核对原 Bot 归属，请先核对历史和备份。", status_code=409)
             if bot_id and (self.bot_context is None or self.bot_context.claim["bot"]["id"] != bot_id or self.bot_context.claim["session_id"] != session_id):
                 raise AgentTurnError("请从对应 Bot 的对话入口继续，保留它的工作范围和历史。", status_code=409)
         resolved_session = self.session_store.get_or_create(session_id)
@@ -1013,6 +1015,13 @@ class AgentLoop:
                     f"核对定时任务拟归档笔记（基准日：{self.report_date or '未指定'}）中的客观事实是否与本轮回执一致；"
                     "计划止损价、目标价与观察条件允许保留，但现状行情数值、比较方向、均线排列、快照时点、主体行为与成交结果必须与回执一致。"
                 )
+                if self.planning_reference_date:
+                    review_task += (
+                        "这是本轮晨间计划草案。逐项区分本轮拟定的策略、上游判断和已发生的事实。"
+                        "观察名单、取舍、拟定动作和触发条件属于本轮计划本身，不要求已有相同建议或执行回执。"
+                        "其事实前提仍须核实；声称已执行的操作须有对应执行回执。"
+                        "筛选回执仅证明入选、评分与覆盖范围，L5 回执仅证明给出的评级和意见，均不能证明实时行情。"
+                    )
                 try:
                     # Skill documents guide the agent but cannot substantiate a note.
                     # Keep structured failures and the unabridged publication history.

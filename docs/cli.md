@@ -53,6 +53,14 @@ trade-compass audit recent --limit 20
 trade-compass evaluate --limit 100
 ```
 
+`evaluate` reads local daily bars without fetching prices. The entry is the
+session after the signal's first trading session. Returns require consecutive
+closed sessions after entry. `waiting_for_session_count` counts signals whose
+next required close is still ahead. `missing_daily_bar_count` counts signals
+missing a required close already due in readable history. `unavailable_count`
+counts signals that could not be evaluated, including unreadable or absent
+cache files. Rerun after the cache refreshes to include new closes.
+
 ## Memory
 
 ```bash

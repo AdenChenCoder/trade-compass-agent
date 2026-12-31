@@ -256,7 +256,11 @@ def run_review_correction(run_id: str, *, apply: bool) -> None:
 
 
 def run_scheduler_list() -> None:
+    from trade_compass_agent.ops.trading_calendar import status as calendar_status
+
     scheduler = TickScheduler(reap_on_init=False)
+    for warning in calendar_status(scheduler.config.data_dir)["warnings"]:
+        print(f"警告：{warning}")
     print("Built-in jobs:")
     for job in scheduler.list_jobs():
         status = "enabled" if job.enabled else "disabled"
@@ -440,7 +444,7 @@ def run_evaluate(limit: int = 100) -> None:
     config = load_app_config()
     audit = JsonAuditLog(config.data_dir / "audit.jsonl")
     provider = ChainProvider(
-        [LocalBarCacheProvider(config.data_dir / "market_cache", allow_historical=True)]
+        [LocalBarCacheProvider(config.data_dir / "market_cache", allow_historical=True, closed_daily_only=True)]
     )
     report = FollowThroughEvaluator(provider).evaluate(audit.events, limit=limit)
     print("Follow-through metrics:")
@@ -991,7 +995,10 @@ def run_restore(path: str, *, force: bool = False) -> None:
             print(f"  ... and {len(plan.files) - 20} more files")
         for archive_path, destination in plan.removals:
             print(f"  remove superseded rules file: {archive_path} -> {destination}")
-        print("Run again with --force to create a recovery backup and apply this restore.")
+        if plan.conflicts:
+            print(f"  blocked: {len(plan.conflicts)} Bot history conflicts. Restore to a separate empty data root.")
+        else:
+            print("Run again with --force to create a recovery backup and apply this restore.")
         return
     print("Restore complete")
     for archive_path, destination in plan.removals:
@@ -1063,7 +1070,10 @@ def run_import(path: str, *, force: bool = False) -> None:
             print(f"  ... and {len(plan.files) - 20} more files")
         for archive_path, destination in plan.removals:
             print(f"  remove superseded rules file: {archive_path} -> {destination}")
-        print("Run again with --force to back up current state and apply the import.")
+        if plan.conflicts:
+            print(f"  blocked: {len(plan.conflicts)} Bot history conflicts. Import into a separate empty data root.")
+        else:
+            print("Run again with --force to back up current state and apply the import.")
         return
     print("Portable import complete")
     for archive_path, destination in plan.removals:

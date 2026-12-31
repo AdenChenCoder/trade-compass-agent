@@ -2211,3 +2211,33 @@ html[data-theme="glacier"] {
   background: oklch(var(--primary) / 0.19);
   border-color: oklch(var(--primary) / 0.46);
 }
+
+.bot-research-series {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.65;
+}
+.bot-research-series summary { cursor: pointer; }
+.bot-series-meta, .bot-series-item > time {
+  display: block;
+  font-size: 0.88em;
+  color: oklch(var(--muted-foreground));
+  font-variant-numeric: tabular-nums;
+}
+.bot-series-preview, .bot-series-action {
+  display: block;
+  margin-top: 0.5em;
+}
+.bot-series-action {
+  font-size: 0.94em;
+  color: oklch(var(--primary));
+  font-weight: 600;
+}
+.bot-research-series[open] .bot-series-preview,
+.bot-research-series[open] .bot-series-closed,
+.bot-research-series:not([open]) .bot-series-open { display: none; }
+.bot-series-item {
+  padding-block: 1em;
+  border-top: 1px solid oklch(var(--border));
+}
+.bot-series-item:first-of-type { margin-top: 0.7em; }

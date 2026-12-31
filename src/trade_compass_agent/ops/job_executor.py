@@ -63,9 +63,12 @@ class JobExecutor:
                 self.run_store.skip_run(run, reason=reason)
                 return run
 
-        if trigger not in {"api", "cli"} and job.trading_day_only and not (_is_trading_day(as_of) if as_of else _is_trading_day()):
-            self.run_store.skip_run(run, reason="非交易日")
-            return run
+        if trigger not in {"api", "cli"} and job.trading_day_only:
+            from trade_compass_agent.ops.trading_calendar import calendar_root
+            with calendar_root(self.config.data_dir):
+                if not (_is_trading_day(as_of) if as_of else _is_trading_day()):
+                    self.run_store.skip_run(run, reason="非交易日")
+                    return run
 
         with self.run_store.own_run(run) as owned:
             if not owned:
@@ -205,11 +208,14 @@ class JobExecutor:
             if deadline is None:
                 return execute_workflow()
             from trade_compass_agent.data.network import drain_timeout_workers, run_with_timeout
+            # The inner step may spend 50 ms observing cancellation and 100 ms
+            # closing. Reserve its owner a further 100 ms to publish run.json.
+            # This never extends the execution deadline or authorizes more work.
             with drain_timeout_workers():
                 return run_with_timeout(
                     execute_workflow, max(.001, deadline - time.monotonic()),
                     f"Workflow {job.workflow_id}", is_cancelled=cancel_event.is_set,
-                    on_timeout=cancel_event.set,
+                    on_timeout=cancel_event.set, cleanup_seconds=.25,
                 )
 
         # The asyncio executor only waits for this bounded wrapper. The actual
@@ -217,7 +223,12 @@ class JobExecutor:
         workflow_task = asyncio.create_task(asyncio.to_thread(bounded_workflow))
         try:
             remaining = max(0, deadline - time.monotonic()) if deadline is not None else None
-            output = await asyncio.wait_for(asyncio.shield(workflow_task), timeout=remaining)
+            # Keep ownership of a timed-out task through cleanup. Cancelling a
+            # shielded future can otherwise report its exception a second time.
+            done, _ = await asyncio.wait({workflow_task}, timeout=remaining)
+            if not done:
+                raise asyncio.TimeoutError
+            output = workflow_task.result()
             analysis = extract_analysis_from_workflow_output(output)
             data = {
                 "workflow_id": job.workflow_id,

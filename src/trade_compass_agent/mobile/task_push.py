@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 _ATTENTION_EVENT = "bot-attention:"
 _ANNOUNCEMENT_EVENT = "bot-announcement:"
 _SUSPENSION_EVENT = "bot-suspension:"
+_RESEARCH_EVENT = "bot-update:research-"
 
 
 class TaskPushQueue:
@@ -74,6 +75,10 @@ class TaskPushQueue:
                             or not isinstance(created, (float, int)) or not math.isfinite(created)
                             or not max(recipient['enabled_since'], now - 86400) <= created <= now):
                         continue
+                    if event_id.startswith(_RESEARCH_EVENT) and "expires_at" in event:
+                        until = event["expires_at"]
+                        if not isinstance(until, (float, int)) or not math.isfinite(until) or until <= now:
+                            continue
                     delivery_id = uuid5(NAMESPACE_URL, f'compass-task:{device_id}:{event_id}').hex
                     conn.execute("INSERT OR IGNORE INTO task_outbox "
                         "(id, event_id, device_id, created_at, status, next_at) VALUES (?, ?, ?, ?, 'queued', ?)",
@@ -83,7 +88,8 @@ class TaskPushQueue:
             # Source events older than 24h are never re-enqueued, so old tombstones can be removed.
             conn.execute("DELETE FROM task_outbox WHERE created_at<?", (now - 7 * 86400,))
 
-    def dispatch_one(self, devices, *, attention_deadline=None, announcement_deadline=None, suspension_deadline=None):
+    def dispatch_one(self, devices, *, attention_deadline=None, announcement_deadline=None,
+                     suspension_deadline=None, research_deadline=None):
         now = time.time()
         with closing(self.push.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -112,6 +118,10 @@ class TaskPushQueue:
                 cutoff = attention_deadline(attention_id, message_id, cutoff) if attention_deadline and attention_id and message_id else None
             elif announcement or suspension:
                 cutoff = check_deadline(item["event_id"].split(":", 1)[1]) if check_deadline else None
+            elif item["event_id"].startswith(_RESEARCH_EVENT):
+                key = item["event_id"].removeprefix(_RESEARCH_EVENT)
+                until = research_deadline(key) if research_deadline else None
+                cutoff = min(cutoff, until) if until is not None else None
         if subscription and approved and cutoff is not None:
             # The source check may wait on application state while the user or another worker changes this attempt.
             approved = any(d['device_id'] == item['device_id'] and d['status'] == 'approved'
@@ -179,6 +189,7 @@ class TaskPushQueue:
 
 async def run_task_push(push, devices, config, stop):
     from trade_compass_agent.bots.announcement_alerts import deadline
+    from trade_compass_agent.bots.discovery_delivery import deadline as research_deadline
     from trade_compass_agent.bots.store import BotService
     from trade_compass_agent.bots.suspension_alerts import deadline as suspension_deadline
 
@@ -194,6 +205,9 @@ async def run_task_push(push, devices, config, stop):
     def suspension_validity(event_id):
         return suspension_deadline(BotService(config.data_dir, config.memory_dir), event_id)
 
+    def research_validity(key):
+        return research_deadline(BotService(config.data_dir, config.memory_dir), key)
+
     while not stop.is_set():
         try:
             current = load_app_config()
@@ -202,7 +216,7 @@ async def run_task_push(push, devices, config, stop):
                 if not stop.is_set():
                     await asyncio.to_thread(push.tasks.dispatch_one, devices, attention_deadline=attention_validity,
                                             announcement_deadline=validity,
-                                            suspension_deadline=suspension_validity)
+                                            suspension_deadline=suspension_validity, research_deadline=research_validity)
         except Exception:
             # Keep the worker alive; never log subscription endpoints or private result content.
             logger.warning('Task notification delivery paused after a local error; will retry')

@@ -167,6 +167,8 @@ _COMPOSE = (
     "条件计划使用condition，阈值是计划值，不是市场观察或已执行指令。"
     "判断使用inference并引用实际依据，text可自由分析、运用理论、解释机制并提出假设；区分事实、推断及限制，不编造事实。"
     "gap表示任务要求但缺少证据的交付内容；分析的适用条件和不确定性写在inference，不等于任务未完成。"
+    "用户所求的证据边界、补证建议及其理由属于分析答案，写为inference放在研判或计划正文。"
+    "不能只在gap中交付这些分析，也不能把尚未获取的资料当作已核实的事实。"
     "不要用空报告、泛泛的摘要或无关事实代替任务要求。"
     "保留任务所需各部分及真实缺口。原始草稿可能有错，不能作为证据。"
     "execution_records由程序直接显示，不再抄写到研判；仅需报告操作结果时items可以为空。"
@@ -279,24 +281,40 @@ def _historical_document(data, catalog, attempt):
         return ReportDocument.model_validate(data)
     items = []
     for item in data["items"]:
-        if isinstance(item, dict) and item.get("type") == "historical_excerpt" and (
-            "start_line" in item or "end_line" in item
-        ):
+        if not isinstance(item, dict) or item.get("type") != "historical_excerpt":
+            items.append(item)
+            continue
+        if "start_line" in item or "end_line" in item:
             attempt.setdefault("historical_selections", []).append(item)
             # A draft may still carry an older quote field. Only the authorized
             # source and selected line range can supply the published text.
             selection = _HistoricalLineSelection.model_validate({k: v for k, v in item.items() if k != "quote"})
             fact = catalog.facts.get(catalog.fact_references.get(selection.ref, selection.ref))
-            if fact is None or not fact.historical_report_quote:
-                raise ValueError("摘录行号必须引用本轮实际读取的获批旧报告")
+            if fact is None or not (fact.historical_report_quote or fact.study_source):
+                raise ValueError("摘录行号必须引用本轮实际读取的获批旧报告或复核材料")
             lines = fact.value.splitlines(keepends=True)
             if not selection.start_line <= selection.end_line <= len(lines):
-                raise ValueError("摘录行号超出该份旧报告的原文范围")
+                raise ValueError("摘录行号超出该份原件的范围")
             quote = "".join(lines[selection.start_line - 1:selection.end_line])
             item = HistoricalExcerpt(id=selection.id, type=selection.type, section=selection.section,
                                      ref=selection.ref, quote=quote).model_dump()
+        elif isinstance(item.get("ref"), str):
+            # The legacy quote field is retained only for historical reports.
+            fact = catalog.facts.get(catalog.fact_references.get(item["ref"], item["ref"]))
+            if fact and fact.study_source:
+                raise ValueError("复核材料的摘录须选择原件中的完整行")
         items.append(item)
     return ReportDocument.model_validate({**data, "items": items})
+
+
+def _literal_study_excerpt(document, catalog):
+    """Quote-only handoff. Keep separate selections separate and source markup inert."""
+    if not document.items or not all(isinstance(item, HistoricalExcerpt) for item in document.items):
+        return None
+    refs = {item.ref for item in document.items}
+    if len(refs) != 1 or not catalog.resolve(document.items[0].ref).study_source:
+        return None
+    return "\n\n".join(item.literal() for item in document.items)
 
 
 def portfolio_account_labels(data_dir: Path, tool_results) -> dict[tuple[str, str], str]:
@@ -404,7 +422,7 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
                   check_active=check_execution_active, research_decision=None, publication_destination=None,
                   prepared_document: ReportDocument | None = None, separate_observations: bool = False,
                   premarket: bool = False, weekly_strategy: bool = False, portfolio_account_names=None,
-                  premarket_timing: bool = False, capture_author=None):
+                  premarket_timing: bool = False, capture_author=None, study_sources=None):
     """No business-tool callback is available anywhere in this pipeline."""
     from trade_compass_agent.runtime.report_coverage import CloseReviewDestination, DelegationDestination, FollowupDestination, PublicationDestination
     if publication_destination is not None and not isinstance(
@@ -428,10 +446,12 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
         if (verified_daily is None or prepared_document != verified_daily or daily_gap not in verified_daily.items):
             raise ValueError("runtime daily coverage must match the original daily receipts")
     current_tool_results = None if current_tool_results is None else list(current_tool_results)
-    catalog = EvidenceCatalog.build(tool_results, run_scope=run_scope)
+    catalog = EvidenceCatalog.build(tool_results, run_scope=run_scope, study_sources=study_sources)
+    study_refs = {catalog.model_references[fact.id]: fact.study_source
+                  for fact in catalog.facts.values() if fact.study_source}
     historical_sources = {catalog.model_references[fact.id]: fact.receipt_id
                           for fact in catalog.facts.values() if fact.historical_report_quote}
-    historical_reports = bool(historical_sources)
+    line_selections = bool(historical_sources or study_refs)
     current_results = tool_results if current_tool_results is None else current_tool_results
     execution = execution_evidence(current_results)
     from trade_compass_agent.runtime.report_quality import assess_data_quality
@@ -469,12 +489,16 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
                 if lines := _numbered_lines(fact.value, exclude=set(fact.pdf_table_lines)):
                     pdf_pages.append({"id": reference, "name": fact.subject, "page": page["page"], "lines": lines})
             elif not fact.pdf_document_text:
-                candidates[reference] = replace(fact, value=_numbered_lines(fact.value)) if fact.historical_report_quote else fact
+                candidates[reference] = (replace(fact, value=_numbered_lines(fact.value))
+                                         if fact.historical_report_quote or fact.study_source else fact)
         facts = catalog.model_table(candidates=candidates)
         payload = {"task": task, "draft": draft, **facts,
                    "precomputed_calculations": catalog.financial_calculations(),
                    "execution_records": execution.records,
-                   "schema": _document_schema(historical_reports=historical_reports, pdf_pages=bool(pdf_pages))}
+                   "schema": _document_schema(historical_reports=line_selections, pdf_pages=bool(pdf_pages))}
+        if study_refs:
+            payload["study_references"] = study_refs
+            payload["schema"]["$defs"]["HistoricalExcerpt"]["properties"]["ref"]["description"] = "原文目录 id"
         if pdf_pages:
             payload["pdf_pages"] = pdf_pages
         if weekly is not None:
@@ -492,9 +516,6 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
                     "问现有证据能支持什么时，第一段研判的开头直说它实际支持的观察或条件性判断，再说不能确认的结论。"
                     "资料仅支持原文记载或待核查线索时就明说这个限度，避免先列一串不能确认的结论。"
                     "用证据支持的范围表述判断，单一指标削弱某一假设时不宣布整体正常。"
-                    "交付用户已要求的判断、解释和建议。用户问最值得核实什么时，"
-                    "把优先补查的建议写成inference，放在研判或计划正文，说明建议查什么以及为什么。"
-                    "gap用于列现有证据真正缺少的资料或尚无法完成的核实项。"
                     "如果数字只存在于文字笔记、没有可绑定的独立数值字段，在fact项引用该笔记的原文保留数字；"
                     "在研判和资料限制中解释指标的方向、关系和所需证据，不重复抄写这些数字。"
                     "报告由程序在审阅通过后发回原对话，正文无需写投递状态。"
@@ -502,8 +523,14 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
             if followup:
                 payload["followup_timing"] = followup_context
                 compose += "报告开头由程序给出复查计划时间、实际开始时间和未覆盖时段。正文用资料时点交付核对结果。"
-            if historical_reports:
+            if historical_sources:
                 compose += _HISTORICAL_EXCERPTS
+            if study_refs:
+                compose += ("study_references 是本次已读的历史判断与附带资料，未经独立核实。"
+                            "先直接回答委托问题，inference 用 refs 引用资料。fact 只显示这份材料的名称，不展示内容。"
+                            "需要摘录时用 historical_excerpt，ref 为材料的目录 id，按 facts 原文行号指定连续的"
+                            " start_line、end_line，由程序提取原句。只要求原文时，只选择所需原文行。"
+                            "仅按需引用，不能用材料名称或堆叠原文代替分析。")
             if pdf_pages:
                 compose += _PDF_EXCERPTS
     if data_warnings:
@@ -547,7 +574,7 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
                         capture_author(author_system, author_input, raw)
                 check_active()
                 data = _json_value(raw)
-                document = (_historical_document(data, catalog, attempt) if historical_reports
+                document = (_historical_document(data, catalog, attempt) if line_selections
                             else ReportDocument.model_validate(data))
             else:
                 # Structured domain output already exists. Review its exact
@@ -765,6 +792,8 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
         )
         delivered = ReportDocument(schema_version=1, items=[item for item in document.items
             if not isinstance(item, Gap) and item.id in rendered and item.id not in blocked])
+        literal = (_literal_study_excerpt(delivered, catalog)
+                   if study_refs and not findings and document == delivered and prepared_document is None else None)
         lab_trade_review = _lab_trade_review_scope(delivered, catalog)
         if brief is not None:
             findings.extend(brief.missing(inferences))
@@ -780,7 +809,8 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
         elif portfolio_selection:
             review = CoverageReview(missing=[]).model_dump()
         else:
-            coverage_text = brief.coverage_text(delivered, rendered) if brief is not None else render_document(delivered, rendered, [])
+            coverage_text = (brief.coverage_text(delivered, rendered) if brief is not None
+                             else literal or render_document(delivered, rendered, []))
             coverage_task = brief.coverage_task if brief is not None else task
             if valuation_gaps:
                 coverage_text += "\n\n待核实事项：\n" + "\n".join(f"- {gap.message}" for gap in valuation_gaps)
@@ -817,7 +847,9 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
                     gap_refs = review_input["coverage_schema"]["$defs"]["UnmetData"]["properties"]["gap_ids"]
                     gap_refs["items"]["enum"] = [gap["id"] for gap in review_gaps]
                 with _report_review_window(coverage_reserve, check_active), llm_maintenance_mode(max_tokens=4096):
-                    coverage_prompt = COVERAGE_PROMPT + (_HISTORICAL_COVERAGE if historical_reports else "")
+                    coverage_prompt = COVERAGE_PROMPT + (_HISTORICAL_COVERAGE if historical_sources else "")
+                    if study_refs:
+                        coverage_prompt += "复核材料的名称只说明来源，不能代替任务明确索取的原文或分析。"
                     if delegation:
                         coverage_prompt += DELEGATION_COVERAGE
                     if availability:
@@ -867,7 +899,7 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
         elif weekly is not None:
             text = weekly.render(published, rendered, findings)
         else:
-            text = render_document(published, rendered, findings)
+            text = literal or render_document(published, rendered, findings)
         result = verification_result(findings, report="partial" if findings else "complete",
                                      data="insufficient" if any(f.category == "data" for f in findings) else "available")
         if lab_trade_review:
@@ -914,11 +946,12 @@ def _publish_once(*, task, draft, tool_results, run_scope, call, run_id="", curr
     return Publication(close_prefix + followup_prefix + text, result, artifact, data_warnings)
 
 
-def _repair_delegation_coverage(original, author_turn, continue_author, publisher, args):
-    from trade_compass_agent.runtime.report_coverage import DelegationCoverageReview
+def _repair_coverage(original, author_turn, continue_author, publisher, args):
+    from trade_compass_agent.runtime.report_coverage import DelegationCoverageReview, UnmetContent
 
     problems = original.verification["findings"]
     artifact = original.artifact
+    supplement_only = args["publication_destination"] is None
     repairable = {"required_content_missing", "required_answer_order", "required_claim_qualification"}
     if (not author_turn or not problems or not artifact.get("factual_audit")
             or not artifact.get("factual_extraction")
@@ -929,6 +962,17 @@ def _repair_delegation_coverage(original, author_turn, continue_author, publishe
     review = DelegationCoverageReview.model_validate(artifact["review"])
     published = ReportDocument.model_validate(artifact["published_document"])
     document = ReportDocument.model_validate(artifact["document"])
+    if supplement_only:
+        # The evidence review removed an entire paragraph. Recover only
+        # unanswered analysis, never a missing observation or execution.
+        if (not blocked or not review.missing or review.overstated_conclusions or review.order_issues
+                or any(not isinstance(row, UnmetContent) for row in review.missing)
+                or original.verification["execution"] != "completed" or original.verification["data"] != "available"
+                or original.verification["review_status"] != "completed"
+                or any(row["code"] != "required_content_missing" for row in problems)
+                or not any(isinstance(item, Inference) and item.id in blocked for item in document.items)):
+            return original
+        prior_text = {"".join(item.text.split()) for item in document.items if isinstance(item, Inference)}
     editable = {row.item_id for row in review.overstated_conclusions}
     feedback = {
         **review.model_dump(),
@@ -952,10 +996,21 @@ def _repair_delegation_coverage(original, author_turn, continue_author, publishe
             "写所有保留及新增条目 ID 的期望顺序，包含来源和待核实条目，每个 ID 正好一次。"
         ),
     }
+    if supplement_only:
+        feedback["instructions"] = (
+            "只补充 missing 中尚未回答的分析。先前研判中未获证实的断言已剔除，不得把它们当成事实或前提。"
+            "明确区分现有证据的支持范围和还需核实的内容，不假定已获得新资料。只引用原有事实条目。"
+            "已保留内容和顺序不能改动，只提交新增研判，使用全新 ID；不用工具，不执行操作。"
+            '只返回 JSON：{"schema_version":1,"items":[{"id":"新编号","type":"inference",'
+            '"section":"assessment","text":"补充分析","refs":["原事实条目编号"]}]}。'
+        )
+
     def parse_submission(raw):
         submission = _json_value(raw)
         if not isinstance(submission, dict):
-            raise ValueError("delegation revision must be an object")
+            raise ValueError("report revision must be an object")
+        if supplement_only and "order" in submission:
+            raise ValueError("supplements cannot change the order")
         order = submission.pop("order", None)
         supplement = ReportDocument.model_validate(submission)
         kept = {item.id: item for item in published.items}
@@ -966,7 +1021,9 @@ def _repair_delegation_coverage(original, author_turn, continue_author, publishe
                 or revised_ids != editable or (ids - kept.keys() and not review.missing)
                 or any(not isinstance(item, Inference) for item in supplement.items)
                 or any(item.text == kept[item.id].text for item in supplement.items if item.id in editable)):
-            raise ValueError("delegation revision may edit only flagged analysis or answer missing content")
+            raise ValueError("report revision may edit only flagged analysis or answer missing content")
+        if supplement_only and any("".join(item.text.split()) in prior_text for item in supplement.items):
+            raise ValueError("supplements must not repeat a previous submission")
         kept.update((item.id, item) for item in supplement.items)
         if order is None and not review.order_issues:
             order = list(kept)
@@ -978,22 +1035,22 @@ def _repair_delegation_coverage(original, author_turn, continue_author, publishe
             raise ValueError("author ordering did not resolve a recorded order issue")
         merged = ReportDocument(schema_version=1, items=[kept[key] for key in order])
         if merged == published:
-            raise ValueError("delegation revision did not change the delivered content or order")
+            raise ValueError("report revision did not change the delivered content or order")
         return merged, ids, revised_ids, order
 
     check = args["check_active"]
     check()
     try:
-        for attempt in range(2):
+        key = "coverage_feedback" if supplement_only else "delegation_coverage_feedback"
+        for attempt in range(1 if supplement_only else 2):
             with llm_reasoning_mode(max_tokens=16384):
-                raw = continue_author(*author_turn, json.dumps({"delegation_coverage_feedback": feedback},
-                                                               ensure_ascii=False))
+                raw = continue_author(*author_turn, json.dumps({key: feedback}, ensure_ascii=False))
             check()
             try:
                 merged, ids, revised_ids, order = parse_submission(raw)
                 break
             except ValueError as exc:
-                if attempt:
+                if supplement_only or attempt:
                     raise
                 reason = ("返回的 JSON 与修订格式不符" if isinstance(exc, (ValidationError, json.JSONDecodeError))
                           else str(exc))
@@ -1003,7 +1060,8 @@ def _repair_delegation_coverage(original, author_turn, continue_author, publishe
                     "editable_ids": sorted(editable),
                 }
         revised = publisher(**{**args, "prepared_document": merged})
-        if revised.verification["status"] != "complete":
+        if (revised.verification["status"] != "complete"
+                or (supplement_only and revised.artifact["published_document"] != merged.model_dump())):
             original.artifact["coverage_revision"] = {"outcome": "incomplete", "findings": revised.verification["findings"]}
             return original
     except (TurnInterruptedError, LLMExecutionCancelled):
@@ -1166,11 +1224,13 @@ def publish_report(*, task, draft, tool_results, run_scope, call, run_id="", cur
                    prepared_document: ReportDocument | None = None, progress=None, on_checkpoint=None,
                    separate_observations: bool = False, premarket: bool = False, weekly_strategy: bool = False,
                    portfolio_account_names: dict[tuple[str, str], str] | None = None, premarket_timing: bool = False,
-                   continue_author=None):
+                   continue_author=None, study_sources=None):
     args = dict(task=task, draft=draft, tool_results=list(tool_results), run_scope=run_scope,
                 call=call, run_id=run_id, current_tool_results=current_tool_results, check_active=check_active,
                 research_decision=research_decision, publication_destination=publication_destination,
                 prepared_document=prepared_document)
+    if study_sources:
+        args["study_sources"] = study_sources
     if premarket and (prepared_document is not None or research_decision is not None):
         raise ValueError("premarket publication owns its report structure")
     if weekly_strategy and (premarket or prepared_document is not None or research_decision is not None):
@@ -1186,7 +1246,9 @@ def publish_report(*, task, draft, tool_results, run_scope, call, run_id="", cur
     publisher = partial(_publish_once, separate_observations=separate_observations, premarket=premarket,
                         weekly_strategy=weekly_strategy, portfolio_account_names=portfolio_account_names,
                         premarket_timing=premarket_timing)
-    if continue_author is None or not isinstance(publication_destination, DelegationDestination):
+    handoff = (publication_destination is None and prepared_document is None and research_decision is None
+               and not (separate_observations or premarket or weekly_strategy))
+    if continue_author is None or not (handoff or isinstance(publication_destination, DelegationDestination)):
         return publisher(**args)
     author_turn = []
 
@@ -1194,7 +1256,7 @@ def publish_report(*, task, draft, tool_results, run_scope, call, run_id="", cur
         author_turn[:] = messages
 
     original = publisher(**args, capture_author=capture_author)
-    return _repair_delegation_coverage(original, author_turn, continue_author, publisher, args)
+    return _repair_coverage(original, author_turn, continue_author, publisher, args)
 
 
 def persist_publication(data_dir: Path, publication: Publication, *, check_active=check_execution_active):

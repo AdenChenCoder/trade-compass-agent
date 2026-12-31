@@ -431,6 +431,13 @@ class JobRunPayload(_AttrBase):
     error: str | None = None
 
 
+class ResearchTarget(_AttrBase):
+    id: str
+    report_id: str
+    subject: str | None = None
+    hypothesis: str | None = None
+
+
 class NotificationPayload(_AttrBase):
     research_task_id: str | None = None
     research_check_id: str | None = None
@@ -440,6 +447,7 @@ class NotificationPayload(_AttrBase):
     bot_attention_id: str | None = None
     bot_observation_event_id: str | None = None
     bot_observation_kind: Literal["suspension"] | None = None
+    bot_research: list[ResearchTarget] | None = None
     channel: str
     title: str
     message: str

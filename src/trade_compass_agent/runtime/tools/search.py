@@ -575,7 +575,8 @@ def _observe_search_engines(ddgs, cooldown, deadline):
     ddgs._get_engines = observed
 
 
-def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None, data_dir: Path | None = None) -> str:
+def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None,
+                    data_dir: Path | None = None, prefer_direct: bool = False) -> str:
     import time
 
     try:
@@ -588,7 +589,10 @@ def _web_search_ddg(*, query: str, limit: int, deadline: float | None = None, da
     statuses = []
     deadline = min(deadline or float("inf"), time.monotonic() + 8)
     # Separate attempts preserve successful results even when another engine fails.
-    for backend in ("brave", "duckduckgo", "yahoo", "google"):
+    # Brave may return only opaque redirect URLs. Prefer publisher links
+    # for callers whose next step is to read the page under network guards.
+    order = ("duckduckgo", "yahoo", "google", "brave") if prefer_direct else ("brave", "duckduckgo", "yahoo", "google")
+    for backend in order:
         # DDGS silently falls back to 'auto' for disabled engines, losing provenance.
         if backend not in ENGINES.get("text", {}):
             failures.append(f"{backend}: backend unavailable")
@@ -907,110 +911,54 @@ def tool_search_industry_boards(*, limit: int = 15) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _recent_publications(symbol: str, limit: int) -> list[dict]:
+    from trade_compass_agent.data import analyst_reports
+    from trade_compass_agent.data.providers import split_symbol
+
+    venue, number = split_symbol(symbol)
+    code = f"{number}.{venue.upper()}"
+    payload = analyst_reports.fetch_page(code, size=limit)
+    return analyst_reports.bound_page(payload, code, 1, limit)
+
+
 def tool_search_research_reports(*, symbol: str, limit: int = 8) -> str:
     """Fetch recent analyst research reports for a stock (东方财富研报 API)."""
-    import requests
-
     if not symbol.strip():
         return json.dumps({"error": "symbol required"}, ensure_ascii=False)
-
-    url = "https://reportapi.eastmoney.com/report/list"
-    params = {
-        "industryCode": "*",
-        "pageNo": "1",
-        "pageSize": str(limit),
-        "fields": "",
-        "qType": "0",
-        "code": symbol.strip(),
-        "orgCode": "",
-        "ratingChange": "",
-        "beginTime": "",
-        "endTime": "",
-    }
-
     try:
-        rate_limit_domain(url)
-        resp = requests.get(url, params=params, headers=_EM_HEADERS, timeout=8)
-        resp.raise_for_status()
-        data = resp.json()
+        rows = _recent_publications(symbol, limit)
     except Exception as exc:
-        return json.dumps(
-            {"symbol": symbol, "reports": [], "error": short_error_message(exc)},
-            ensure_ascii=False,
-        )
-
-    items_raw = data.get("data", [])
-    if not items_raw:
-        return json.dumps({"symbol": symbol, "reports": [], "count": 0}, ensure_ascii=False)
-
-    items: list[dict] = []
-    for item in items_raw[:limit]:
-        items.append({
-            "title": str(item.get("title", "")).strip()[:100],
-            "org": str(item.get("orgSName", "")).strip(),
-            "author": str(item.get("researcher", "")).strip(),
-            "date": str(item.get("publishDate", "")).strip()[:10],
-            "rating": str(item.get("emRatingName", "")).strip(),
-        })
-
-    return json.dumps(
-        {"symbol": symbol, "count": len(items), "reports": items},
-        ensure_ascii=False,
-    )
+        return json.dumps({"symbol": symbol, "reports": [], "error": short_error_message(exc)}, ensure_ascii=False)
+    items = [{
+        "title": str(item.get("title") or "").strip()[:100],
+        "org": str(item.get("orgSName") or "").strip(),
+        "author": str(item.get("researcher") or "").strip(),
+        "date": str(item.get("publishDate") or "").strip()[:10],
+        "rating": str(item.get("emRatingName") or "").strip(),
+    } for item in rows]
+    return json.dumps({"symbol": symbol, "count": len(items), "reports": items}, ensure_ascii=False)
 
 
 def tool_search_institute_recommend(*, symbol: str, limit: int = 8) -> str:
-    """Fetch institutional recommendations/ratings for a stock (东方财富研报 API, 评级视角)."""
-    import requests
+    """Fetch ratings and explicit point targets, never per-share earnings as a price."""
+    from trade_compass_agent.data.analyst_reports import point_target
 
     if not symbol.strip():
         return json.dumps({"error": "symbol required"}, ensure_ascii=False)
-
-    url = "https://reportapi.eastmoney.com/report/list"
-    params = {
-        "industryCode": "*",
-        "pageNo": "1",
-        "pageSize": str(limit),
-        "fields": "",
-        "qType": "0",
-        "code": symbol.strip(),
-        "orgCode": "",
-        "ratingChange": "",
-        "beginTime": "",
-        "endTime": "",
-    }
-
     try:
-        rate_limit_domain(url)
-        resp = requests.get(url, params=params, headers=_EM_HEADERS, timeout=8)
-        resp.raise_for_status()
-        data = resp.json()
+        rows = _recent_publications(symbol, limit)
     except Exception as exc:
         return json.dumps(
-            {"symbol": symbol, "recommendations": [], "error": short_error_message(exc)},
-            ensure_ascii=False,
+            {"symbol": symbol, "recommendations": [], "error": short_error_message(exc)}, ensure_ascii=False
         )
-
-    items_raw = data.get("data", [])
-    if not items_raw:
-        return json.dumps(
-            {"symbol": symbol, "recommendations": [], "count": 0}, ensure_ascii=False
-        )
-
-    items: list[dict] = []
-    for item in items_raw[:limit]:
-        items.append({
-            "org": str(item.get("orgSName", "")).strip(),
-            "rating": str(item.get("emRatingName", "")).strip(),
-            "target_price": str(item.get("predictThisYearEps", "")).strip(),
-            "date": str(item.get("publishDate", "")).strip()[:10],
-            "title": str(item.get("title", "")).strip()[:60],
-        })
-
-    return json.dumps(
-        {"symbol": symbol, "count": len(items), "recommendations": items},
-        ensure_ascii=False,
-    )
+    items = [{
+        "org": str(item.get("orgSName") or "").strip(),
+        "rating": str(item.get("emRatingName") or "").strip(),
+        "target_price": point_target(item),
+        "date": str(item.get("publishDate") or "").strip()[:10],
+        "title": str(item.get("title") or "").strip()[:60],
+    } for item in rows]
+    return json.dumps({"symbol": symbol, "count": len(items), "recommendations": items}, ensure_ascii=False)
 
 
 def tool_search_x(
@@ -1403,6 +1351,8 @@ def tool_eastmoney_news(*, limit: int = 10) -> str:
     """Get latest A-share financial news from East Money (东方财富) 7x24 feed. Works 24/7."""
     import requests
 
+    from trade_compass_agent.data.announcements import equity_issuers
+
     url = "https://np-anotice-stock.eastmoney.com/api/security/ann"
     params = {
         "sr": "-1",
@@ -1426,8 +1376,8 @@ def tool_eastmoney_news(*, limit: int = 10) -> str:
 
     items = []
     for ann in ann_list[:limit]:
-        codes = ann.get("codes", [])
-        stock_info = f"{codes[0].get('short_name', '')}({codes[0].get('stock_code', '')})" if codes else ""
+        issuer = next(iter(equity_issuers(ann.get("codes")).values()), None)
+        stock_info = f"{issuer.get('short_name', '')}({issuer['stock_code']})" if issuer else ""
         items.append({
             "title": ann.get("title", ""),
             "time": ann.get("notice_date", ""),

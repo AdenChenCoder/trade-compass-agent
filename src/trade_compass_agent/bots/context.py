@@ -550,6 +550,10 @@ class BotRuntimeContext:
                 return encode({"error": "请将观察条件放入 intraday_watch，证券代码使用六位字符串。",
                                "code": "invalid_watch_shape", "execution": "not_applied", "tool": name,
                                **_watch_identity(plan)})
+            if action.kind == "finish_work" and self.claim.get("discovery_inputs"):
+                from trade_compass_agent.bots.discovery_work import require_read
+                with self.service.connect() as db:
+                    require_read(db, self.claim)
             if action.requested_data_quotes and not self.claim.get("delegation"):
                 raise BotError("delegation_scope", "当前并非专员委派。", 403)
             if self.claim.get("close_review"):
@@ -746,7 +750,7 @@ class BotRuntimeContext:
             return read_source(self.service, self.claim, source_id)
         if self.claim.get("event_batch"):
             self.service.check_work_event_source(self.claim, source_id)
-        source = self.service.read_source(self.claim["bot"]["id"], source_id)
+        source = self.service.read_source(self.claim["bot"]["id"], source_id, claim=self.claim)
         if source["authority"] != "user_input":
             self.service.record_evidence_read(self.claim, source_id)
         return source

@@ -1,4 +1,5 @@
 import { ApiError, type ApiErrorMetadata } from "@/lib/agent-api";
+import { researchLinks, type ResearchNotice } from "../../../shared/research-notice";
 import type { ResearchRun, StrategyDefinition, StrategyVersion } from "@/lib/research-types";
 import {
   isForecastPayload,
@@ -413,6 +414,16 @@ export async function runCustomJob(jobId: string): Promise<JobRun> {
   return parseJson<JobRun>(res);
 }
 
+export async function fetchCalendarWarnings(): Promise<string[]> {
+  const response = await fetch("/api/scheduler/status");
+  const status = await parseJson<{ calendar?: { warnings?: unknown } }>(response);
+  const warnings = status.calendar?.warnings;
+  if (!Array.isArray(warnings) || !warnings.every((message) => typeof message === "string")) {
+    throw new Error("未取得休市安排的核对结果。");
+  }
+  return warnings;
+}
+
 export async function fetchSchedulerConfig(): Promise<SchedulerConfig> {
   const res = await fetch("/api/config/scheduler");
   return parseJson<SchedulerConfig>(res);
@@ -446,12 +457,15 @@ export type ResearchTask = {
 const taskId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 export async function fetchResearchNotices(signal: AbortSignal) {
-  type Notice = { title: string; message: string; research_task_id: string | null; research_check_id: string | null };
+  type Notice = ResearchNotice & { title: string; message: string; research_task_id: string | null; research_check_id: string | null };
   const rows = await parseJson<Notice[]>(await fetch("/api/notifications", { signal }));
   return rows.flatMap(row => {
     const { research_task_id: task, research_check_id: check } = row;
-    return task && check && taskId.test(task) && taskId.test(check)
-      ? [{ task, check, title: row.title, message: row.message }] : [];
+    const links = researchLinks(row).map(link => ({ key: link.key, label: link.name, url: `/bots/${row.bot_id}?${link.query}` }));
+    if (task && check && taskId.test(task) && taskId.test(check)) {
+      links.push({ key: check, label: "", url: `?task=${task}&check=${check}` });
+    }
+    return links.length ? [{ links, title: row.title, message: row.message }] : [];
   }).reverse();
 }
 

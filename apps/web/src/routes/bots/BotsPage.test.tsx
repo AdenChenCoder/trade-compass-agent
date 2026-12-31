@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, expect, it, vi } from 'vitest';
+import { timeline, type Attention } from '../../../../shared/bot-attention';
 import { BotsPage } from './BotsPage';
 import * as api from '@/lib/bot-api';
 import * as submissions from './bot-submission-store';
@@ -30,6 +31,19 @@ it('does not describe a failed read as an empty Bot roster', async () => {
   await render('/bots');
   expect(container.textContent).toContain('连接中断');
   expect(container.textContent).not.toContain('先认识你的第一位 Bot');
+});
+it('retains the draft while the main conversation is unavailable', async () => {
+  localStorage.setItem('trade-compass:bot-draft:v1:bot-one', '接着研究');
+  vi.mocked(api.botApi).mockImplementation(async (path = '') => (path
+    ? { ...snapshot, conversation_issue: 'unreadable_message' }
+    : { bots: [bot], runtime: { running: true, model_configured: true, automatic: true } }) as never);
+  await render();
+  expect(container.textContent).toContain('主对话暂时无法读取');
+  expect(container.querySelector('.bot-welcome')).toBeNull();
+  expect(container.querySelector<HTMLTextAreaElement>('form.bot-composer textarea')?.value).toBe('接着研究');
+  expect(container.querySelector<HTMLButtonElement>('form.bot-composer button[type="submit"]')?.disabled).toBe(true);
+  await act(async () => container.querySelector('form.bot-composer')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+  expect(submissions.stageSubmission).not.toHaveBeenCalled();
 });
 it('keeps the original working body when message delivery is uncertain and the page reopens', async () => {
   localStorage.setItem('trade-compass:bot-draft:v1:bot-one', '待发送的笔记');
@@ -582,4 +596,60 @@ it('shows only the research capabilities enabled for this Bot', async () => {
   await render();
   const labels = [...container.querySelectorAll('.bot-welcome-caps li')].map(item => item.textContent);
   expect(labels).toEqual(['只读持仓', '量化分析']);
+});
+
+function researchMessage(n: number, group: string, study = 'study'): api.Message {
+  const subject = String(n).padStart(6, '0') + '.SZ';
+  return {
+    message_id: 'research-' + n, timestamp: '2026-10-30T14:00:0' + n + 'Z', role: 'assistant',
+    content: subject + ' 原判断 ' + n + ' 的依据和复查条件',
+    metadata: { discovery_study: study, research_series: {
+      id: group, hypothesis: group, subject, day: '2026-10-30', finding: '调整金额 ' + n,
+    } },
+  };
+}
+
+it('groups related alerts in the same run and keeps each original and its own evidence link', async () => {
+  localStorage.setItem('trade-compass:bot-draft:v1:bot-one', '给同事的备忘');
+  const messages = ['结算周期', '订单取消', '结算周期', '订单取消'].map((label, i) => researchMessage(i+1, label));
+  vi.mocked(api.botApi).mockImplementation(async (path = '') => (path ? { ...snapshot, messages, has_discovery: true } :
+    { bots: [bot], runtime: { running: true, model_configured: true, automatic: true } }) as never);
+  await render();
+  expect(container.querySelectorAll('.bot-message')).toHaveLength(2);
+  const [first, second] = container.querySelectorAll<HTMLDetailsElement>('details.bot-research-series');
+  expect(first.querySelector('summary')?.textContent).toContain('结算周期');
+  expect(first.querySelector('summary')?.textContent).toContain('未经核验');
+  expect(second.querySelector('summary')?.textContent).toContain('订单取消');
+  expect(first.open).toBe(false);
+  await act(() => first.querySelector('summary')?.click());
+  expect(first.open).toBe(true);
+  expect(first.textContent).toContain('原判断 1 的依据和复查条件');
+  expect(first.textContent).toContain('原判断 3 的依据和复查条件');
+  expect(first.textContent).not.toContain('原判断 2');
+  expect([...first.querySelectorAll('button')].filter(b => b.textContent?.includes('查看研究依据与跟踪'))).toHaveLength(2);
+  expect(container.querySelector('textarea')?.value).toBe('给同事的备忘');
+});
+
+it('never joins alerts across an intervening turn, a question, or another study', () => {
+  const a = researchMessage(1, '回款');
+  const b = researchMessage(3, '回款');
+  const middle = researchMessage(2, '回款');
+  const card: Attention = {
+    id: 'question', created_at: middle.timestamp, kind: 'question', dedupe_key: 'q', title: '选择范围',
+    choices: [], question: '哪一家？', uncertainty: '', state: 'open', revision: 1, work_id: null,
+    expires_at: null, payload: null, resolution: null,
+  };
+  expect(timeline([], [])).toEqual([]);
+  expect(timeline([a], [])[0].series).toBeUndefined();
+  expect(timeline([b, a], [])[0].series).toEqual([a, b]);
+  for (const note of [
+    { ...middle, role: 'user' }, { ...middle, metadata: {} },
+    { ...middle, metadata: { ...middle.metadata, attention_id: card.id } },
+    researchMessage(2, '回款', 'new-study'),
+  ]) {
+    const entries = timeline([a, b, note], []);
+    expect(entries.map(e => e.message)).toEqual([a, note, b]);
+    expect(entries.every(e => !e.series)).toBe(true);
+  }
+  expect(timeline([a, b], [card]).map(e => e.key)).toEqual([a.message_id, card.id, b.message_id]);
 });

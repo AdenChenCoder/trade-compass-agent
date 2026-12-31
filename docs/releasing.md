@@ -14,6 +14,18 @@ Before the repository's first public release, complete the
 - The GitHub `pypi` and `testpypi` environments are configured.
 - PyPI Trusted Publishers match the repository, workflow, and environment.
 
+### Temporary Pillow audit exception
+
+The Security workflow still scans all locked packages. Until 2027-01-12
+00:00 Asia/Shanghai, it may warn on [CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+as the sole finding for Pillow 13.0.0. Current image handling does not call
+ImageMath. Review that assumption before introducing new image operations.
+The installed library remains affected. A known fix, a new PyPI release,
+missing coverage, an unavailable registry, or any other finding blocks
+the exception. Re-run Security on the release commit before publishing.
+When a fixed version is available, upgrade it, verify image and PDF handling,
+and remove the temporary exception and its tests.
+
 ## TestPyPI
 
 Run the `TestPyPI Publish` workflow manually. It:
@@ -72,6 +84,56 @@ and document the failure in the release notes.
 PyPI files and versions are immutable. A bad release can be yanked to discourage
 new installations, but consumers may still possess it. Restore service by
 publishing a corrected version and keeping the affected release notes explicit.
+
+### Bot history compatibility
+
+After a Bot has written a conversation, do not start 0.5.24 on that data root.
+Its ordinary chat API can expose Bot messages and loses the links from a
+research brief to its decisions. Restoring an earlier snapshot would also
+discard newer history. Before enabling Bots, retain a separately installed,
+reviewed and published compatible recovery build. A local rehearsal alone
+does not authorize using it in production.
+
+Run the following from outside the checkout. Install the candidate with the
+development test dependencies and the recovery wheel with its service extras.
+Use separate environments. The script creates fresh disposable roots, uses
+a frozen model and market, and refuses to test a wheel against itself.
+
+```bash
+/path/to/candidate/bin/python -IB /checkout/scripts/release_bot_rollback.py \
+  --wheel /artifacts/candidate.whl \
+  --fallback-python /path/to/recovery/bin/python \
+  --fallback-wheel /artifacts/recovery.whl \
+  --output /private/new-evidence-directory
+```
+
+Require a passing acceptance.json for the exact pair. The candidate creates
+an ordinary chat, two Bot decisions and a combined notification, then revokes
+research. The recovery interpreter reads this state twice in separate processes
+before the candidate reopens it. Both ordinary chat entry points must exclude
+the Bot transcript. Compare message bodies, decision identities, links, receipts
+and the saved revocation. Each interpreter also assembles a new ordinary Bot
+turn on a disposable copy. The new question must reach the prompt without
+the revoked research messages or study identifiers. A conflicting topic on the
+same security must leave the existing study under its original owner. This
+synthetic check does not replace verification on a consistent offline copy
+of the actual state.
+
+The recovery build must start the ordinary service without loading the daily
+research supervisor, even when a native binding is configured. The probe
+makes the resident module unavailable in isolated processes, verifies that
+the full build fails for that specific reason and that the recovery service
+ticks, then writes a new ordinary conversation. The recovery restart and
+the restored full build must both read it. A second version with the same
+startup path fails this check. For an incident affecting shared storage,
+chat execution or authentication, this recovery build is insufficient.
+
+For an incident, disable daily research for the affected Bots first. Check
+pending work and delivery receipts. If a binary rollback is necessary, quiesce
+the writer, preserve the entire new state, test the retained build on a copy
+and verify the normal access paths above. Keep the same supervisor, origin
+and pairing. If compatibility fails, keep the compatible reader available and
+repair forward. Never start a second writer or replay jobs during recovery.
 
 ## Production installation and upgrade
 

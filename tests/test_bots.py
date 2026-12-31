@@ -336,6 +336,35 @@ def test_legacy_conversation_cannot_bypass_bot_scope_or_delete_history(client, m
     assert bots.snapshot(bot['id'])['messages'][0]['content'] == '原始委托'
 
 
+def test_orphan_bot_transcript_is_protected_without_claiming_ownership(client, monkeypatch):
+    from trade_compass_agent.config import load_app_config
+    from trade_compass_agent.runtime.loop import AgentLoop
+    from trade_compass_agent.runtime.exceptions import AgentTurnError
+    from trade_compass_agent.runtime.session import SessionMessageRecord
+    from trade_compass_agent.bots.ownership import bot_sessions
+
+    cfg = load_app_config()
+    service = BotService(cfg.data_dir, cfg.memory_dir)
+    orphan = "bot-" + "a"*32
+    svc = service.sessions
+    svc.append_once(orphan, SessionMessageRecord(role="assistant", content="保留依据", message_id="original",
+                    metadata={"bot_id": "a"*32, "discovery_study": "b"*64}))
+    ordinary = "bot-" + "c"*32
+    svc.append_once(ordinary, SessionMessageRecord(role="user", content="自定义会话", message_id="ordinary"))
+    assert orphan not in bot_sessions(cfg.data_dir)
+    ids = {item["session_id"] for item in client.get("/api/agent/sessions").json()["sessions"]}
+    assert orphan not in ids and ordinary in ids
+    for suffix in ("", "/messages"):
+        assert client.get(f"/api/agent/sessions/{orphan}{suffix}").status_code == 404
+    assert client.delete(f"/api/agent/sessions/{orphan}").status_code == 409
+    loop = AgentLoop.from_config(cfg)
+    monkeypatch.setattr(loop, "_run_turn", lambda *a, **kw: pytest.fail("not an ordinary conversation"))
+    with pytest.raises(AgentTurnError, match="Bot"):
+        loop.run_turn("继续", session_id=orphan)
+    assert svc.load(orphan).messages[0].content == "保留依据"
+    assert client.delete(f"/api/agent/sessions/{ordinary}").status_code == 204
+
+
 def test_checkpoint_restarts_without_replaying_completed_tools(bots, monkeypatch):
     import json
     from trade_compass_agent.bots.runtime import BotExecutor, build_prompt

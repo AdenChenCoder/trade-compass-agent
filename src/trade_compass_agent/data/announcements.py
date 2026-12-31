@@ -7,13 +7,39 @@ from datetime import date, datetime
 from dataclasses import dataclass, replace
 
 from trade_compass_agent.data.network import rate_limit_domain, run_with_timeout
-from trade_compass_agent.data.providers import ProviderError
+from trade_compass_agent.data.providers import ProviderError, split_symbol
 
 SOURCE = "东方财富公告"
 URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
 _ARTICLE = re.compile(r"AN[0-9]{18}")
 _COLUMN = re.compile(r"[0-9]{9,18}")
 MAX_PDF_BYTES = 1_000_000
+
+
+def equity_issuers(codes) -> dict[str, dict]:
+    """The feed mixes issuer, fund and index associations, sometimes with the same six digits."""
+    issuers = {}
+    if not isinstance(codes, list):
+        return issuers
+    for entry in codes:
+        if not isinstance(entry, dict):
+            continue
+        symbol = entry.get("stock_code")
+        if not isinstance(symbol, str) or not re.fullmatch("[0-9]{6}", symbol):
+            continue
+        # Old receipts sometimes supply only stock_code. Preserve those in the absence of conflicting metadata.
+        exchange, _ = split_symbol(symbol)
+        if "market_code" in entry and str(entry["market_code"]) != ("1" if exchange == "sh" else "0"):
+            continue
+        if "ann_type" in entry:
+            kinds = {part.strip().upper() for part in str(entry["ann_type"]).split(",")}
+            if not ({"A", "INV"} & kinds) or "INDEX" in kinds:
+                continue
+            if any(tag in kinds and exchange != venue for tag, venue in (
+                    ("SHA", "sh"), ("KCB", "sh"), ("SZA", "sz"), ("CYB", "sz"), ("ZXB", "sz"), ("BJA", "bj"))):
+                continue
+        issuers.setdefault(symbol, entry)
+    return issuers
 
 
 def document_url(article_id: str) -> str | None:
@@ -73,10 +99,17 @@ class AnnouncementGap(ProviderError):
         self.reason = reason
 
 
-def read_announcement_pdf(article_id: str, *, is_cancelled=None) -> bytes:
+def read_announcement_pdf(article_id: str, *, is_cancelled=None, for_bounded_parser=False,
+                          public_filing=False) -> bytes:
     """Read one provider-owned document. The address derives only from its article ID."""
     import httpx
 
+    if public_filing is True and for_bounded_parser is not True:
+        raise ValueError("Public filings require bounded parsing")
+    limit = MAX_PDF_BYTES
+    if for_bounded_parser is True:
+        from trade_compass_agent.runtime.pdf_evidence import MAX_PDF_INPUT_BYTES, PUBLIC_FILING_BYTES
+        limit = PUBLIC_FILING_BYTES if public_filing is True else MAX_PDF_INPUT_BYTES
     url = document_url(article_id)
     if url is None:
         raise AnnouncementGap("invalid_document_id")
@@ -88,13 +121,15 @@ def read_announcement_pdf(article_id: str, *, is_cancelled=None) -> bytes:
         with httpx.Client(trust_env=False, follow_redirects=False, timeout=6) as client:
             with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
                 if response.status_code != 200:
+                    if for_bounded_parser is True and response.status_code not in {404, 410}:
+                        raise AnnouncementGap("document_request_failed")
                     raise AnnouncementGap("document_unavailable")
                 chunks = bytearray()
                 for chunk in response.iter_bytes(32768):
                     if is_cancelled and is_cancelled():
                         raise AnnouncementGap("document_cancelled")
                     chunks.extend(chunk)
-                    if len(chunks) > MAX_PDF_BYTES:
+                    if len(chunks) > limit:
                         raise AnnouncementGap("document_too_large")
                 if not chunks.startswith(b"%PDF-"):
                     raise AnnouncementGap("invalid_document")
@@ -103,6 +138,10 @@ def read_announcement_pdf(article_id: str, *, is_cancelled=None) -> bytes:
     try:
         return run_with_timeout(fetch, 12, "announcement PDF", is_cancelled=is_cancelled)
     except (httpx.HTTPError, OSError) as exc:
+        if for_bounded_parser is True:
+            if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                raise TimeoutError("announcement PDF") from exc
+            raise AnnouncementGap("document_request_failed") from exc
         raise AnnouncementGap("document_unavailable") from exc
 
 
@@ -138,8 +177,7 @@ def recent_announcements(symbol: str, *, since: date | None, today: date) -> lis
                 isinstance(article_id, str) and document_url(article_id)
                 and isinstance(title, str) and title.strip() and len(title) <= 2000
                 and isinstance(date_value, str)
-                and isinstance(codes, list)
-                and any(isinstance(code, dict) and code.get("stock_code") == symbol for code in codes)
+                and symbol in equity_issuers(codes)
             ):
                 raise AnnouncementGap("announcement_unverified")
             try:

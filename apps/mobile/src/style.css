@@ -472,7 +472,8 @@ html[data-theme="glacier"] { --status-success: oklch(0.79 0.12 155); --status-wa
 .confirm-action button:not(.confirm-action-submit) { background: oklch(var(--card)); color: oklch(var(--foreground)); }
 .app-update-deferred { justify-content: flex-end; padding-block: 0; border-color: transparent; background: transparent; }
 .app-update button:last-child { background: transparent; color: var(--muted-text); font-weight: 500; }
-.notice-bot-link { display: inline-flex; margin-top: 16px; align-items: center; }
+.notice-research-brief { white-space: pre-wrap; overflow-wrap: anywhere; }
+.notice-bot-link { display: flex; margin-top: 16px; align-items: center; width: fit-content; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
 .message-skill { display: inline-block; margin-bottom: 6px; border: 1px solid currentColor; border-radius: 999px; padding: 2px 8px; font-size: 12px; }
 .confirm-action button:not(.confirm-action-submit) { background: oklch(var(--card)); color: oklch(var(--foreground)); }
 .app-update button:last-child { background: transparent; color: var(--muted-text); font-weight: 500; }
@@ -889,3 +890,23 @@ html[data-theme="glacier"] { --status-success: oklch(0.79 0.12 155); --status-wa
     transform: scale(.98);
   }
 }
+
+.mobile-research { min-width: 0; overflow-wrap: anywhere; }
+.mobile-research .research-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0;
+}
+.mobile-research .research-actions h3 { margin: 0 auto 0 0; }
+.mobile-research button[aria-pressed="true"] { color: var(--brand); border-color: currentColor; }
+.mobile-research .bot-research-record {
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid oklch(var(--border) / 0.6);
+}
+.mobile-research .bot-research-record > summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; min-height: 44px;
+}
+.mobile-research .bot-research-record > summary::-webkit-details-marker { display: none; }
+.mobile-research .bot-research-record > summary > svg { flex-shrink: 0; width: 16px; height: 16px; }
+.mobile-research .bot-research-record[open] > summary > svg { transform: rotate(90deg); }
+.mobile-research .bot-muted { color: oklch(var(--muted-foreground)); font-size: 12px; }
+.mobile-research [id^="bot-followup-"] { margin: 12px 0; padding-left: 10px; border-left: 2px solid var(--brand); scroll-margin-top: 12px; }
+.mobile-research [role="alert"] { color: oklch(var(--destructive)); }
+.mobile-research p { line-height: 1.6; }
